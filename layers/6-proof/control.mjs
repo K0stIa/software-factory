@@ -87,7 +87,7 @@ async function main() {
   const consoleErrors = [];
   const pageErrors = [];
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({ headless: true, slowMo: 400 });
     const context = await browser.newContext({
       viewport: { width: 800, height: 600 },
       recordVideo: { dir: outDir, size: { width: 800, height: 600 } },
@@ -105,6 +105,7 @@ async function main() {
     }
     if (pageErrors.length > 0) throw new Error("Uncaught page errors: " + pageErrors.join("; "));
     if (consoleErrors.length > 0) throw new Error("Console errors: " + consoleErrors.join("; "));
+    await page.waitForTimeout(1000);
     const vid = page.video();
     await context.close();
     if (vid) {
