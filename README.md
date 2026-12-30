@@ -2,51 +2,56 @@
 
 An isolated build of the 7-layer Software Factory described by Codez (@0xCodez) from Lauren Tan's setup: https://x.com/0xCodez/status/2137946611636490336
 
-Everything runs in rootless podman on its own network `sf`. Nothing from other services on the host is mounted. No model, agent CLI or API key is part of this round. If a later layer needs a key, it comes from the environment at run time and lives under `secrets/`, which git ignores.
+Everything runs in rootless Podman on its own network `sf`. Nothing from other services on the host is mounted. Agent credentials live only under `secrets/` (gitignored, access-token copies only, never refresh tokens).
+
+## Architecture
+
+```mermaid
+flowchart TD
+  S["Layer 3: Signals<br/>file inbox + HTTP /signal<br/>decision-only digest"] --> L
+  I["Layer 1: Intent<br/>AGENTS.md + pstack skills"] --> L
+  L["Layer 2: Lead Agent<br/>sf-lead container (repo :ro)<br/>splits tickets & checks budget"] --> W["Layer 2: Worker Agent<br/>fresh sf-worker container<br/>isolated repo copy"]
+  W --> G4["Layer 4: Codebase<br/>tsc strict, oxlint, dep-cruiser, React Compiler"]
+  G4 --> G5["Layer 5: Cleanup<br/>ast-grep, knip"]
+  G5 --> G6["Layer 6: Proof<br/>Playwright Chromium .webm + break-it agent"]
+  G6 -->|all pass| D["Lead marks ticket DONE"]
+  G6 -->|any fail| R["Lead REJECTS ticket"]
+  G6 -.-> G7["Layer 7: Math (planned)<br/>Bombadil, TLA+, Lean"]
+```
 
 ## The 7 layers
 
 | Layer | Name | Idea | Tools | Status |
 |---|---|---|---|---|
-| 1 | Intent | Agree on the goal before code: restate it in your own words | pstack, how, mermaid | rule written in AGENTS.md, tools not installed |
-| 2 | Agents | One lead that never codes, workers each on its own computer | noodle, claude-code, codex | not built, needs model access |
-| 3 | Signals | Work arrives as events; only decisions reach the owner | Slack, Linear, or a local queue | not built |
+| 0 | Base | Isolated rootless Podman container, network `sf` | Podman, `node:22-slim` | built |
+| 1 | Intent | Restate goal + smallest change before code; pstack skills in `sf-agent` | `AGENTS.md`, `pstack` (MIT), Mermaid | built |
+| 2 | Agents | Read-only lead splits/gates; fresh `sf-worker-*` container per ticket; $100 ledger cap | `claude`, `codex`, `grok`, `orchestrate.mjs`, `ledger.mjs` | built |
+| 3 | Signals | Local file inbox + HTTP webhook wake-up; groups events; decision-only digest | `watcher.mjs` (container-only) | built |
 | 4 | Codebase | Fix the repo, not the agent: the wrong way does not build | oxlint, dependency-cruiser, TypeScript strict, React Compiler | built |
 | 5 | Cleanup | Remove the bad examples agents copy | ast-grep, knip | built |
-| 6 | Proof | Done means a video; fresh agents try to break it | Playwright, Chrome DevTools | not built |
-| 7 | Math | Only for parts that must never break | Bombadil, TLA+, Lean | not built |
-
-## Build order
-
-Page 10 of the post: fix the ground first and add the agents last.
-
-1. Base and isolation (phase 0).
-2. Block it: layer 4.
-3. Clean up: layer 5.
-4. Prove it: layer 6.
-5. Automate: layer 3.
-6. Add agents: layer 2.
-7. Math: layer 7, last.
-
-Layer 1 is a habit used at every step.
+| 6 | Proof | Done means a `.webm` video; fresh agent tries to break it | Playwright Chromium, `control.mjs`, `break-it.mjs` | built |
+| 7 | Math | Formal checks only for parts that must never break | Bombadil, TLA+, Lean | not built |
 
 ## Target
 
-`app/` is a small React demo (Vite + TypeScript, strict). Layers 4 and 5 check it.
+`app/` is a small React demo (Vite + TypeScript, strict). Layers 2, 4, 5, and 6 run against it.
 
 ## Run
 
 ```sh
-make up        # build localhost/sf-factory:local and start sf-factory on network sf
-make check     # check-0, check-4, check-5 inside the container
-make check-0   # isolation and npm egress
-make check-4   # tsc strict, oxlint, dependency-cruiser, React Compiler, vite build
-make prove-4   # clean head passes; four planted mutants each fail check-4
-make check-5   # ast-grep, knip
-make prove-5   # clean head passes; four planted mutants each fail check-5
-make down      # stop and remove the sf stack
+make up           # build localhost/sf-factory:local and start sf-factory on network sf
+make image-agent  # build localhost/sf-agent:local (claude, codex, grok + pstack skills)
+make sync-auth    # copy access tokens only (no refresh tokens) into gitignored secrets/
+make check        # run all built layers: check-0 check-1 check-2 check-3 check-4 check-5 check-6
+make prove-1      # Layer 1 mutants (missing intent rule, missing mermaid)
+make prove-2      # Layer 2 mutants (bad worker rejected by lead, over-budget refused)
+make prove-3      # Layer 3 mutants (noise leaks, broken grouping)
+make prove-4      # Layer 4 mutants (useEffect, any, layer boundary, React Compiler immutability)
+make prove-5      # Layer 5 mutants (timers, unused file/export/dependency)
+make prove-6      # Layer 6 mutants (broken click, broken greeting)
+make demo-2       # end-to-end LLM ticket demo (001-counter-reset) with video in evidence/layer2-demo/
+make break-6      # fresh agent tries to break the demo app with video in evidence/layer6-break/
+make down         # stop and remove the sf stack
 ```
 
-`prove-*` copies the repo to `/tmp` inside the container, plants one bad change per copy, and expects `check-*` to fail with that tool's error. The committed tree is not touched.
-
-Each `layers/<n>-<name>/` folder holds that layer's config and a README.
+Each `layers/<n>-<name>/` folder holds that layer's config, `check.sh`, `prove.sh`, and README.

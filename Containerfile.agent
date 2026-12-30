@@ -1,12 +1,14 @@
-# Software Factory agent image: adds claude, codex, and grok CLIs on top of sf-factory.
+# Software Factory agent image: adds claude, codex, grok CLIs and pstack skills on top of sf-factory.
 # Built via layers/2-agents/build-agent-image.sh from a temporary staging context.
+# Uses COPY --chmod=0755 to avoid duplicating ~980MB of binaries in an extra chmod layer.
 FROM localhost/sf-factory:local
 
 USER root
-COPY claude codex grok /usr/local/bin/
-RUN chmod 0755 /usr/local/bin/claude /usr/local/bin/codex /usr/local/bin/grok
+COPY --chmod=0755 claude codex grok /usr/local/bin/
+COPY pstack-skills /opt/pstack/skills
 
 USER node
 WORKDIR /work
+ENV PSTACK_SKILLS=/opt/pstack/skills
 ENV npm_config_cache=/tmp/npm-cache
 CMD ["sleep", "infinity"]

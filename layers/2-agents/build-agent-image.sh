@@ -1,6 +1,6 @@
 #!/bin/sh
-# Stages local claude, codex, and grok ELF binaries into a temporary build context,
-# builds localhost/sf-agent:local, and removes the temporary staging directory.
+# Stages local claude, codex, grok ELF binaries and public MIT pstack skills into a temporary
+# build context, builds localhost/sf-agent:local, and removes the temporary staging directory.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d /tmp/sf-agent-build.XXXXXX)
@@ -15,6 +15,14 @@ for bin in claude codex grok; do
   real=$(readlink -f "$src")
   cp "$real" "$tmp/$bin"
 done
+
+pstack_src="${PSTACK_SRC:-$HOME/pstack/skills}"
+if [ ! -d "$pstack_src" ]; then
+  echo "FAIL: pstack skills not found at $pstack_src" >&2
+  exit 1
+fi
+cp -rL "$pstack_src" "$tmp/pstack-skills"
+rm -rf "$tmp/pstack-skills"/*/.git "$tmp/pstack-skills"/*/node_modules 2>/dev/null || true
 
 cp "$root/Containerfile.agent" "$tmp/Containerfile.agent"
 podman build -t localhost/sf-agent:local -f "$tmp/Containerfile.agent" "$tmp"

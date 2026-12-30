@@ -3,7 +3,7 @@ COMPOSE := podman compose -f compose.yaml
 RUN := $(COMPOSE) exec -T factory
 RUN_AGENT := podman run --rm --network sf --userns keep-id --user 1000:1000 -v $(CURDIR):/work:Z -w /work localhost/sf-agent:local
 
-.PHONY: image image-agent up down sync-auth check check-0 check-2 prove-2 demo-2 check-3 prove-3 check-4 prove-4 check-5 prove-5 check-6 prove-6 break-6 check-models
+.PHONY: image image-agent up down sync-auth check check-0 check-1 prove-1 check-2 prove-2 demo-2 check-3 prove-3 check-4 prove-4 check-5 prove-5 check-6 prove-6 break-6 check-models
 
 image:
 	$(COMPOSE) build
@@ -22,6 +22,12 @@ sync-auth:
 
 check-0:
 	$(RUN) sh layers/0-base/check.sh
+
+check-1:
+	$(RUN_AGENT) sh layers/1-intent/check.sh
+
+prove-1:
+	$(RUN_AGENT) sh layers/1-intent/prove.sh
 
 check-2:
 	sh layers/2-agents/check.sh
@@ -62,4 +68,4 @@ check-models:
 break-6:
 	$(RUN_AGENT) node layers/6-proof/break-it.mjs
 
-check: check-0 check-2 check-3 check-4 check-5 check-6
+check: check-0 check-1 check-2 check-3 check-4 check-5 check-6
