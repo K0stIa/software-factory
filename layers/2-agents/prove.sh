@@ -184,4 +184,31 @@ for m in drop-bot cycle over; do
   fi
 done
 
+
+echo "--- Mutant: diff-budget cap rejects oversized diff and parks NOTES.md ---"
+db="$tmp/diff-budget"
+mkdir -p "$db"
+out=$(node layers/2-agents/orchestrate.mjs --mode reject-mutant --repo "$PWD" --out "$db/out" --max-diff-lines 1 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "diff-budget:" && [ -f "$db/out/parked/001-counter-reset/NOTES.md" ] && [ -f "$db/out/questions.md" ]; then
+  echo "  CAUGHT mutant diff-budget exit=$code: $(echo "$out" | grep -F 'diff-budget:' | head -n 1)"
+else
+  echo "  SURVIVED mutant diff-budget exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+
+echo "--- Mutant: shift stop-time (--max-minutes 0) halts dispatch and parks remaining tickets ---"
+st="$tmp/stop-at"
+mkdir -p "$st/q"
+cat > "$st/q/001-a.json" <<'JSON'
+{"id":"001-a","outcome":"First ticket","constraints":["minimal"],"verify":["true"],"budgetUsd":1}
+JSON
+cat > "$st/q/002-b.json" <<'JSON'
+{"id":"002-b","outcome":"Second ticket","constraints":["minimal"],"verify":["true"],"budgetUsd":1}
+JSON
+out=$(node layers/2-agents/orchestrate.mjs --mode check --repo "$PWD" --queue "$st/q" --out "$st/out" --max-minutes 0 2>&1); code=$?
+if [ "$code" -eq 0 ] && echo "$out" | grep -qF "SHIFT STOP: deadline reached, parked=001-a,002-b" && [ -f "$st/out/parked/001-a/NOTES.md" ] && [ -f "$st/out/parked/002-b/NOTES.md" ] && [ ! -d "$st/out/001-a" ]; then
+  echo "  CAUGHT mutant shift-stop: $(echo "$out" | grep -F 'SHIFT STOP:')"
+else
+  echo "  SURVIVED mutant shift-stop exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
