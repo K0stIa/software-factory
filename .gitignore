@@ -5,3 +5,7 @@ secrets/
 .env.*
 *.log
 evidence/
+
+bin/
+.noodle/
+.worktrees/
