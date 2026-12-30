@@ -170,6 +170,16 @@ function parseArgs(argv) {
     planRounds: 2,
     planDir: null,
     ticketExplicit: false,
+    maxDiffLines: null,
+    stopAt: null,
+    maxMinutes: null,
+    keepGoing: true,
+    review: false,
+    reviewRounds: 2,
+    reviewCli: "claude",
+    reviewModel: "claude-sonnet-5-5",
+    reviewFile: null,
+    branchPrefix: null,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -193,6 +203,16 @@ function parseArgs(argv) {
     else if (a === "--plan-rounds") opts.planRounds = Math.max(0, Number(argv[++i]) || 0);
     else if (a === "--plan-dir") opts.planDir = argv[++i];
     else if (a === "--acceptance-rounds") opts.acceptanceRounds = Math.max(0, Number(argv[++i]) || 0);
+    else if (a === "--max-diff-lines") opts.maxDiffLines = Math.max(1, Number(argv[++i]) || 0);
+    else if (a === "--stop-at") opts.stopAt = argv[++i];
+    else if (a === "--max-minutes") opts.maxMinutes = Number(argv[++i]);
+    else if (a === "--fail-fast") opts.keepGoing = false;
+    else if (a === "--review") opts.review = true;
+    else if (a === "--review-rounds") opts.reviewRounds = Math.max(1, Number(argv[++i]) || 2);
+    else if (a === "--review-cli") opts.reviewCli = argv[++i];
+    else if (a === "--review-model") opts.reviewModel = argv[++i];
+    else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
+    else if (a === "--branch-prefix") opts.branchPrefix = argv[++i];
   }
   return opts;
 }
@@ -296,6 +316,8 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
     let allPass = false;
     let gateResults = [];
     let diffText = "";
+    let diffStats = { added: 0, removed: 0, total: 0 };
+    let lastWorkerLog = "";
     const maxAttempts = isLive ? opts.retries + 1 : 1;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -356,6 +378,7 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
       }
 
       diffText = computeRepoDiff(repoRoot, workerCopy);
+      diffStats = countDiffStats(diffText);
       fs.writeFileSync(path.join(ticketOutDir, "worker.diff"), redactSecrets(diffText));
 
       // 4. Lead verifies worker result with gates inside container
@@ -370,7 +393,15 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
       gateResults = [];
       allPass = true;
       lastGateFailure = "";
-      for (let gi = 0; gi < verifyCmds.length; gi++) {
+      const maxDiff = Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines;
+      if (maxDiff != null && maxDiff > 0 && diffStats.total > maxDiff) {
+        const msg = "diff-budget: " + diffStats.total + " changed lines (+" + diffStats.added + "/-" + diffStats.removed + ") exceeds cap " + maxDiff;
+        gateResults.push({ cmd: "diff-budget", ok: false, code: 1, output: msg });
+        console.log("GATE [FAIL] diff-budget: " + msg);
+        allPass = false;
+        lastGateFailure = msg;
+      }
+      for (let gi = 0; allPass && gi < verifyCmds.length; gi++) {
         const cmd = verifyCmds[gi];
         const gRun = await runPodmanAsync([
           "run", "--rm", "--name", safeContainerName("sf-gate-" + gi, ticket.id), "--network", "sf",
@@ -393,6 +424,32 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
           break;
         }
       }
+      if (allPass && (opts.review || opts.reviewFile)) {
+        const rev = await runBlindReview({
+          ticket,
+          diffText,
+          workerCopy,
+          ticketOutDir,
+          round: attempt,
+          cli: opts.reviewCli,
+          model: opts.reviewModel,
+          reviewFile: opts.reviewFile,
+          runPodmanAsync,
+          safeContainerName,
+          redactSecrets,
+        });
+        gateResults.push({
+          cmd: "blind-review",
+          ok: rev.ok,
+          code: rev.ok ? 0 : 1,
+          output: rev.ok ? "PASS" : "FAIL: " + rev.findings.join(" | "),
+        });
+        console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review: " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
+        if (!rev.ok) {
+          allPass = false;
+          lastGateFailure = "blind-review FAIL:\n" + rev.findings.map((f) => "- " + f).join("\n");
+        }
+      }
       if (allPass) break;
       if (lastGateFailure && lastGateFailure === previousGateFailure) {
         console.log("RETRY STOP: attempt " + attempt + " failed the same gate with the same output; retrying cannot help");
@@ -402,7 +459,13 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
     }
 
     let commitSha = null;
-    if (allPass && opts.apply && isLive) {
+    let ticketBranch = null;
+    if (allPass && opts.apply && opts.branchPrefix) {
+      const br = commitOnBranch({ workerCopy, repoRoot, ticketId: ticket.id, branchPrefix: opts.branchPrefix, applyFn: applyWorkerCopyToRepo, commitFn: gitCheckpointCommit });
+      ticketBranch = br.branch;
+      commitSha = br.sha;
+      console.log("BRANCH COMMIT: " + ticketBranch + " @ " + (commitSha || "no-changes") + " (restored " + br.baseRef + ")");
+    } else if (allPass && opts.apply && isLive) {
       const oldPkgPath = path.join(repoRoot, "package.json");
       const newPkgPath = path.join(workerCopy, "package.json");
       const oldPkg = fs.existsSync(oldPkgPath) ? fs.readFileSync(oldPkgPath, "utf8") : null;
@@ -438,15 +501,24 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
       workerContainer: workerName,
       status,
       commitSha,
+      branch: ticketBranch,
       leadBrief,
       diffBytes: diffText.length,
+      diffStats,
       gates: gateResults.map(({ cmd, ok, code }) => ({ cmd, ok, code })),
       verifiedAt: new Date().toISOString(),
     };
     fs.writeFileSync(path.join(ticketOutDir, "result.json"), JSON.stringify(result, null, 2) + "\n");
 
     if (!allPass) {
-      console.error("LEAD STATUS: REJECTED ticket " + ticket.id + " (gate failed)");
+      const parkDir = parkTicket(path.resolve(opts.outDir), ticket, {
+        reason: "gate_failed",
+        diffText: redactSecrets(diffText),
+        diffStats,
+        failedGate: lastGateFailure,
+        workerLog: lastWorkerLog,
+      });
+      console.error("LEAD STATUS: REJECTED ticket " + ticket.id + " (notes: " + parkDir + ")");
       return { status: "rejected", exitCode: 1 };
     }
     console.log("LEAD STATUS: DONE ticket " + ticket.id + " (all gates passed)");
@@ -464,7 +536,10 @@ async function runQueue(opts) {
   const byId = new Map(tickets.map((t) => [t.id, t]));
   const done = new Set();
   const failed = new Set();
+  const parked = new Set();
+  const blockedSet = new Set();
   const running = new Set();
+  const deadlineMs = parseStopDeadline({ stopAt: opts.stopAt, maxMinutes: opts.maxMinutes });
   const order = [];
   const effectiveConcurrency = opts.apply ? 1 : opts.concurrency;
   if (opts.resume) {
@@ -489,7 +564,16 @@ async function runQueue(opts) {
     }
   }
 
-  while (done.size + failed.size < tickets.length) {
+  while (done.size + failed.size + parked.size + blockedSet.size < tickets.length) {
+    if (isPastDeadline(deadlineMs)) {
+      const remaining = tickets.filter((t) => !done.has(t.id) && !failed.has(t.id) && !parked.has(t.id) && !blockedSet.has(t.id));
+      for (const t of remaining) {
+        parkTicket(path.resolve(opts.outDir), t, { reason: "stop_at", failedGate: "shift cutoff reached before dispatch" });
+        parked.add(t.id);
+      }
+      console.log("SHIFT STOP: deadline reached, parked=" + Array.from(parked).join(","));
+      break;
+    }
     const ready = tickets.filter((t) =>
       !done.has(t.id) &&
       !failed.has(t.id) &&
@@ -497,8 +581,15 @@ async function runQueue(opts) {
       (t.dependsOn || []).every((dep) => done.has(dep)),
     );
     if (ready.length === 0) {
-      const blocked = tickets.filter((t) => !done.has(t.id) && !failed.has(t.id)).map((t) => t.id);
-      throw new Error("Queue deadlock or failed dependency; cannot schedule: " + blocked.join(", "));
+      const blocked = tickets.filter((t) => !done.has(t.id) && !failed.has(t.id) && !parked.has(t.id));
+      if (failed.size === 0) {
+        throw new Error("Queue deadlock; cannot schedule: " + blocked.map((t) => t.id).join(", "));
+      }
+      for (const t of blocked) {
+        parkTicket(path.resolve(opts.outDir), t, { reason: "dependency_failed", failedGate: "blocked by failed dependency: " + (t.dependsOn || []).join(",") });
+        blockedSet.add(t.id);
+      }
+      break;
     }
     const batch = ready.slice(0, effectiveConcurrency);
     await Promise.all(batch.map(async (t, idx) => {
@@ -513,12 +604,13 @@ async function runQueue(opts) {
         failed.add(t.id);
       }
     }));
-    if (failed.size > 0) break;
+    if (failed.size > 0 && !opts.keepGoing) break;
   }
 
-  const summary = { total: tickets.length, done: order, failed: Array.from(failed) };
+  const summary = { total: tickets.length, done: order, failed: Array.from(failed), parked: Array.from(parked), blocked: Array.from(blockedSet) };
   fs.writeFileSync(path.join(path.resolve(opts.outDir), "queue-summary.json"), JSON.stringify(summary, null, 2) + "\n");
-  console.log("QUEUE SUMMARY: done=" + order.join(",") + " failed=" + Array.from(failed).join(","));
+  buildDigest({ outDir: opts.outDir, ledgerPath: opts.ledger });
+  console.log("QUEUE SUMMARY: done=" + order.join(",") + " failed=" + Array.from(failed).join(",") + " parked=" + Array.from(parked).join(","));
   return failed.size === 0 ? 0 : 1;
 }
 
@@ -698,6 +790,9 @@ export async function runAcceptancePhase(opts, queueTickets, queueCode) {
 
 // ---- Lead planning phase: the lead writes the ticket DAG, the orchestrator validates and writes it ----
 import { parsePlan, validatePlan } from "./plan.mjs";
+import { countDiffStats, parseStopDeadline, isPastDeadline, parkTicket, commitOnBranch } from "./caps.mjs";
+import { runBlindReview } from "./review.mjs";
+import { buildDigest } from "./digest.mjs";
 
 function planLeadPrompt(checklist, errors, previous) {
   const lines = [
