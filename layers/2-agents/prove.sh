@@ -142,4 +142,46 @@ else
   echo "  FAIL complete repo rejected exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
 fi
 
+
+echo "== mutants lead plan validator =="
+pl="$tmp/plan"
+mkdir -p "$pl"
+cat > "$pl/checklist.json" <<'JSON'
+{"items":[{"id":"compose-web","kind":"compose-service","service":"web"},{"id":"compose-bot","kind":"compose-service","service":"bot","commandIncludes":"bot/"},{"id":"bot-start","kind":"source-includes","path":"bot","text":"/start"}]}
+JSON
+cat > "$pl/good.json" <<'JSON'
+{"tickets":[{"id":"001-web","outcome":"Build web app and compose web service","constraints":["minimal"],"verify":["true"],"budgetUsd":1,"covers":["compose-web"]},{"id":"002-bot","outcome":"Add Telegram bot with /start and compose bot service","constraints":["minimal"],"verify":["true"],"budgetUsd":1,"dependsOn":["001-web"],"covers":["compose-bot","bot-start"]}]}
+JSON
+cat > "$pl/drop-bot.json" <<'JSON'
+{"tickets":[{"id":"001-web","outcome":"Build web app and compose web service","constraints":["minimal"],"verify":["true"],"budgetUsd":1,"covers":["compose-web"]},{"id":"002-bot","outcome":"Add Telegram bot with /start","constraints":["minimal"],"verify":["true"],"budgetUsd":1,"dependsOn":["001-web"],"covers":["bot-start"]}]}
+JSON
+cat > "$pl/cycle.json" <<'JSON'
+{"tickets":[{"id":"001-web","outcome":"Build web app and compose web service","constraints":["minimal"],"verify":["true"],"budgetUsd":1,"dependsOn":["002-bot"],"covers":["compose-web"]},{"id":"002-bot","outcome":"Add Telegram bot with /start and compose bot service","constraints":["minimal"],"verify":["true"],"budgetUsd":1,"dependsOn":["001-web"],"covers":["compose-bot","bot-start"]}]}
+JSON
+cat > "$pl/over.json" <<'JSON'
+{"tickets":[{"id":"001-web","outcome":"Build web app and compose web service","constraints":["minimal"],"verify":["true"],"budgetUsd":40,"covers":["compose-web"]},{"id":"002-bot","outcome":"Add Telegram bot with /start and compose bot service","constraints":["minimal"],"verify":["true"],"budgetUsd":40,"dependsOn":["001-web"],"covers":["compose-bot","bot-start"]}]}
+JSON
+plan_run() {
+  node layers/2-agents/orchestrate.mjs --repo "$PWD" --out "$pl/out-$1" --acceptance-checklist "$pl/checklist.json" --plan-file "$pl/$1.json" --budget-usd 60 2>&1
+}
+out=$(plan_run good); code=$?
+if [ "$code" -eq 0 ] && echo "$out" | grep -qF "PLAN: VALID tickets=2" && [ -f "$pl/out-good/plan/001-web.json" ]; then
+  echo "  PASS valid plan accepted and written: $(echo "$out" | grep -F 'PLAN: VALID')"
+else
+  echo "  FAIL valid plan rejected exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+for m in drop-bot cycle over; do
+  out=$(plan_run "$m"); code=$?
+  case "$m" in
+    drop-bot) want="coverage: acceptance item compose-bot is not covered" ;;
+    cycle) want="dependency cycle" ;;
+    over) want="exceeds remaining cap" ;;
+  esac
+  if [ "$code" -ne 0 ] && echo "$out" | grep -qF "$want" && echo "$out" | grep -qF "PLAN REFUSED" && [ ! -d "$pl/out-$m/plan" ]; then
+    echo "  CAUGHT mutant plan-$m exit=$code: $(echo "$out" | grep -F "$want" | head -n 1 | sed 's/^ *//')"
+  else
+    echo "  SURVIVED mutant plan-$m exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+  fi
+done
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
