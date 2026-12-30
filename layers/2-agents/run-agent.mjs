@@ -16,7 +16,10 @@ function parseArgs(argv) {
     cwd: process.cwd(),
     secretsDir: "/work/secrets",
     ledger: DEFAULT_LEDGER,
+    budgetUsd: null,
+    timeoutMs: 180000,
     allowWrite: false,
+    readOnlyTools: false,
     noLedgerWrite: false,
   };
   for (let i = 2; i < argv.length; i++) {
@@ -30,21 +33,50 @@ function parseArgs(argv) {
     else if (a === "--cwd") opts.cwd = argv[++i];
     else if (a === "--secrets") opts.secretsDir = argv[++i];
     else if (a === "--ledger") opts.ledger = argv[++i];
+    else if (a === "--budget-usd") opts.budgetUsd = Number(argv[++i]);
+    else if (a === "--timeout-ms") opts.timeoutMs = Number(argv[++i]);
     else if (a === "--allow-write") opts.allowWrite = true;
+    else if (a === "--read-only-tools") opts.readOnlyTools = true;
     else if (a === "--no-ledger-write") opts.noLedgerWrite = true;
   }
   return opts;
 }
 
-function parseTokens(cli, stdout, stderr) {
-  const text = (stdout || '') + '\n' + (stderr || '');
+function parseCodexTokens(stdout, stderr) {
+  const text = (stdout || "") + "\n" + (stderr || "");
   const m = text.match(/tokens used\s*\n\s*([0-9,]+)/i);
   if (m) return Number(m[1].replace(/,/g, ""));
   return 0;
 }
 
+function parseClaudeJson(stdout) {
+  const raw = (stdout || "").trim();
+  if (!raw) return null;
+  const lines = raw.split("\n").reverse();
+  for (const line of lines) {
+    const t = line.trim();
+    if (t.startsWith("{") && t.endsWith("}")) {
+      try {
+        const obj = JSON.parse(t);
+        if (obj && (typeof obj.result === "string" || typeof obj.total_cost_usd === "number")) {
+          const u = obj.usage || {};
+          const tokens = Number(u.input_tokens || 0)
+            + Number(u.output_tokens || 0)
+            + Number(u.cache_creation_input_tokens || 0)
+            + Number(u.cache_read_input_tokens || 0);
+          const estUsd = typeof obj.total_cost_usd === "number" ? obj.total_cost_usd : undefined;
+          return { text: obj.result ?? "", tokens, estUsd };
+        }
+      } catch {
+        // try next line
+      }
+    }
+  }
+  return null;
+}
+
 const opts = parseArgs(process.argv);
-const budget = checkBudget(opts.ledger);
+const budget = checkBudget(opts.ledger, opts.budgetUsd);
 if (!budget.ok) {
   console.error("BUDGET BLOCKED: " + budget.reason);
   process.exit(2);
@@ -52,8 +84,10 @@ if (!budget.ok) {
 
 const tmp = fs.mkdtempSync("/tmp/sf-run-");
 let exitCode = 1;
-let out = '';
-let err = '';
+let out = "";
+let err = "";
+let tokens = 0;
+let estUsd = undefined;
 try {
   const env = { ...process.env, HOME: tmp };
   let cmd = opts.cli;
@@ -66,9 +100,14 @@ try {
     env.CLAUDE_CONFIG_DIR = cdir;
     const model = opts.model || "claude-haiku-5-5";
     opts.model = model;
-    args = ["-p", "--model", model, "--no-session-persistence"];
-    if (opts.allowWrite) args.push("--permission-mode", "bypassPermissions");
-    else args.push("--tools", "");
+    args = ["-p", "--model", model, "--no-session-persistence", "--output-format", "json"];
+    if (opts.allowWrite) {
+      args.push("--permission-mode", "bypassPermissions");
+    } else if (opts.readOnlyTools) {
+      args.push("--permission-mode", "bypassPermissions", "--tools", "Read,Glob,Grep");
+    } else {
+      args.push("--tools", "");
+    }
     args.push("--", opts.prompt);
   } else if (opts.cli === "codex") {
     const xdir = path.join(tmp, ".codex");
@@ -97,28 +136,46 @@ try {
     throw new Error("Unknown cli: " + opts.cli);
   }
 
-  const res = spawnSync(cmd, args, { cwd: opts.cwd, env, encoding: "utf8", timeout: 180000 });
-  exitCode = res.status ?? 1;
-  out = res.stdout || '';
-  err = res.stderr || '';
-  if (out) process.stdout.write(out);
-  if (err && exitCode !== 0) process.stderr.write(err);
+  const res = spawnSync(cmd, args, {
+    cwd: opts.cwd,
+    env,
+    encoding: "utf8",
+    timeout: opts.timeoutMs,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  exitCode = res.status ?? (res.signal ? 124 : 1);
+  out = res.stdout || "";
+  err = res.stderr || "";
+  if (opts.cli === "claude") {
+    const parsed = parseClaudeJson(out);
+    if (parsed) {
+      tokens = parsed.tokens;
+      estUsd = parsed.estUsd;
+      if (parsed.text) process.stdout.write(parsed.text + (parsed.text.endsWith("\n") ? "" : "\n"));
+    } else if (out) {
+      process.stdout.write(out);
+    }
+  } else {
+    tokens = parseCodexTokens(out, err);
+    if (out) process.stdout.write(out);
+  }
+  if (err) process.stderr.write(err);
+  if (res.error) {
+    process.stderr.write("SPAWN ERROR: " + res.error.message + "\n");
+  }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
 if (!opts.noLedgerWrite) {
-  try {
-    recordRun({
-      cli: opts.cli,
-      model: opts.model,
-      role: opts.role,
-      ticket: opts.ticket,
-      tokens: parseTokens(opts.cli, out, err),
-      exitCode,
-    }, opts.ledger);
-  } catch (e) {
-    console.error("WARN ledger write skipped: " + e.message);
-  }
+  recordRun({
+    cli: opts.cli,
+    model: opts.model,
+    role: opts.role,
+    ticket: opts.ticket,
+    tokens,
+    estUsd,
+    exitCode,
+  }, opts.ledger);
 }
 process.exit(exitCode);

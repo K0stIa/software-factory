@@ -15,7 +15,7 @@ export function readLedger(filePath = DEFAULT_LEDGER) {
   return text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
 
-export function summarizeLedger(filePath = DEFAULT_LEDGER) {
+export function summarizeLedger(filePath = DEFAULT_LEDGER, budgetUsdOverride = null) {
   const rows = readLedger(filePath);
   let totalUsd = 0;
   let totalTokens = 0;
@@ -23,17 +23,21 @@ export function summarizeLedger(filePath = DEFAULT_LEDGER) {
     totalUsd += Number(r.estUsd || 0);
     totalTokens += Number(r.tokens || 0);
   }
+  const budgetUsd = budgetUsdOverride != null && Number.isFinite(Number(budgetUsdOverride))
+    ? Number(budgetUsdOverride)
+    : Number(process.env.SF_BUDGET_USD || DEFAULT_BUDGET_USD);
+  const maxRuns = Number(process.env.SF_MAX_RUNS || DEFAULT_MAX_RUNS);
   return {
     runs: rows.length,
     totalTokens,
     totalUsd: Math.round(totalUsd * 10000) / 10000,
-    budgetUsd: DEFAULT_BUDGET_USD,
-    maxRuns: DEFAULT_MAX_RUNS,
+    budgetUsd,
+    maxRuns,
   };
 }
 
-export function checkBudget(filePath = DEFAULT_LEDGER) {
-  const s = summarizeLedger(filePath);
+export function checkBudget(filePath = DEFAULT_LEDGER, budgetUsdOverride = null) {
+  const s = summarizeLedger(filePath, budgetUsdOverride);
   if (s.totalUsd >= s.budgetUsd) {
     return { ok: false, reason: `budget cap reached ($${s.totalUsd} >= $${s.budgetUsd})`, summary: s };
   }
@@ -52,33 +56,36 @@ export function estimateUsd(tokens) {
 export function recordRun(entry, filePath = DEFAULT_LEDGER) {
   const full = path.resolve(filePath);
   fs.mkdirSync(path.dirname(full), { recursive: true });
+  const tokens = Number(entry.tokens || 0);
+  const estUsd = typeof entry.estUsd === "number" && Number.isFinite(entry.estUsd) && entry.estUsd >= 0
+    ? Math.round(entry.estUsd * 1000000) / 1000000
+    : estimateUsd(tokens);
   const row = {
     ts: new Date().toISOString(),
     cli: entry.cli || "unknown",
     model: entry.model || "default",
     role: entry.role || "adhoc",
     ticket: entry.ticket || null,
-    tokens: Number(entry.tokens || 0),
-    estUsd: entry.estUsd ?? estimateUsd(Number(entry.tokens || 0)),
-    exitCode: Number(entry.exitCode ?? 0),
+    tokens,
+    estUsd,
+    exitCode: entry.exitCode ?? 0,
   };
   fs.appendFileSync(full, JSON.stringify(row) + "\n");
   return row;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const cmd = process.argv[2] || "status";
-  if (cmd === "status") {
-    console.log(JSON.stringify(summarizeLedger(), null, 2));
-  } else if (cmd === "check") {
-    const res = checkBudget();
-    if (!res.ok) {
-      console.error("BUDGET BLOCKED: " + res.reason);
-      process.exit(2);
-    }
-    console.log(`BUDGET OK runs=${res.summary.runs}/${res.summary.maxRuns} estUsd=$${res.summary.totalUsd}/$${res.summary.budgetUsd}`);
-  } else {
-    console.error("Usage: ledger.mjs [status|check]");
-    process.exit(1);
+// CLI mode: node ledger.mjs [--ledger path] [--budget-usd num] [--check]
+if (import.meta.url === "file://" + process.argv[1]) {
+  const args = process.argv.slice(2);
+  let ledgerPath = DEFAULT_LEDGER;
+  let budgetOverride = null;
+  let doCheck = false;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--ledger") ledgerPath = args[++i];
+    else if (args[i] === "--budget-usd") budgetOverride = Number(args[++i]);
+    else if (args[i] === "--check") doCheck = true;
   }
+  const res = checkBudget(ledgerPath, budgetOverride);
+  console.log(JSON.stringify(res));
+  if (doCheck && !res.ok) process.exit(2);
 }
