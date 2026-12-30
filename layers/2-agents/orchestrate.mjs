@@ -134,6 +134,12 @@ function gitCheckpointCommit(repoRoot, ticketId) {
   return (sha.stdout || "").trim() || null;
 }
 
+function ticketCommittedInRepo(repoRoot, ticketId) {
+  if (!fs.existsSync(path.join(repoRoot, ".git"))) return false;
+  const log = spawnSync("git", ["-C", repoRoot, "log", "--format=%s"], { encoding: "utf8" });
+  return (log.stdout || "").split(/\r?\n/).includes("feat(factory): apply ticket " + ticketId);
+}
+
 function safeContainerName(prefix, id) {
   return (prefix + "-" + String(id).replace(/[^a-zA-Z0-9_.-]/g, "-") + "-" + process.pid + "-" + Math.random().toString(36).slice(2, 6)).slice(0, 60);
 }
@@ -450,8 +456,14 @@ async function runQueue(opts) {
             done.add(t.id);
             order.push(t.id);
             console.log("RESUME SKIP (already done): " + t.id);
+            continue;
           }
         } catch {}
+      }
+      if (!done.has(t.id) && ticketCommittedInRepo(path.resolve(opts.repo), t.id)) {
+        done.add(t.id);
+        order.push(t.id);
+        console.log("RESUME SKIP (checkpoint commit exists): " + t.id);
       }
     }
   }
