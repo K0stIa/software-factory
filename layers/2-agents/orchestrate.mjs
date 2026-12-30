@@ -283,6 +283,7 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
     }
 
     let lastGateFailure = "";
+    let previousGateFailure = "";
     let allPass = false;
     let gateResults = [];
     let diffText = "";
@@ -384,6 +385,11 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
         }
       }
       if (allPass) break;
+      if (lastGateFailure && lastGateFailure === previousGateFailure) {
+        console.log("RETRY STOP: attempt " + attempt + " failed the same gate with the same output; retrying cannot help");
+        break;
+      }
+      previousGateFailure = lastGateFailure;
     }
 
     let commitSha = null;
