@@ -1,16 +1,35 @@
 #!/usr/bin/env node
 // Layer 2 Agents orchestrator:
-// - Lead runs in a container with the repo mounted READ-ONLY (:ro,Z) and only splits/checks.
-// - Each worker runs in its own fresh container sf-worker-<n> on an isolated copy of the repo.
-// - Enforces ledger budget cap before dispatching any work.
-// - Verifies worker output with Layer 4, 5, and 6 gates before marking a ticket done.
-import { spawnSync } from "node:child_process";
+// - Lead runs in a container with the target repo mounted READ-ONLY (:ro,Z) and only splits/checks.
+// - Each worker runs in its own fresh container sf-worker-<id>-<pid> on an isolated copy of the target repo.
+// - Enforces ledger budget cap + ticket.budgetUsd before dispatching any work.
+// - Supports single --ticket or multi-ticket DAG --queue with --dependsOn and --concurrency.
+// - Verifies worker output with ticket/layer gates before marking a ticket done (and optional --apply).
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { checkBudget, DEFAULT_LEDGER } from "./ledger.mjs";
 
+const FACTORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const REQUIRED_FIELDS = ["id", "outcome", "constraints", "verify", "budgetUsd"];
+const SKIP_COPY = new Set([".git", "node_modules", "secrets", "evidence"]);
+
+const SECRET_PATTERNS = [
+  /\b\d{8,10}:[A-Za-z0-9_-]{30,}\b/g,
+  /\b(sk-[A-Za-z0-9_-]{20,})\b/g,
+  /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
+  /(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi,
+];
+
+export function redactSecrets(text) {
+  let out = String(text || "");
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, (m, prefix) => (prefix && /^Bearer\s+/i.test(prefix) ? prefix + "[REDACTED]" : "[REDACTED]"));
+  }
+  return out;
+}
 
 export function validateTicket(ticket) {
   for (const f of REQUIRED_FIELDS) {
@@ -24,205 +43,293 @@ export function validateTicket(ticket) {
   if (!Array.isArray(ticket.verify) || ticket.verify.length === 0) {
     throw new Error("Ticket verify must be a non-empty array");
   }
-  if (typeof ticket.budgetUsd !== "number" || ticket.budgetUsd <= 0) {
+  if (typeof ticket.budgetUsd !== "number" || !Number.isFinite(ticket.budgetUsd) || ticket.budgetUsd <= 0) {
     throw new Error("Ticket budgetUsd must be a positive number");
+  }
+  if (ticket.dependsOn !== undefined && !Array.isArray(ticket.dependsOn)) {
+    throw new Error("Ticket dependsOn must be an array of ticket ids");
   }
   return ticket;
 }
 
-function runPodman(args, opts = {}) {
-  const res = spawnSync("podman", args, {
-    encoding: "utf8",
-    timeout: opts.timeout || 240000,
-    stdio: "pipe",
+function runPodmanAsync(args, opts = {}) {
+  return new Promise((resolve) => {
+    const child = spawn("podman", args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+    }, opts.timeout || 240000);
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code: timedOut ? 124 : (code ?? 1), stdout, stderr });
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ code: 1, stdout, stderr: stderr + "\n" + err.message });
+    });
   });
-  return {
-    code: res.status ?? 1,
-    stdout: res.stdout || "",
-    stderr: res.stderr || "",
-  };
 }
 
-function copyRepoForWorker(root) {
+function copyRepoForWorker(repoRoot) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sf-worker-repo-"));
-  const skip = new Set([".git", "node_modules", "secrets", "evidence"]);
-  for (const entry of fs.readdirSync(root)) {
-    if (skip.has(entry)) continue;
-    fs.cpSync(path.join(root, entry), path.join(tmp, entry), { recursive: true });
+  for (const entry of fs.readdirSync(repoRoot)) {
+    if (SKIP_COPY.has(entry)) continue;
+    fs.cpSync(path.join(repoRoot, entry), path.join(tmp, entry), { recursive: true });
   }
   return tmp;
+}
+
+function computeRepoDiff(repoRoot, workerCopy) {
+  const diffRes = spawnSync(
+    "diff",
+    ["-ru", "-x", ".git", "-x", "node_modules", "-x", "secrets", "-x", "evidence", repoRoot, workerCopy],
+    { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
+  );
+  return diffRes.stdout || "";
+}
+
+function applyWorkerCopyToRepo(workerCopy, repoRoot) {
+  for (const entry of fs.readdirSync(workerCopy)) {
+    if (SKIP_COPY.has(entry)) continue;
+    fs.cpSync(path.join(workerCopy, entry), path.join(repoRoot, entry), { recursive: true, force: true });
+  }
+}
+
+function safeContainerName(prefix, id) {
+  return (prefix + "-" + String(id).replace(/[^a-zA-Z0-9_.-]/g, "-") + "-" + process.pid + "-" + Math.random().toString(36).slice(2, 6)).slice(0, 60);
 }
 
 function parseArgs(argv) {
   const opts = {
     ticket: "layers/2-agents/tickets/001-counter-reset.json",
+    queue: null,
+    repo: process.cwd(),
     mode: "check",
     ledger: process.env.SF_LEDGER || DEFAULT_LEDGER,
+    budgetUsd: process.env.SF_BUDGET_USD ? Number(process.env.SF_BUDGET_USD) : null,
     outDir: "evidence/layer2",
     workerIndex: "1",
+    concurrency: 1,
+    retries: 0,
+    apply: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--ticket") opts.ticket = argv[++i];
+    else if (a === "--queue") opts.queue = argv[++i];
+    else if (a === "--repo") opts.repo = argv[++i];
     else if (a === "--mode") opts.mode = argv[++i];
     else if (a === "--ledger") opts.ledger = argv[++i];
+    else if (a === "--budget-usd") opts.budgetUsd = Number(argv[++i]);
     else if (a === "--out") opts.outDir = argv[++i];
     else if (a === "--worker") opts.workerIndex = argv[++i];
+    else if (a === "--concurrency") opts.concurrency = Math.max(1, Number(argv[++i]) || 1);
+    else if (a === "--retries") opts.retries = Math.max(0, Number(argv[++i]) || 0);
+    else if (a === "--apply") opts.apply = true;
   }
   return opts;
 }
 
-function main() {
-  const opts = parseArgs(process.argv);
-  const root = process.cwd();
-  const ticketPath = path.resolve(root, opts.ticket);
-  const ticket = validateTicket(JSON.parse(fs.readFileSync(ticketPath, "utf8")));
-  const ledgerPath = path.resolve(root, opts.ledger);
-  const outDir = path.resolve(root, opts.outDir);
-  fs.mkdirSync(outDir, { recursive: true });
+async function runSingleTicket(ticket, opts, ticketOutDir) {
+  const repoRoot = path.resolve(opts.repo);
+  const ledgerPath = path.resolve(opts.ledger);
+  const ledgerDir = path.dirname(ledgerPath);
+  const ledgerInContainer = "/sf-ledger/" + path.basename(ledgerPath);
+  const evidenceRoot = path.resolve(opts.outDir);
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  fs.mkdirSync(ticketOutDir, { recursive: true });
+  fs.mkdirSync(evidenceRoot, { recursive: true });
 
-  // 1. Refuse new work above ledger cap
-  const budget = checkBudget(ledgerPath);
+  // 1. Refuse new work when ledger cap or ticket.budgetUsd would exceed cap
+  const budget = checkBudget(ledgerPath, opts.budgetUsd, ticket.budgetUsd);
   if (!budget.ok) {
     console.error("LEAD REFUSED (BUDGET BLOCKED): " + budget.reason);
-    process.exit(2);
+    return { status: "budget_blocked", exitCode: 2 };
   }
   console.log("LEAD BUDGET OK: $" + budget.summary.totalUsd + "/$" + budget.summary.budgetUsd + " (ticket cap $" + ticket.budgetUsd + ")");
 
-  // 2. Lead container: mounts repo READ-ONLY (:ro,Z) and proves write attempt fails
-  const leadName = "sf-lead-" + process.pid;
-  const leadProbe = runPodman([
+  const budgetEnvArgs = opts.budgetUsd != null && Number.isFinite(opts.budgetUsd)
+    ? ["-e", "SF_BUDGET_USD=" + String(opts.budgetUsd)]
+    : [];
+
+  // 2. Lead container: mounts target repo READ-ONLY (:ro,Z) and proves write attempt fails
+  const leadName = safeContainerName("sf-lead", ticket.id);
+  const leadProbe = await runPodmanAsync([
     "run", "--rm", "--name", leadName, "--network", "sf",
     "--userns", "keep-id", "--user", "1000:1000",
-    "-v", root + ":/work:ro,Z",
+    "-v", repoRoot + ":/work:ro,Z",
     "-w", "/work",
     "localhost/sf-agent:local",
     "sh", "-c",
-    "if touch /work/.sf-lead-write-probe 2>/dev/null; then echo FAIL_WROTE; exit 1; fi; echo PASS lead-readonly write-blocked"
+    "if touch /work/.sf-lead-write-probe 2>/dev/null; then echo FAIL_WROTE; exit 1; fi; echo PASS lead-readonly write-blocked",
   ]);
   if (leadProbe.code !== 0 || !leadProbe.stdout.includes("PASS lead-readonly")) {
     console.error("FAIL lead read-only check:", leadProbe.stdout, leadProbe.stderr);
-    process.exit(1);
+    return { status: "error", exitCode: 1 };
   }
   console.log(leadProbe.stdout.trim());
 
+  const isLive = opts.mode === "demo" || opts.mode === "run";
   let leadBrief = "Split: 1 worker ticket (" + ticket.id + ") -> " + ticket.outcome;
-  if (opts.mode === "demo") {
+  if (isLive) {
     const leadPrompt = [
       "You are the Lead agent. You NEVER write code. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
-      JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints }),
+      JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
     ].join("\n");
-    const leadRun = runPodman([
-      "run", "--rm", "--name", leadName + "-plan", "--network", "sf",
+    const leadRun = await runPodmanAsync([
+      "run", "--rm", "--name", safeContainerName("sf-lead-plan", ticket.id), "--network", "sf",
       "--userns", "keep-id", "--user", "1000:1000",
-      "-v", root + ":/work:ro,Z",
-      "-v", path.join(root, "secrets") + ":/sf-secrets:ro,Z",
-      "-v", path.join(root, "evidence") + ":/sf-evidence:Z",
+      ...budgetEnvArgs,
+      "-v", repoRoot + ":/work:ro,Z",
+      "-v", FACTORY_ROOT + ":/sf-factory:ro,Z",
+      "-v", path.join(FACTORY_ROOT, "secrets") + ":/sf-secrets:ro,Z",
+      "-v", ledgerDir + ":/sf-ledger:Z",
       "-w", "/work",
       "localhost/sf-agent:local",
-      "node", "layers/2-agents/run-agent.mjs",
+      "node", "/sf-factory/layers/2-agents/run-agent.mjs",
       "--cli", ticket.cli || "claude",
       "--model", ticket.model || "claude-haiku-5-5",
       "--role", "lead",
       "--ticket", ticket.id,
       "--secrets", "/sf-secrets",
-      "--ledger", "/sf-evidence/ledger.jsonl",
+      "--ledger", ledgerInContainer,
+      "--est-usd", String(Math.min(0.1, ticket.budgetUsd)),
+      "--max-budget-usd", String(Math.min(0.25, ticket.budgetUsd)),
+      "--read-only-tools",
       "--prompt", leadPrompt,
     ]);
     if (leadRun.code !== 0) {
-      console.error("FAIL lead LLM split:", leadRun.stdout, leadRun.stderr);
-      process.exit(1);
+      console.error("FAIL lead LLM split:", redactSecrets(leadRun.stdout), redactSecrets(leadRun.stderr));
+      return { status: "error", exitCode: leadRun.code === 2 ? 2 : 1 };
     }
-    leadBrief = leadRun.stdout.trim();
+    leadBrief = redactSecrets(leadRun.stdout.trim());
   }
   console.log("LEAD SPLIT:\n" + leadBrief);
 
-  // 3. Dispatch worker in its own fresh container sf-worker-<n> on a repo copy
-  const workerCopy = copyRepoForWorker(root);
-  const workerName = "sf-worker-" + opts.workerIndex + "-" + process.pid;
+  // 3. Dispatch worker in its own fresh container on an isolated repo copy
+  const workerCopy = copyRepoForWorker(repoRoot);
+  const workerName = safeContainerName("sf-worker-" + opts.workerIndex, ticket.id);
   try {
     const commonMounts = [
       "-v", workerCopy + ":/work:Z",
-      "-v", path.join(root, "node_modules") + ":/work/node_modules:ro,Z",
-      "-v", path.join(root, "evidence") + ":/sf-evidence:Z",
+      "-v", FACTORY_ROOT + ":/sf-factory:ro,Z",
+      "-v", evidenceRoot + ":/sf-evidence:Z",
     ];
-
-    if (opts.mode === "demo") {
-      const workerPrompt = [
-        "Before editing, restate the goal and smallest change in 2 lines.",
-        "Ticket " + ticket.id + ": " + ticket.outcome,
-        "Constraints:",
-        ...ticket.constraints.map((c) => "- " + c),
-        "Edit app/src/features/counter/Counter.tsx now. Keep it minimal and clean.",
-      ].join("\n");
-      const wRun = runPodman([
-        "run", "--rm", "--name", workerName, "--network", "sf",
-        "--userns", "keep-id", "--user", "1000:1000",
-        ...commonMounts,
-        "-v", path.join(root, "secrets") + ":/sf-secrets:ro,Z",
-        "-w", "/work",
-        "localhost/sf-agent:local",
-        "node", "layers/2-agents/run-agent.mjs",
-        "--allow-write",
-        "--cli", ticket.cli || "claude",
-        "--model", ticket.model || "claude-haiku-5-5",
-        "--role", "worker",
-        "--ticket", ticket.id,
-        "--secrets", "/sf-secrets",
-        "--ledger", "/sf-evidence/ledger.jsonl",
-        "--prompt", workerPrompt,
-      ]);
-      fs.writeFileSync(path.join(outDir, "worker.log"), wRun.stdout + "\n" + wRun.stderr);
-      if (wRun.code !== 0) {
-        console.error("FAIL worker run exited", wRun.code);
-        process.exit(1);
-      }
-      console.log("PASS worker " + workerName + " finished");
-    } else if (opts.mode === "reject-mutant") {
-      const target = path.join(workerCopy, "app/src/features/counter/Counter.tsx");
-      const orig = fs.readFileSync(target, "utf8");
-      const broken = orig
-        .replace('import { useState } from "react";', 'import { useState, useEffect } from "react";')
-        .replace("const [count, setCount] = useState(0);", "const [count, setCount] = useState(0);\n  useEffect(() => {}, [count]);");
-      fs.writeFileSync(target, broken);
-      console.log("MUTANT worker " + workerName + " planted forbidden useEffect");
-    } else {
-      console.log("PASS worker " + workerName + " ready on isolated repo copy");
+    if (fs.existsSync(path.join(repoRoot, "node_modules"))) {
+      commonMounts.push("-v", path.join(repoRoot, "node_modules") + ":/work/node_modules:ro,Z");
     }
 
-    const diffRes = spawnSync("diff", ["-ru", path.join(root, "app"), path.join(workerCopy, "app")], { encoding: "utf8" });
-    const diffText = diffRes.stdout || "";
-    fs.writeFileSync(path.join(outDir, "worker.diff"), diffText);
+    let lastGateFailure = "";
+    let allPass = false;
+    let gateResults = [];
+    let diffText = "";
+    const maxAttempts = isLive ? opts.retries + 1 : 1;
 
-    // 4. Lead verifies worker result with Layer 4, 5, and 6 gates inside container
-    const verifyCmds = opts.mode === "demo"
-      ? ticket.verify
-      : [
-          "sh layers/4-codebase/check.sh",
-          "sh layers/5-cleanup/check.sh",
-          "node layers/6-proof/control.mjs --out /sf-evidence/layer2-check",
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (isLive) {
+        const promptParts = [
+          "Before editing, restate the goal and smallest change in 2 lines.",
+          "Ticket " + ticket.id + ": " + ticket.outcome,
+          "Lead brief:\n" + leadBrief,
+          "Constraints:",
+          ...ticket.constraints.map((c) => "- " + c),
         ];
+        if (Array.isArray(ticket.files) && ticket.files.length > 0) {
+          promptParts.push("Target files: " + ticket.files.join(", "));
+        }
+        if (lastGateFailure) {
+          promptParts.push("Previous attempt failed verification. Fix the root cause:\n" + lastGateFailure);
+        }
+        promptParts.push("Implement the minimal clean change now.");
 
-    const gateResults = [];
-    let allPass = true;
-    for (const cmd of verifyCmds) {
-      const gRun = runPodman([
-        "run", "--rm", "--name", workerName + "-gate", "--network", "sf",
-        "--userns", "keep-id", "--user", "1000:1000",
-        ...commonMounts,
-        "-w", "/work",
-        "localhost/sf-factory:local",
-        "sh", "-c", cmd,
-      ]);
-      const ok = gRun.code === 0;
-      gateResults.push({ cmd, ok, code: gRun.code, output: (gRun.stdout + "\n" + gRun.stderr).trim() });
-      console.log("GATE [" + (ok ? "PASS" : "FAIL") + "] " + cmd);
-      if (!ok) {
-        allPass = false;
-        console.log(gRun.stdout.slice(0, 600));
-        console.log(gRun.stderr.slice(0, 600));
-        break;
+        const wRun = await runPodmanAsync([
+          "run", "--rm", "--name", safeContainerName("sf-worker-" + opts.workerIndex, ticket.id + "-a" + attempt), "--network", "sf",
+          "--userns", "keep-id", "--user", "1000:1000",
+          ...budgetEnvArgs,
+          ...commonMounts,
+          "-v", path.join(FACTORY_ROOT, "secrets") + ":/sf-secrets:ro,Z",
+          "-v", ledgerDir + ":/sf-ledger:Z",
+          "-w", "/work",
+          "localhost/sf-agent:local",
+          "node", "/sf-factory/layers/2-agents/run-agent.mjs",
+          "--allow-write",
+          "--cli", ticket.cli || "claude",
+          "--model", ticket.model || "claude-haiku-5-5",
+          "--role", "worker",
+          "--ticket", ticket.id,
+          "--secrets", "/sf-secrets",
+          "--ledger", ledgerInContainer,
+          "--est-usd", String(Math.min(ticket.budgetUsd, 0.5)),
+          "--max-budget-usd", String(ticket.budgetUsd),
+          "--timeout-ms", String(ticket.timeoutMs || 300000),
+          "--prompt", promptParts.join("\n"),
+        ], { timeout: (ticket.timeoutMs || 300000) + 30000 });
+        fs.writeFileSync(path.join(ticketOutDir, "worker.log"), redactSecrets(wRun.stdout + "\n" + wRun.stderr));
+        if (wRun.code !== 0) {
+          console.error("FAIL worker run exited", wRun.code);
+          return { status: "error", exitCode: wRun.code === 2 ? 2 : 1 };
+        }
+        console.log("PASS worker " + workerName + " finished (attempt " + attempt + "/" + maxAttempts + ")");
+      } else if (opts.mode === "reject-mutant") {
+        const target = path.join(workerCopy, "app/src/features/counter/Counter.tsx");
+        const orig = fs.readFileSync(target, "utf8");
+        const broken = orig
+          .replace('import { useState } from "react";', 'import { useState, useEffect } from "react";')
+          .replace("const [count, setCount] = useState(0);", "const [count, setCount] = useState(0);\n  useEffect(() => {}, [count]);");
+        fs.writeFileSync(target, broken);
+        console.log("MUTANT worker " + workerName + " planted forbidden useEffect");
+      } else {
+        console.log("PASS worker " + workerName + " ready on isolated repo copy");
       }
+
+      diffText = computeRepoDiff(repoRoot, workerCopy);
+      fs.writeFileSync(path.join(ticketOutDir, "worker.diff"), redactSecrets(diffText));
+
+      // 4. Lead verifies worker result with gates inside container
+      const verifyCmds = isLive
+        ? ticket.verify
+        : [
+            "sh layers/4-codebase/check.sh",
+            "sh layers/5-cleanup/check.sh",
+            "node layers/6-proof/control.mjs --out /sf-evidence/layer2-check",
+          ];
+
+      gateResults = [];
+      allPass = true;
+      lastGateFailure = "";
+      for (let gi = 0; gi < verifyCmds.length; gi++) {
+        const cmd = verifyCmds[gi];
+        const gRun = await runPodmanAsync([
+          "run", "--rm", "--name", safeContainerName("sf-gate-" + gi, ticket.id), "--network", "sf",
+          "--userns", "keep-id", "--user", "1000:1000",
+          ...commonMounts,
+          "-w", "/work",
+          "localhost/sf-factory:local",
+          "sh", "-c", cmd,
+        ]);
+        const ok = gRun.code === 0;
+        const output = redactSecrets((gRun.stdout + "\n" + gRun.stderr).trim());
+        gateResults.push({ cmd, ok, code: gRun.code, output });
+        console.log("GATE [" + (ok ? "PASS" : "FAIL") + "] " + cmd);
+        if (!ok) {
+          allPass = false;
+          lastGateFailure = cmd + " (exit " + gRun.code + "):\n" + output.slice(0, 1200);
+          console.log(redactSecrets(gRun.stdout.slice(0, 600)));
+          console.log(redactSecrets(gRun.stderr.slice(0, 600)));
+          break;
+        }
+      }
+      if (allPass) break;
+    }
+
+    if (allPass && opts.apply && isLive) {
+      applyWorkerCopyToRepo(workerCopy, repoRoot);
+      console.log("APPLIED verified worker changes to " + repoRoot);
     }
 
     const status = allPass ? "done" : "rejected";
@@ -236,16 +343,79 @@ function main() {
       gates: gateResults.map(({ cmd, ok, code }) => ({ cmd, ok, code })),
       verifiedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(path.join(outDir, "result.json"), JSON.stringify(result, null, 2) + "\n");
+    fs.writeFileSync(path.join(ticketOutDir, "result.json"), JSON.stringify(result, null, 2) + "\n");
 
     if (!allPass) {
       console.error("LEAD STATUS: REJECTED ticket " + ticket.id + " (gate failed)");
-      process.exit(1);
+      return { status: "rejected", exitCode: 1 };
     }
     console.log("LEAD STATUS: DONE ticket " + ticket.id + " (all gates passed)");
+    return { status: "done", exitCode: 0 };
   } finally {
     fs.rmSync(workerCopy, { recursive: true, force: true });
   }
 }
 
-main();
+async function runQueue(opts) {
+  const queueDir = path.resolve(opts.queue);
+  const files = fs.readdirSync(queueDir).filter((f) => f.endsWith(".json")).sort();
+  if (files.length === 0) throw new Error("No ticket JSON files found in " + queueDir);
+  const tickets = files.map((f) => validateTicket(JSON.parse(fs.readFileSync(path.join(queueDir, f), "utf8"))));
+  const byId = new Map(tickets.map((t) => [t.id, t]));
+  const done = new Set();
+  const failed = new Set();
+  const running = new Set();
+  const order = [];
+  const effectiveConcurrency = opts.apply ? 1 : opts.concurrency;
+
+  while (done.size + failed.size < tickets.length) {
+    const ready = tickets.filter((t) =>
+      !done.has(t.id) &&
+      !failed.has(t.id) &&
+      !running.has(t.id) &&
+      (t.dependsOn || []).every((dep) => done.has(dep)),
+    );
+    if (ready.length === 0) {
+      const blocked = tickets.filter((t) => !done.has(t.id) && !failed.has(t.id)).map((t) => t.id);
+      throw new Error("Queue deadlock or failed dependency; cannot schedule: " + blocked.join(", "));
+    }
+    const batch = ready.slice(0, effectiveConcurrency);
+    await Promise.all(batch.map(async (t, idx) => {
+      running.add(t.id);
+      const tOut = path.join(path.resolve(opts.outDir), t.id);
+      const res = await runSingleTicket(t, { ...opts, workerIndex: String(idx + 1) }, tOut);
+      running.delete(t.id);
+      if (res.status === "done") {
+        done.add(t.id);
+        order.push(t.id);
+      } else {
+        failed.add(t.id);
+      }
+    }));
+    if (failed.size > 0) break;
+  }
+
+  const summary = { total: tickets.length, done: order, failed: Array.from(failed) };
+  fs.writeFileSync(path.join(path.resolve(opts.outDir), "queue-summary.json"), JSON.stringify(summary, null, 2) + "\n");
+  console.log("QUEUE SUMMARY: done=" + order.join(",") + " failed=" + Array.from(failed).join(","));
+  return failed.size === 0 ? 0 : 1;
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  if (opts.queue) {
+    const code = await runQueue(opts);
+    process.exit(code);
+  }
+  const ticketPath = path.resolve(opts.ticket);
+  const ticket = validateTicket(JSON.parse(fs.readFileSync(ticketPath, "utf8")));
+  const res = await runSingleTicket(ticket, opts, path.resolve(opts.outDir));
+  process.exit(res.exitCode);
+}
+
+if (import.meta.url === "file://" + process.argv[1]) {
+  main().catch((err) => {
+    console.error("ORCHESTRATOR ERROR:", err.message);
+    process.exit(1);
+  });
+}

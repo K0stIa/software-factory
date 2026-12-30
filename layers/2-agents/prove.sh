@@ -1,5 +1,6 @@
 #!/bin/sh
-# Layer 2 proof: clean head passes; bad worker output is rejected by lead; over-budget and concurrent races are refused.
+# Layer 2 proof: clean head passes; bad worker output is rejected; over-budget, ticket-cap,
+# concurrent budget races, DAG queue ordering, and secret redaction are verified.
 set -u
 tmp=$(mktemp -d /tmp/sf-prove-2.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
@@ -37,6 +38,19 @@ else
   fail=1
 fi
 
+echo "== mutant ticket-exceeds-remaining-budget =="
+cat > "$tmp/near-cap.jsonl" <<'JSONL'
+{"ts":"2026-12-30T00:00:00.000Z","cli":"claude","model":"claude-haiku-5-5","role":"worker","ticket":"t0","tokens":1000,"estUsd":99.6,"exitCode":0}
+JSONL
+out=$(node layers/2-agents/orchestrate.mjs --mode check --ledger "$tmp/near-cap.jsonl" --out "$tmp/ticket-cap" 2>&1); code=$?
+if [ "$code" -eq 2 ] && echo "$out" | grep -qF "LEAD REFUSED (BUDGET BLOCKED)"; then
+  echo "  CAUGHT exit=$code (ticket \$0.50 blocked with \$0.40 remaining)"
+else
+  echo "  SURVIVED exit=$code"
+  echo "$out" | sed 's/^/    /'
+  fail=1
+fi
+
 echo "== mutant concurrent-budget-race =="
 race_ledger="$tmp/race-ledger.jsonl"
 : > "$race_ledger"
@@ -57,5 +71,34 @@ else
   echo "  SURVIVED concurrent race: allowed=$ok_cnt blocked=$blk_cnt"
   fail=1
 fi
+
+echo "== check queue DAG ordering & secret redaction =="
+mkdir -p "$tmp/queue"
+cat > "$tmp/queue/02-second.json" <<'JSON'
+{"id":"t2-second","outcome":"Second step","constraints":["minimal"],"verify":["sh layers/4-codebase/check.sh"],"budgetUsd":0.2,"dependsOn":["t1-first"]}
+JSON
+cat > "$tmp/queue/01-first.json" <<'JSON'
+{"id":"t1-first","outcome":"First step","constraints":["minimal"],"verify":["sh layers/4-codebase/check.sh"],"budgetUsd":0.2}
+JSON
+out=$(node layers/2-agents/orchestrate.mjs --mode check --queue "$tmp/queue" --out "$tmp/queue-out" 2>&1); code=$?
+if [ "$code" -eq 0 ] && echo "$out" | grep -qF "QUEUE SUMMARY: done=t1-first,t2-second"; then
+  echo "  PASS queue DAG order: t1-first -> t2-second"
+else
+  echo "  FAIL queue DAG exit=$code"
+  echo "$out" | tail -n 10 | sed 's/^/    /'
+  fail=1
+fi
+
+node -e '
+import("./layers/2-agents/orchestrate.mjs").then(({ redactSecrets }) => {
+  const sample = "bot=123456789:AAFakeSecretTokenValue123456789012345 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig";
+  const clean = redactSecrets(sample);
+  if (clean.includes("AAFakeSecret") || clean.includes("eyJhbGci")) {
+    console.error("FAIL secret leaked:", clean);
+    process.exit(1);
+  }
+  console.log("  PASS secret redaction:", clean);
+});
+' || fail=1
 
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
