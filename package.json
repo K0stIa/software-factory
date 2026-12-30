@@ -1,0 +1,28 @@
+{
+  "name": "software-factory",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "oxlint --config layers/4-codebase/oxlintrc.json --deny-warnings app/src",
+    "deps": "depcruise --config layers/4-codebase/dependency-cruiser.cjs app/src",
+    "sg": "ast-grep scan --config layers/5-cleanup/sgconfig.yml app/src",
+    "knip": "knip",
+    "typecheck": "tsc -p app/tsconfig.json"
+  },
+  "devDependencies": {
+    "@ast-grep/cli": "0.51.4",
+    "@babel/core": "8.1.9",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "babel-plugin-react-compiler": "1.0.0",
+    "dependency-cruiser": "18.9.1",
+    "knip": "6.59.0",
+    "oxc-transform-react": "0.164.0",
+    "oxlint": "1.100.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "7.1.2",
+    "vite": "8.4.6"
+  }
+}

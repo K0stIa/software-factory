@@ -1,0 +1,16 @@
+{
+  "$schema": "../../node_modules/oxlint/configuration_schema.json",
+  "plugins": ["react", "typescript"],
+  "rules": {
+    "no-restricted-imports": ["error", {
+      "paths": [{
+        "name": "react",
+        "importNames": ["useEffect", "useLayoutEffect"],
+        "message": "Effects are banned in product code. Derive the value or handle it in the event."
+      }]
+    }],
+    "no-eval": "error",
+    "typescript/no-explicit-any": "error",
+    "react/rules-of-hooks": "error"
+  }
+}
