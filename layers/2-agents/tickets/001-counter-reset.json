@@ -1,0 +1,18 @@
+{
+  "id": "001-counter-reset",
+  "status": "pending",
+  "outcome": "Add a Reset button next to the counter button in app/src/features/counter/Counter.tsx that resets count to 0 when clicked. Keep the existing counter button text and increment behavior unchanged.",
+  "constraints": [
+    "Edit only app/src/features/counter/Counter.tsx",
+    "No useEffect, no any, no timers, no unused exports or comments",
+    "Must pass Layer 4 (codebase), Layer 5 (cleanup), and Layer 6 (proof + Reset journey)"
+  ],
+  "verify": [
+    "sh layers/4-codebase/check.sh",
+    "sh layers/5-cleanup/check.sh",
+    "node layers/6-proof/control.mjs --out /sf-evidence/layer2-demo --scenario layers/2-agents/verify-reset.mjs"
+  ],
+  "budgetUsd": 0.5,
+  "cli": "claude",
+  "model": "claude-haiku-5-5"
+}

@@ -10,5 +10,6 @@
       "project": ["src/**/*.{ts,tsx}", "vite.config.ts"]
     }
   },
-  "ignoreDependencies": []
+  "ignoreDependencies": [],
+  "ignoreBinaries": ["podman", "diff"]
 }
