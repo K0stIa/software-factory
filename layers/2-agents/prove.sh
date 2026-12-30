@@ -1,5 +1,5 @@
 #!/bin/sh
-# Layer 2 proof: clean head passes; bad worker output is rejected by lead; over-budget ledger is refused.
+# Layer 2 proof: clean head passes; bad worker output is rejected by lead; over-budget and concurrent races are refused.
 set -u
 tmp=$(mktemp -d /tmp/sf-prove-2.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
@@ -34,6 +34,27 @@ if [ "$code" -eq 2 ] && echo "$out" | grep -qF "LEAD REFUSED (BUDGET BLOCKED)"; 
 else
   echo "  SURVIVED exit=$code"
   echo "$out" | sed 's/^/    /'
+  fail=1
+fi
+
+echo "== mutant concurrent-budget-race =="
+race_ledger="$tmp/race-ledger.jsonl"
+: > "$race_ledger"
+pids=""
+for i in 1 2 3 4; do
+  (node layers/2-agents/ledger.mjs --ledger "$race_ledger" --budget-usd 1 --est-usd 0.4 --reserve > "$tmp/race-$i.out" 2>&1; echo $? > "$tmp/race-$i.code") &
+  pids="$pids $!"
+done
+for p in $pids; do wait "$p"; done
+ok_cnt=0; blk_cnt=0
+for i in 1 2 3 4; do
+  c=$(cat "$tmp/race-$i.code")
+  if [ "$c" -eq 0 ]; then ok_cnt=$((ok_cnt + 1)); elif [ "$c" -eq 2 ]; then blk_cnt=$((blk_cnt + 1)); fi
+done
+if [ "$ok_cnt" -eq 2 ] && [ "$blk_cnt" -eq 2 ]; then
+  echo "  CAUGHT concurrent race: allowed=$ok_cnt blocked=$blk_cnt (cap=1.00, est=0.40 x 4)"
+else
+  echo "  SURVIVED concurrent race: allowed=$ok_cnt blocked=$blk_cnt"
   fail=1
 fi
 

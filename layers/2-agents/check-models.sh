@@ -22,5 +22,5 @@ run_one "claude-sub" claude claude-haiku-5-5 CLAUDE_OK
 run_one "codex-sub"  codex  gpt-6-luna       CODEX_OK
 run_one "grok-sub"   grok   grok-4.7         GROK_OK
 
-node layers/2-agents/ledger.mjs check
+node layers/2-agents/ledger.mjs --check
 [ "$fail" -eq 0 ] && echo "check-models: ALL PASS" || { echo "check-models: FAIL"; exit 1; }

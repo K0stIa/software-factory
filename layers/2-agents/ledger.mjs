@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Budget ledger: tracks agent runs and estimated API-equivalent USD cost.
-// Enforces a hard cap before any new agent run starts.
+// Enforces a hard cap atomically before any new agent run starts (safe under concurrent workers).
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -8,43 +9,183 @@ export const DEFAULT_LEDGER = process.env.SF_LEDGER || "evidence/ledger.jsonl";
 export const DEFAULT_BUDGET_USD = Number(process.env.SF_BUDGET_USD || "100");
 export const DEFAULT_MAX_RUNS = Number(process.env.SF_MAX_RUNS || "200");
 
+const MICRO = 1_000_000;
+const LOCK_STALE_MS = 30_000;
+const LOCK_TIMEOUT_MS = 10_000;
+const DEFAULT_RESERVATION_TTL_MS = Number(process.env.SF_RESERVATION_TTL_MS || String(30 * 60 * 1000));
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function toMicro(usd) {
+  return Math.round(Number(usd || 0) * MICRO);
+}
+
+function sleepMs(ms) {
+  Atomics.wait(SLEEP_BUF, 0, 0, ms);
+}
+
+function reservationsDir(filePath) {
+  return path.resolve(filePath) + ".reservations";
+}
+
+function withLedgerLock(filePath, fn) {
+  const full = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  const lockPath = full + ".lock";
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }) + "\n");
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error("Timed out waiting for ledger lock: " + lockPath);
+      }
+      sleepMs(10);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+    fs.rmSync(lockPath, { force: true });
+  }
+}
+
 export function readLedger(filePath = DEFAULT_LEDGER) {
   if (!fs.existsSync(filePath)) return [];
-  const text = fs.readFileSync(filePath, "utf8").trim();
-  if (!text) return [];
-  return text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const text = fs.readFileSync(filePath, "utf8");
+  if (!text.trim()) return [];
+  const rows = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      rows.push(JSON.parse(line));
+    } catch {
+      process.stderr.write("WARN ledger: skipping malformed JSONL line " + (i + 1) + " in " + filePath + "\n");
+    }
+  }
+  return rows;
+}
+
+export function readReservations(filePath = DEFAULT_LEDGER) {
+  const dir = reservationsDir(filePath);
+  if (!fs.existsSync(dir)) return [];
+  const now = Date.now();
+  const active = [];
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    const p = path.join(dir, name);
+    try {
+      const rec = JSON.parse(fs.readFileSync(p, "utf8"));
+      if (now - Number(rec.tsMs || 0) > DEFAULT_RESERVATION_TTL_MS) {
+        fs.rmSync(p, { force: true });
+        continue;
+      }
+      active.push(rec);
+    } catch {
+      // ignore transient or corrupt reservation file
+    }
+  }
+  return active;
 }
 
 export function summarizeLedger(filePath = DEFAULT_LEDGER, budgetUsdOverride = null) {
   const rows = readLedger(filePath);
-  let totalUsd = 0;
+  const reservations = readReservations(filePath);
+  let committedMicro = 0;
   let totalTokens = 0;
   for (const r of rows) {
-    totalUsd += Number(r.estUsd || 0);
+    committedMicro += toMicro(r.estUsd);
     totalTokens += Number(r.tokens || 0);
+  }
+  let reservedMicro = 0;
+  for (const res of reservations) {
+    reservedMicro += toMicro(res.estUsd);
   }
   const budgetUsd = budgetUsdOverride != null && Number.isFinite(Number(budgetUsdOverride))
     ? Number(budgetUsdOverride)
     : Number(process.env.SF_BUDGET_USD || DEFAULT_BUDGET_USD);
   const maxRuns = Number(process.env.SF_MAX_RUNS || DEFAULT_MAX_RUNS);
+  const totalMicro = committedMicro + reservedMicro;
   return {
-    runs: rows.length,
+    runs: rows.length + reservations.length,
+    committedRuns: rows.length,
+    activeReservations: reservations.length,
     totalTokens,
-    totalUsd: Math.round(totalUsd * 10000) / 10000,
+    committedUsd: Math.round((committedMicro / MICRO) * 10000) / 10000,
+    reservedUsd: Math.round((reservedMicro / MICRO) * 10000) / 10000,
+    totalUsd: Math.round((totalMicro / MICRO) * 10000) / 10000,
     budgetUsd,
     maxRuns,
   };
 }
 
-export function checkBudget(filePath = DEFAULT_LEDGER, budgetUsdOverride = null) {
+export function checkBudget(filePath = DEFAULT_LEDGER, budgetUsdOverride = null, estUsd = 0) {
   const s = summarizeLedger(filePath, budgetUsdOverride);
-  if (s.totalUsd >= s.budgetUsd) {
-    return { ok: false, reason: `budget cap reached ($${s.totalUsd} >= $${s.budgetUsd})`, summary: s };
+  const spentMicro = toMicro(s.committedUsd) + toMicro(s.reservedUsd);
+  const capMicro = toMicro(s.budgetUsd);
+  const estMicro = toMicro(estUsd);
+  if (estMicro > 0) {
+    if (spentMicro + estMicro > capMicro) {
+      return {
+        ok: false,
+        reason: "budget cap would be exceeded ($" + s.totalUsd + " + $" + estUsd + " > $" + s.budgetUsd + ")",
+        summary: s,
+      };
+    }
+  } else if (spentMicro >= capMicro) {
+    return { ok: false, reason: "budget cap reached ($" + s.totalUsd + " >= $" + s.budgetUsd + ")", summary: s };
   }
   if (s.runs >= s.maxRuns) {
-    return { ok: false, reason: `run-count cap reached (${s.runs} >= ${s.maxRuns})`, summary: s };
+    return { ok: false, reason: "run-count cap reached (" + s.runs + " >= " + s.maxRuns + ")", summary: s };
   }
   return { ok: true, summary: s };
+}
+
+export function reserveBudget(filePath = DEFAULT_LEDGER, opts = {}) {
+  const estUsd = typeof opts.estUsd === "number" && Number.isFinite(opts.estUsd) && opts.estUsd > 0
+    ? opts.estUsd
+    : 0.05;
+  const budgetUsdOverride = opts.budgetUsd ?? null;
+  return withLedgerLock(filePath, () => {
+    const check = checkBudget(filePath, budgetUsdOverride, estUsd);
+    if (!check.ok) return { ok: false, reason: check.reason, summary: check.summary };
+    const dir = reservationsDir(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const id = Date.now() + "-" + process.pid + "-" + crypto.randomBytes(4).toString("hex");
+    const rec = {
+      id,
+      tsMs: Date.now(),
+      estUsd,
+      cli: opts.cli || "unknown",
+      model: opts.model || "default",
+      role: opts.role || "adhoc",
+      ticket: opts.ticket || null,
+    };
+    const tmp = path.join(dir, ".tmp-" + id);
+    const dst = path.join(dir, id + ".json");
+    fs.writeFileSync(tmp, JSON.stringify(rec) + "\n");
+    fs.renameSync(tmp, dst);
+    return { ok: true, id, estUsd, summary: summarizeLedger(filePath, budgetUsdOverride) };
+  });
+}
+
+export function releaseReservation(filePath = DEFAULT_LEDGER, id = null) {
+  if (!id) return;
+  fs.rmSync(path.join(reservationsDir(filePath), id + ".json"), { force: true });
 }
 
 export function estimateUsd(tokens) {
@@ -53,9 +194,8 @@ export function estimateUsd(tokens) {
   return 0.05;
 }
 
-export function recordRun(entry, filePath = DEFAULT_LEDGER) {
+export function recordRun(entry, filePath = DEFAULT_LEDGER, reservationId = null) {
   const full = path.resolve(filePath);
-  fs.mkdirSync(path.dirname(full), { recursive: true });
   const tokens = Number(entry.tokens || 0);
   const estUsd = typeof entry.estUsd === "number" && Number.isFinite(entry.estUsd) && entry.estUsd >= 0
     ? Math.round(entry.estUsd * 1000000) / 1000000
@@ -69,23 +209,33 @@ export function recordRun(entry, filePath = DEFAULT_LEDGER) {
     tokens,
     estUsd,
     exitCode: entry.exitCode ?? 0,
+    ...(entry.timedOut ? { timedOut: true } : {}),
   };
-  fs.appendFileSync(full, JSON.stringify(row) + "\n");
-  return row;
+  return withLedgerLock(full, () => {
+    fs.appendFileSync(full, JSON.stringify(row) + "\n");
+    if (reservationId) releaseReservation(full, reservationId);
+    return row;
+  });
 }
 
-// CLI mode: node ledger.mjs [--ledger path] [--budget-usd num] [--check]
+// CLI mode: node ledger.mjs [--ledger path] [--budget-usd num] [--est-usd num] [--check|check] [--reserve]
 if (import.meta.url === "file://" + process.argv[1]) {
   const args = process.argv.slice(2);
   let ledgerPath = DEFAULT_LEDGER;
   let budgetOverride = null;
+  let estUsd = 0;
   let doCheck = false;
+  let doReserve = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--ledger") ledgerPath = args[++i];
     else if (args[i] === "--budget-usd") budgetOverride = Number(args[++i]);
-    else if (args[i] === "--check") doCheck = true;
+    else if (args[i] === "--est-usd") estUsd = Number(args[++i]);
+    else if (args[i] === "--check" || args[i] === "check") doCheck = true;
+    else if (args[i] === "--reserve") doReserve = true;
   }
-  const res = checkBudget(ledgerPath, budgetOverride);
+  const res = doReserve
+    ? reserveBudget(ledgerPath, { estUsd: estUsd > 0 ? estUsd : 0.05, budgetUsd: budgetOverride })
+    : checkBudget(ledgerPath, budgetOverride, estUsd);
   console.log(JSON.stringify(res));
-  if (doCheck && !res.ok) process.exit(2);
+  if ((doCheck || doReserve) && !res.ok) process.exit(2);
 }
