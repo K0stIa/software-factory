@@ -1,10 +1,11 @@
 #!/bin/sh
-# Stages local claude, codex, grok ELF binaries and public MIT pstack skills into a temporary
-# build context, builds localhost/sf-agent:local, and removes the temporary staging directory.
+# Stages local claude, codex (+ helper binaries), grok ELFs and public MIT pstack skills into a
+# temporary build context, builds localhost/sf-agent:local, and removes the temporary staging directory.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d /tmp/sf-agent-build.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin"
 
 for bin in claude codex grok; do
   src=$(command -v "$bin" || true)
@@ -13,7 +14,15 @@ for bin in claude codex grok; do
     exit 1
   fi
   real=$(readlink -f "$src")
-  cp "$real" "$tmp/$bin"
+  cp "$real" "$tmp/bin/$bin"
+  if [ "$bin" = "codex" ]; then
+    codex_dir=$(dirname "$real")
+    for helper in codex-code-mode-host codex-exec-server; do
+      if [ -f "$codex_dir/$helper" ]; then
+        cp "$(readlink -f "$codex_dir/$helper")" "$tmp/bin/$helper"
+      fi
+    done
+  fi
 done
 
 pstack_src="${PSTACK_SRC:-$HOME/pstack/skills}"
