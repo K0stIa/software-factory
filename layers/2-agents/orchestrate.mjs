@@ -480,16 +480,50 @@ async function runQueue(opts) {
   return failed.size === 0 ? 0 : 1;
 }
 
+function acquireOutLock(outDir) {
+  const dir = path.resolve(outDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = path.join(dir, ".orchestrate.lock");
+  for (let i = 0; i < 2; i++) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+      fs.closeSync(fd);
+      return () => { try { fs.rmSync(lockPath, { force: true }); } catch {} };
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      let alive = false;
+      try {
+        const rec = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+        if (rec && Number.isInteger(rec.pid)) {
+          try { process.kill(rec.pid, 0); alive = true; } catch {}
+        }
+      } catch {}
+      if (alive) {
+        throw new Error("Another orchestrator is already running for outDir: " + dir);
+      }
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
+  throw new Error("Could not acquire orchestrator lock: " + lockPath);
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
-  if (opts.queue) {
-    const code = await runQueue(opts);
-    process.exit(code);
+  const releaseLock = acquireOutLock(opts.outDir);
+  try {
+    if (opts.queue) {
+      const code = await runQueue(opts);
+      process.exitCode = code;
+      return;
+    }
+    const ticketPath = path.resolve(opts.ticket);
+    const ticket = validateTicket(JSON.parse(fs.readFileSync(ticketPath, "utf8")));
+    const res = await runSingleTicket(ticket, opts, path.resolve(opts.outDir));
+    process.exitCode = res.exitCode;
+  } finally {
+    releaseLock();
   }
-  const ticketPath = path.resolve(opts.ticket);
-  const ticket = validateTicket(JSON.parse(fs.readFileSync(ticketPath, "utf8")));
-  const res = await runSingleTicket(ticket, opts, path.resolve(opts.outDir));
-  process.exit(res.exitCode);
 }
 
 if (import.meta.url === "file://" + process.argv[1]) {
