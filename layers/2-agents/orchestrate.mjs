@@ -174,6 +174,12 @@ function parseArgs(argv) {
     stopAt: null,
     maxMinutes: null,
     keepGoing: true,
+    review: false,
+    reviewRounds: 2,
+    reviewCli: "claude",
+    reviewModel: "claude-sonnet-5-5",
+    reviewFile: null,
+    branchPrefix: null,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -201,6 +207,12 @@ function parseArgs(argv) {
     else if (a === "--stop-at") opts.stopAt = argv[++i];
     else if (a === "--max-minutes") opts.maxMinutes = Number(argv[++i]);
     else if (a === "--fail-fast") opts.keepGoing = false;
+    else if (a === "--review") opts.review = true;
+    else if (a === "--review-rounds") opts.reviewRounds = Math.max(1, Number(argv[++i]) || 2);
+    else if (a === "--review-cli") opts.reviewCli = argv[++i];
+    else if (a === "--review-model") opts.reviewModel = argv[++i];
+    else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
+    else if (a === "--branch-prefix") opts.branchPrefix = argv[++i];
   }
   return opts;
 }
@@ -412,6 +424,32 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
           break;
         }
       }
+      if (allPass && (opts.review || opts.reviewFile)) {
+        const rev = await runBlindReview({
+          ticket,
+          diffText,
+          workerCopy,
+          ticketOutDir,
+          round: attempt,
+          cli: opts.reviewCli,
+          model: opts.reviewModel,
+          reviewFile: opts.reviewFile,
+          runPodmanAsync,
+          safeContainerName,
+          redactSecrets,
+        });
+        gateResults.push({
+          cmd: "blind-review",
+          ok: rev.ok,
+          code: rev.ok ? 0 : 1,
+          output: rev.ok ? "PASS" : "FAIL: " + rev.findings.join(" | "),
+        });
+        console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review: " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
+        if (!rev.ok) {
+          allPass = false;
+          lastGateFailure = "blind-review FAIL:\n" + rev.findings.map((f) => "- " + f).join("\n");
+        }
+      }
       if (allPass) break;
       if (lastGateFailure && lastGateFailure === previousGateFailure) {
         console.log("RETRY STOP: attempt " + attempt + " failed the same gate with the same output; retrying cannot help");
@@ -421,7 +459,13 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
     }
 
     let commitSha = null;
-    if (allPass && opts.apply && isLive) {
+    let ticketBranch = null;
+    if (allPass && opts.apply && opts.branchPrefix) {
+      const br = commitOnBranch({ workerCopy, repoRoot, ticketId: ticket.id, branchPrefix: opts.branchPrefix, applyFn: applyWorkerCopyToRepo, commitFn: gitCheckpointCommit });
+      ticketBranch = br.branch;
+      commitSha = br.sha;
+      console.log("BRANCH COMMIT: " + ticketBranch + " @ " + (commitSha || "no-changes") + " (restored " + br.baseRef + ")");
+    } else if (allPass && opts.apply && isLive) {
       const oldPkgPath = path.join(repoRoot, "package.json");
       const newPkgPath = path.join(workerCopy, "package.json");
       const oldPkg = fs.existsSync(oldPkgPath) ? fs.readFileSync(oldPkgPath, "utf8") : null;
@@ -457,6 +501,7 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
       workerContainer: workerName,
       status,
       commitSha,
+      branch: ticketBranch,
       leadBrief,
       diffBytes: diffText.length,
       diffStats,
@@ -744,7 +789,8 @@ export async function runAcceptancePhase(opts, queueTickets, queueCode) {
 
 // ---- Lead planning phase: the lead writes the ticket DAG, the orchestrator validates and writes it ----
 import { parsePlan, validatePlan } from "./plan.mjs";
-import { countDiffStats, parseStopDeadline, isPastDeadline, parkTicket } from "./caps.mjs";
+import { countDiffStats, parseStopDeadline, isPastDeadline, parkTicket, commitOnBranch } from "./caps.mjs";
+import { runBlindReview } from "./review.mjs";
 
 function planLeadPrompt(checklist, errors, previous) {
   const lines = [

@@ -211,4 +211,71 @@ else
   echo "  SURVIVED mutant shift-stop exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
 fi
 
+
+echo "--- Mutant: blind diff reviewer FAIL rejects passing ticket ---"
+rv="$tmp/review"
+mkdir -p "$rv"
+printf 'FAIL\n- Counter.tsx:5 weakened assertion in test\n' > "$rv/fail.txt"
+printf 'Looks mostly good to me, probably ship it\n' > "$rv/ambig.txt"
+printf 'PASS\n' > "$rv/pass.txt"
+out=$(node layers/2-agents/orchestrate.mjs --mode check --repo "$PWD" --out "$rv/out-fail" --review-file "$rv/fail.txt" 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "GATE [FAIL] blind-review:" && [ -f "$rv/out-fail/parked/001-counter-reset/NOTES.md" ]; then
+  echo "  CAUGHT mutant blind-review-fail exit=$code: $(echo "$out" | grep -F 'GATE [FAIL] blind-review:')"
+else
+  echo "  SURVIVED mutant blind-review-fail exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+out=$(node layers/2-agents/orchestrate.mjs --mode check --repo "$PWD" --out "$rv/out-ambig" --review-file "$rv/ambig.txt" 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "ambiguous reviewer output"; then
+  echo "  CAUGHT mutant blind-review-ambiguous exit=$code: $(echo "$out" | grep -F 'ambiguous reviewer output')"
+else
+  echo "  SURVIVED mutant blind-review-ambiguous exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+out=$(node layers/2-agents/orchestrate.mjs --mode check --repo "$PWD" --out "$rv/out-pass" --review-file "$rv/pass.txt" 2>&1); code=$?
+if [ "$code" -eq 0 ] && echo "$out" | grep -qF "GATE [PASS] blind-review: PASS"; then
+  echo "  PASS blind-review PASS accepted"
+else
+  echo "  FAIL blind-review PASS rejected exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+
+echo "--- Check: --branch-prefix creates isolated local ticket branch without mutating base branch ---"
+br="$tmp/branch-repo"
+wc="$tmp/branch-worker"
+mkdir -p "$br" "$wc"
+git -C "$br" init -q -b main
+git -C "$br" config user.name "sf-test"
+git -C "$br" config user.email "sf-test@local"
+echo "hello" > "$br/README.md"
+git -C "$br" add README.md && git -C "$br" commit -q -m "init"
+cp "$br/README.md" "$wc/README.md"
+echo "feature" > "$wc/feature.txt"
+node --input-type=module -e '
+  import fs from "node:fs";
+  import path from "node:path";
+  import { spawnSync } from "node:child_process";
+  import { commitOnBranch } from "./layers/2-agents/caps.mjs";
+  const repo = process.argv[1];
+  const wc = process.argv[2];
+  const base = spawnSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const br = commitOnBranch({
+    workerCopy: wc,
+    repoRoot: repo,
+    ticketId: "001-branch-test",
+    branchPrefix: "night/",
+    applyFn: (src, dst) => fs.cpSync(path.join(src, "feature.txt"), path.join(dst, "feature.txt")),
+    commitFn: (r, id) => {
+      spawnSync("git", ["-C", r, "add", "-A"]);
+      spawnSync("git", ["-C", r, "commit", "-m", "feat(factory): apply ticket " + id]);
+      return spawnSync("git", ["-C", r, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).stdout.trim();
+    },
+  });
+  const mainNow = spawnSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const curBranch = spawnSync("git", ["-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const featSha = spawnSync("git", ["-C", repo, "rev-parse", br.branch], { encoding: "utf8" }).stdout.trim();
+  if (curBranch !== "main" || mainNow !== base || featSha === base || fs.existsSync(path.join(repo, "feature.txt"))) {
+    console.error("FAIL branch isolation", { curBranch, mainNow, base, featSha });
+    process.exit(1);
+  }
+  console.log("  PASS branch-per-ticket isolated " + br.branch + " @ " + br.sha + " (base " + br.baseRef + " unchanged)");
+' "$br" "$wc" || { echo "  FAIL branch-per-ticket check"; fail=1; }
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }

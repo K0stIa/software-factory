@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -76,4 +77,30 @@ export function parkTicket(outDir, ticket, { reason, diffText = "", diffStats = 
   fs.mkdirSync(outDir, { recursive: true });
   fs.appendFileSync(path.join(outDir, "questions.md"), qLine);
   return parkDir;
+}
+
+export function sanitizeBranchName(prefix, ticketId) {
+  return (String(prefix) + String(ticketId)).replace(/[^a-zA-Z0-9._/-]/g, "-").replace(new RegExp("/+", "g"), "/");
+}
+
+function gitRun(repoRoot, args) {
+  const r = spawnSync("git", ["-C", repoRoot, ...args], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error("git " + args.join(" ") + " failed: " + (r.stderr || r.stdout));
+  return (r.stdout || "").trim();
+}
+
+export function commitOnBranch({ workerCopy, repoRoot, ticketId, branchPrefix, applyFn, commitFn }) {
+  if (!fs.existsSync(path.join(repoRoot, ".git"))) {
+    throw new Error("--branch-prefix requires a git repository at " + repoRoot);
+  }
+  const baseRef = gitRun(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const branch = sanitizeBranchName(branchPrefix, ticketId);
+  gitRun(repoRoot, ["checkout", "-B", branch]);
+  try {
+    applyFn(workerCopy, repoRoot);
+    const sha = commitFn(repoRoot, ticketId);
+    return { branch, sha, baseRef };
+  } finally {
+    gitRun(repoRoot, ["checkout", baseRef]);
+  }
 }
