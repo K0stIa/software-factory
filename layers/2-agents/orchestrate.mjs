@@ -15,6 +15,7 @@ import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 
 const FACTORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const REQUIRED_FIELDS = ["id", "outcome", "constraints", "verify", "budgetUsd"];
+const INSTALL_CMD = /\bnpm\s+(install|ci|i)\b/;
 const SKIP_COPY = new Set([".git", "node_modules", "secrets", "evidence"]);
 
 const SECRET_PATTERNS = [
@@ -275,6 +276,11 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
     if (fs.existsSync(path.join(repoRoot, "node_modules"))) {
       commonMounts.push("-v", path.join(repoRoot, "node_modules") + ":/work/node_modules:ro,Z");
     }
+    // Install gates must be able to write node_modules; give them a private copy instead of the read-only mount.
+    const installMounts = commonMounts.slice(0, 6);
+    if (fs.existsSync(path.join(repoRoot, "node_modules")) && !fs.existsSync(path.join(workerCopy, "node_modules"))) {
+      fs.cpSync(path.join(repoRoot, "node_modules"), path.join(workerCopy, "node_modules"), { recursive: true });
+    }
 
     let lastGateFailure = "";
     let allPass = false;
@@ -360,7 +366,7 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
           "run", "--rm", "--name", safeContainerName("sf-gate-" + gi, ticket.id), "--network", "sf",
           "--userns", "keep-id", "--user", "1000:1000",
           "-e", "SF_FACTORY_DIR=/sf-factory",
-          ...commonMounts,
+          ...(INSTALL_CMD.test(cmd) ? installMounts : commonMounts),
           "-w", "/work",
           "localhost/sf-factory:local",
           "sh", "-c", cmd,
