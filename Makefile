@@ -2,7 +2,7 @@
 COMPOSE := podman compose -f compose.yaml
 RUN := $(COMPOSE) exec -T factory
 
-.PHONY: image up down check check-0 check-4 prove-4 check-5 prove-5
+.PHONY: image up down check check-0 check-4 prove-4 check-5 prove-5 check-6 prove-6
 
 image:
 	$(COMPOSE) build
@@ -28,4 +28,10 @@ check-5:
 prove-5:
 	$(RUN) sh layers/5-cleanup/prove.sh
 
-check: check-0 check-4 check-5
+check-6:
+	$(RUN) sh layers/6-proof/check.sh
+
+prove-6:
+	$(RUN) sh layers/6-proof/prove.sh
+
+check: check-0 check-4 check-5 check-6

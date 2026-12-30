@@ -20,6 +20,7 @@
     "knip": "6.59.0",
     "oxc-transform-react": "0.164.0",
     "oxlint": "1.100.0",
+    "playwright": "^1.66.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "typescript": "7.1.2",
