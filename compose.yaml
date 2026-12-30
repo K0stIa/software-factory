@@ -20,3 +20,4 @@ services:
 networks:
   sf:
     name: sf
+    external: true
