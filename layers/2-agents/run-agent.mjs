@@ -4,7 +4,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { checkBudget, reserveBudget, releaseReservation, recordRun, DEFAULT_LEDGER } from "./ledger.mjs";
+import { checkBudget, reserveBudget, claimForkReservation, releaseReservation, recordRun, DEFAULT_LEDGER } from "./ledger.mjs";
 
 const ALLOWED_CLIS = new Set(["claude", "codex", "grok"]);
 const SENSITIVE_ENV_RE = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|CREDENTIALS)/i;
@@ -34,6 +34,9 @@ function parseArgs(argv) {
     allowWrite: false,
     readOnlyTools: false,
     noLedgerWrite: false,
+    fork: null,
+    forkRun: null,
+    reservation: null,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -53,6 +56,9 @@ function parseArgs(argv) {
     else if (a === "--allow-write") opts.allowWrite = true;
     else if (a === "--read-only-tools") opts.readOnlyTools = true;
     else if (a === "--no-ledger-write") opts.noLedgerWrite = true;
+    else if (a === "--fork") opts.fork = argv[++i];
+    else if (a === "--fork-run") opts.forkRun = argv[++i];
+    else if (a === "--reservation") opts.reservation = argv[++i];
   }
   if (!ALLOWED_CLIS.has(opts.cli)) {
     throw new Error("Unknown --cli: " + opts.cli + " (allowed: " + Array.from(ALLOWED_CLIS).join(", ") + ")");
@@ -115,7 +121,7 @@ if (opts.noLedgerWrite) {
   }
   remainingUsd = Math.max(0.01, budget.summary.budgetUsd - budget.summary.totalUsd);
 } else {
-  const resv = reserveBudget(opts.ledger, {
+  const resv = opts.reservation ? claimForkReservation(opts.ledger, opts.reservation, opts.budgetUsd) : reserveBudget(opts.ledger, {
     estUsd: opts.estUsd,
     budgetUsd: opts.budgetUsd,
     cli: opts.cli,
@@ -128,7 +134,9 @@ if (opts.noLedgerWrite) {
     process.exit(2);
   }
   reservationId = resv.id;
-  remainingUsd = Math.max(0.01, resv.summary.budgetUsd - (resv.summary.totalUsd - opts.estUsd));
+  remainingUsd = opts.reservation
+    ? resv.estUsd
+    : Math.max(0.01, resv.summary.budgetUsd - (resv.summary.totalUsd - opts.estUsd));
 }
 
 const tmp = fs.mkdtempSync("/tmp/sf-run-");
@@ -236,6 +244,8 @@ try {
       estUsd,
       exitCode,
       timedOut,
+      fork: opts.fork,
+      forkRun: opts.forkRun,
     }, opts.ledger, reservationId);
   } else {
     releaseReservation(opts.ledger, reservationId);

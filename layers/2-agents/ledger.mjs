@@ -183,6 +183,56 @@ export function reserveBudget(filePath = DEFAULT_LEDGER, opts = {}) {
   });
 }
 
+// Reserve the full budget of every fork under one lock, or reserve nothing.
+export function reserveForks(filePath, { count, estUsd, budgetUsd = null, ticket, cli, model }) {
+  return withLedgerLock(filePath, () => {
+    const total = Math.round(estUsd * count * MICRO) / MICRO;
+    const check = checkBudget(filePath, budgetUsd, total);
+    if (!check.ok) return { ok: false, reason: check.reason };
+    if (check.summary.runs + count > check.summary.maxRuns) {
+      return { ok: false, reason: "run-count cap would be exceeded (" + check.summary.runs + " + " + count + " > " + check.summary.maxRuns + ")" };
+    }
+    const dir = reservationsDir(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const runId = crypto.randomBytes(6).toString("hex");
+    const forks = [];
+    try {
+      for (let i = 1; i <= count; i++) {
+        const id = Date.now() + "-" + process.pid + "-" + crypto.randomBytes(4).toString("hex");
+        const fork = "fork-" + i;
+        const rec = { id, tsMs: Date.now(), estUsd, cli: cli || "claude", model: model || "default", role: "worker", ticket, fork, forkRun: runId };
+        forks.push({ index: i, id: fork, reservationId: id, runId });
+        fs.writeFileSync(path.join(dir, id + ".json"), JSON.stringify(rec) + "\n");
+      }
+    } catch (err) {
+      for (const f of forks) fs.rmSync(path.join(dir, f.reservationId + ".json"), { force: true });
+      throw err;
+    }
+    return { ok: true, forks, runId };
+  });
+}
+
+export function refreshReservations(filePath, ids) {
+  return withLedgerLock(filePath, () => {
+    const active = new Map(readReservations(filePath).map((r) => [r.id, r]));
+    for (const id of ids) {
+      const rec = active.get(id);
+      if (!rec) continue;
+      rec.tsMs = Date.now();
+      const dir = reservationsDir(filePath);
+      const tmp = path.join(dir, ".tmp-" + id);
+      fs.writeFileSync(tmp, JSON.stringify(rec) + "\n");
+      fs.renameSync(tmp, path.join(dir, id + ".json"));
+    }
+  });
+}
+
+export function claimForkReservation(filePath, id, budgetUsd = null) {
+  const rec = readReservations(filePath).find((r) => r.id === id && r.fork);
+  if (!rec) return { ok: false, reason: "fork reservation is missing or expired" };
+  return { ok: true, id, estUsd: rec.estUsd, summary: summarizeLedger(filePath, budgetUsd) };
+}
+
 export function releaseReservation(filePath = DEFAULT_LEDGER, id = null) {
   if (!id) return;
   fs.rmSync(path.join(reservationsDir(filePath), id + ".json"), { force: true });
@@ -210,6 +260,8 @@ export function recordRun(entry, filePath = DEFAULT_LEDGER, reservationId = null
     estUsd,
     exitCode: entry.exitCode ?? 0,
     ...(entry.timedOut ? { timedOut: true } : {}),
+    ...(entry.fork ? { fork: entry.fork } : {}),
+    ...(entry.forkRun ? { forkRun: entry.forkRun } : {}),
   };
   return withLedgerLock(full, () => {
     fs.appendFileSync(full, JSON.stringify(row) + "\n");

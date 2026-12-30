@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkBudget, summarizeLedger, DEFAULT_LEDGER } from "./ledger.mjs";
+import { checkBudget, summarizeLedger, reserveForks, releaseReservation, refreshReservations, readLedger, DEFAULT_LEDGER } from "./ledger.mjs";
 import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 
 const FACTORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -51,7 +51,17 @@ export function validateTicket(ticket) {
   if (ticket.dependsOn !== undefined && !Array.isArray(ticket.dependsOn)) {
     throw new Error("Ticket dependsOn must be an array of ticket ids");
   }
+  if (ticket.forks !== undefined) checkForks(ticket.forks);
   return ticket;
+}
+
+function checkForks(n) {
+  if (!Number.isInteger(n) || n < 1) throw new Error("forks must be a positive integer, got " + JSON.stringify(n));
+  return n;
+}
+
+function forkCount(ticket, opts) {
+  return checkForks(ticket.forks !== undefined ? ticket.forks : (opts.forks ?? 1));
 }
 
 function runPodmanAsync(args, opts = {}) {
@@ -86,10 +96,10 @@ function copyRepoForWorker(repoRoot) {
   return tmp;
 }
 
-function computeRepoDiff(repoRoot, workerCopy) {
+function computeRepoDiff(repoRoot, workerCopy, includeNewFiles = false) {
   const diffRes = spawnSync(
     "diff",
-    ["-ru", "-x", ".git", "-x", "node_modules", "-x", "secrets", "-x", "evidence", repoRoot, workerCopy],
+    [includeNewFiles ? "-ruN" : "-ru", "-x", ".git", "-x", "node_modules", "-x", "secrets", "-x", "evidence", repoRoot, workerCopy],
     { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
   );
   return diffRes.stdout || "";
@@ -156,6 +166,8 @@ function parseArgs(argv) {
     outDir: "evidence/layer2",
     workerIndex: "1",
     concurrency: 1,
+    concurrencyExplicit: false,
+    forks: 1,
     retries: 0,
     apply: false,
     commit: false,
@@ -191,7 +203,12 @@ function parseArgs(argv) {
     else if (a === "--budget-usd") opts.budgetUsd = Number(argv[++i]);
     else if (a === "--out") opts.outDir = argv[++i];
     else if (a === "--worker") opts.workerIndex = argv[++i];
-    else if (a === "--concurrency") opts.concurrency = Math.max(1, Number(argv[++i]) || 1);
+    else if (a === "--concurrency") { opts.concurrency = Math.max(1, Number(argv[++i]) || 1); opts.concurrencyExplicit = true; }
+    else if (a === "--forks") {
+      const raw = argv[++i];
+      if (!raw || !/^[1-9][0-9]*$/.test(raw)) throw new Error("--forks must be a positive integer");
+      opts.forks = checkForks(Number(raw));
+    }
     else if (a === "--retries") opts.retries = Math.max(0, Number(argv[++i]) || 0);
     else if (a === "--apply") opts.apply = true;
     else if (a === "--commit") opts.commit = true;
@@ -218,84 +235,297 @@ function parseArgs(argv) {
 }
 
 async function runSingleTicket(ticket, opts, ticketOutDir) {
+  if (opts.fork) return runTicket(ticket, opts, ticketOutDir);
+  const count = forkCount(ticket, opts);
+  if (count === 1) return runTicket(ticket, opts, ticketOutDir);
+
+  const ledgerPath = path.resolve(opts.ledger);
+  const live = opts.mode === "demo" || opts.mode === "run";
+  if (live) {
+    // The lead brief also needs room; refuse before starting any container.
+    const leadUsd = Math.min(0.1, ticket.budgetUsd);
+    const pre = checkBudget(ledgerPath, opts.budgetUsd, ticket.budgetUsd * count + leadUsd);
+    if (!pre.ok) {
+      console.error("LEAD REFUSED (BUDGET BLOCKED): " + count + " forks: " + pre.reason);
+      return { status: "budget_blocked", exitCode: 2 };
+    }
+  }
+  const reserved = reserveForks(ledgerPath, {
+    count,
+    estUsd: ticket.budgetUsd,
+    budgetUsd: opts.budgetUsd,
+    ticket: ticket.id,
+    cli: ticket.cli || "claude",
+    model: ticket.model || "claude-haiku-5-5",
+  });
+  if (!reserved.ok) {
+    console.error("LEAD REFUSED (BUDGET BLOCKED): " + count + " forks: " + reserved.reason);
+    return { status: "budget_blocked", exitCode: 2 };
+  }
+  console.log("FORKS RESERVED: " + count + " x $" + ticket.budgetUsd + " for ticket " + ticket.id);
+  try {
+    return await runTicket(ticket, { ...opts, forkGroup: reserved.forks }, ticketOutDir);
+  } finally {
+    for (const f of reserved.forks) releaseReservation(ledgerPath, f.reservationId);
+  }
+}
+
+// Only gate-passing forks are ranked. Default rule follows the night-factory article:
+// smaller net diff, then faster verification, then lower cost, then lower fork number.
+function compareForks(a, b) {
+  const net = (f) => f.state.diffStats.added - f.state.diffStats.removed;
+  return net(a) - net(b)
+    || a.gateMs - b.gateMs
+    || a.costUsd - b.costUsd
+    || a.index - b.index;
+}
+
+async function runForks(ticket, opts, ticketOutDir, leadBrief) {
+  const group = opts.forkGroup;
+  const ledgerPath = path.resolve(opts.ledger);
+  const repoRoot = path.resolve(opts.repo);
+  const evidenceRoot = path.resolve(opts.outDir);
+  const forksDir = path.join(ticketOutDir, "forks");
+  // Keep artifacts from earlier runs out of this run's selection.
+  if (fs.existsSync(forksDir)) {
+    const previous = path.join(ticketOutDir, "forks-previous-" + Date.now());
+    fs.renameSync(forksDir, previous);
+  }
+  fs.mkdirSync(forksDir, { recursive: true });
+
+  const limit = opts.concurrencyExplicit ? Math.min(group.length, Math.max(1, Math.floor(opts.concurrency))) : group.length;
+  const forks = group.map((f) => ({
+    ...f,
+    count: group.length,
+    leadBrief,
+    outDir: path.join(forksDir, f.id),
+    state: null,
+  }));
+  // All forks start from the same files, even when concurrency queues some of them.
+  const copies = [];
+  try {
+    for (const f of forks) {
+      f.workerCopy = copyRepoForWorker(repoRoot);
+      copies.push(f.workerCopy);
+      f.evidenceDir = path.join(f.outDir, "evidence");
+      fs.mkdirSync(f.evidenceDir, { recursive: true });
+      for (const source of [evidenceRoot, ticketOutDir]) {
+        const checklist = path.join(source, "acceptance.json");
+        if (fs.existsSync(checklist)) fs.copyFileSync(checklist, path.join(f.evidenceDir, "acceptance.json"));
+      }
+    }
+
+    let next = 0;
+    await Promise.all(Array.from({ length: limit }, async () => {
+      while (next < forks.length) {
+        const f = forks[next++];
+        try {
+          refreshReservations(ledgerPath, group.map((g) => g.reservationId));
+          const res = await runTicket(ticket, { ...opts, forkGroup: null, fork: f }, f.outDir);
+          if (!f.state) {
+            const diffPath = path.join(f.outDir, "worker.diff");
+            f.state = {
+              allPass: false,
+              gateResults: [],
+              diffText: computeRepoDiff(repoRoot, f.workerCopy, true),
+              diffStats: null,
+              lastGateFailure: "worker " + res.status + " (exit " + res.exitCode + ")",
+              workerName: "sf-worker-" + f.id,
+            };
+            f.state.diffStats = countDiffStats(f.state.diffText);
+            fs.writeFileSync(diffPath, redactSecrets(f.state.diffText));
+          }
+          f.exitCode = res.exitCode;
+        } catch (err) {
+          f.exitCode = 1;
+          f.state = {
+            allPass: false, gateResults: [], diffText: "", diffStats: { added: 0, removed: 0, total: 0 },
+            lastGateFailure: redactSecrets(err.message), workerName: "sf-worker-" + f.id,
+          };
+        } finally {
+          releaseReservation(ledgerPath, f.reservationId);
+          refreshReservations(ledgerPath, group.map((g) => g.reservationId));
+        }
+        f.costUsd = readLedger(ledgerPath)
+          .filter((r) => r.ticket === ticket.id && r.fork === f.id && r.forkRun === f.runId)
+          .reduce((sum, r) => sum + Number(r.estUsd || 0), 0);
+        f.gateMs = f.gateMs || 0;
+      }
+    }));
+
+    const ranked = forks.filter((f) => f.state && f.state.allPass).sort(compareForks);
+    let winner = null;
+    let reviewRound = 0;
+    for (const f of ranked) {
+      if (opts.review || opts.reviewFile) {
+        if (reviewRound >= (opts.reviewRounds || 2)) break;
+        reviewRound++;
+        const rev = await runBlindReview({
+          ticket,
+          diffText: f.state.diffText,
+          workerCopy: f.workerCopy,
+          ticketOutDir: f.outDir,
+          round: reviewRound,
+          cli: opts.reviewCli,
+          model: opts.reviewModel,
+          reviewFile: opts.reviewFile,
+          runPodmanAsync,
+          safeContainerName,
+          redactSecrets,
+        });
+        f.state.gateResults.push({
+          cmd: "blind-review", ok: rev.ok, code: rev.ok ? 0 : 1,
+          output: rev.ok ? "PASS" : "FAIL: " + rev.findings.join(" | "),
+        });
+        f.review = rev.ok ? "PASS" : "FAIL";
+        console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review " + f.id + ": " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
+        if (!rev.ok) {
+          f.state.allPass = false;
+          f.state.lastGateFailure = "blind-review FAIL:\n" + rev.findings.map((x) => "- " + x).join("\n");
+          continue;
+        }
+      }
+      winner = f;
+      break;
+    }
+
+    const rule = "gates passed; smallest net diff; fastest verification; lowest cost; lowest fork number; blind review must pass when enabled";
+    const summary = {
+      winner: winner ? winner.id : null,
+      rule,
+      forks: forks.map((f) => {
+        const info = {
+          fork: f.id,
+          status: f === winner ? "winner" : f.state.allPass ? "passed" : "failed",
+          diffStats: f.state.diffStats,
+          netDiff: f.state.diffStats.added - f.state.diffStats.removed,
+          gateMs: Math.round(f.gateMs),
+          costUsd: f.costUsd,
+          review: f.review || null,
+          gates: f.state.gateResults.map(({ cmd, ok, code }) => ({ cmd, ok, code })),
+        };
+        fs.writeFileSync(path.join(f.outDir, "result.json"), JSON.stringify(info, null, 2) + "\n");
+        return info;
+      }),
+    };
+    fs.writeFileSync(path.join(forksDir, "selection.json"), JSON.stringify(summary, null, 2) + "\n");
+
+    const chosen = winner || forks.find((f) => f.review === "FAIL") || forks[0];
+    for (const name of ["worker.diff", "worker.log"]) {
+      const src = path.join(chosen.outDir, name);
+      const dst = path.join(ticketOutDir, name);
+      if (fs.existsSync(src)) fs.copyFileSync(src, dst);
+      else fs.rmSync(dst, { force: true });
+    }
+
+    const state = { ...chosen.state };
+    if (winner) {
+      console.log("FORK WINNER: " + winner.id + " (net diff " + (state.diffStats.added - state.diffStats.removed) + ", gates " + Math.round(winner.gateMs) + "ms, cost $" + winner.costUsd.toFixed(4) + ")");
+    } else {
+      state.allPass = false;
+      state.lastGateFailure = "all " + forks.length + " forks failed; " + forks.map((f) => f.id + ": " + String(f.state.lastGateFailure || "failed").split("\n")[0]).join("; ");
+    }
+    return await finishTicket({
+      ticket, opts, ticketOutDir, repoRoot,
+      workerCopy: chosen.workerCopy,
+      isLive: opts.mode === "demo" || opts.mode === "run",
+      leadBrief,
+      ...state,
+      extra: { forks: summary },
+    });
+  } finally {
+    for (const c of copies) fs.rmSync(c, { recursive: true, force: true });
+  }
+}
+
+async function runTicket(ticket, opts, ticketOutDir) {
   const repoRoot = path.resolve(opts.repo);
   const ledgerPath = path.resolve(opts.ledger);
   const ledgerDir = path.dirname(ledgerPath);
   const ledgerInContainer = "/sf-ledger/" + path.basename(ledgerPath);
-  const evidenceRoot = path.resolve(opts.outDir);
+  const evidenceRoot = opts.fork ? opts.fork.evidenceDir : path.resolve(opts.outDir);
   fs.mkdirSync(ledgerDir, { recursive: true });
   fs.mkdirSync(ticketOutDir, { recursive: true });
   fs.mkdirSync(evidenceRoot, { recursive: true });
 
   // 1. Refuse new work when ledger cap or ticket.budgetUsd would exceed cap
-  const budget = checkBudget(ledgerPath, opts.budgetUsd, ticket.budgetUsd);
-  if (!budget.ok) {
-    console.error("LEAD REFUSED (BUDGET BLOCKED): " + budget.reason);
-    return { status: "budget_blocked", exitCode: 2 };
+  if (!opts.fork && !opts.forkGroup) {
+    const budget = checkBudget(ledgerPath, opts.budgetUsd, ticket.budgetUsd);
+    if (!budget.ok) {
+      console.error("LEAD REFUSED (BUDGET BLOCKED): " + budget.reason);
+      return { status: "budget_blocked", exitCode: 2 };
+    }
+    console.log("LEAD BUDGET OK: $" + budget.summary.totalUsd + "/$" + budget.summary.budgetUsd + " (ticket cap $" + ticket.budgetUsd + ")");
   }
-  console.log("LEAD BUDGET OK: $" + budget.summary.totalUsd + "/$" + budget.summary.budgetUsd + " (ticket cap $" + ticket.budgetUsd + ")");
 
   const budgetEnvArgs = opts.budgetUsd != null && Number.isFinite(opts.budgetUsd)
     ? ["-e", "SF_BUDGET_USD=" + String(opts.budgetUsd)]
     : [];
 
-  // 2. Lead container: mounts target repo READ-ONLY (:ro,Z) and proves write attempt fails
-  const leadName = safeContainerName("sf-lead", ticket.id);
-  const leadProbe = await runPodmanAsync([
-    "run", "--rm", "--name", leadName, "--network", "sf",
-    "--userns", "keep-id", "--user", "1000:1000",
-    "-v", repoRoot + ":/work:ro,Z",
-    "-w", "/work",
-    "localhost/sf-agent:local",
-    "sh", "-c",
-    "if touch /work/.sf-lead-write-probe 2>/dev/null; then echo FAIL_WROTE; exit 1; fi; echo PASS lead-readonly write-blocked",
-  ]);
-  if (leadProbe.code !== 0 || !leadProbe.stdout.includes("PASS lead-readonly")) {
-    console.error("FAIL lead read-only check:", leadProbe.stdout, leadProbe.stderr);
-    return { status: "error", exitCode: 1 };
-  }
-  console.log(leadProbe.stdout.trim());
-
   const isLive = opts.mode === "demo" || opts.mode === "run";
-  let leadBrief = "Split: 1 worker ticket (" + ticket.id + ") -> " + ticket.outcome;
-  if (isLive) {
-    const leadPrompt = [
-      "You are the Lead agent. You NEVER write code. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
-      JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
-    ].join("\n");
-    const leadRun = await runPodmanAsync([
-      "run", "--rm", "--name", safeContainerName("sf-lead-plan", ticket.id), "--network", "sf",
+  let leadBrief;
+  if (opts.fork) {
+    leadBrief = opts.fork.leadBrief;
+  } else {
+    // 2. Lead container: mounts target repo READ-ONLY (:ro,Z) and proves write attempt fails
+    const leadName = safeContainerName("sf-lead", ticket.id);
+    const leadProbe = await runPodmanAsync([
+      "run", "--rm", "--name", leadName, "--network", "sf",
       "--userns", "keep-id", "--user", "1000:1000",
-      ...budgetEnvArgs,
       "-v", repoRoot + ":/work:ro,Z",
-      "-v", FACTORY_ROOT + ":/sf-factory:ro,Z",
-      "-v", path.join(FACTORY_ROOT, "secrets") + ":/sf-secrets:ro,Z",
-      "-v", ledgerDir + ":/sf-ledger:Z",
       "-w", "/work",
       "localhost/sf-agent:local",
-      "node", "/sf-factory/layers/2-agents/run-agent.mjs",
-      "--cli", ticket.leadCli || ticket.cli || "claude",
-      "--model", ticket.leadModel || ticket.model || "claude-haiku-5-5",
-      "--role", "lead",
-      "--ticket", ticket.id,
-      "--secrets", "/sf-secrets",
-      "--ledger", ledgerInContainer,
-      "--est-usd", String(Math.min(0.1, ticket.budgetUsd)),
-      "--max-budget-usd", String(Math.min(0.25, ticket.budgetUsd)),
-      "--read-only-tools",
-      "--prompt", leadPrompt,
+      "sh", "-c",
+      "if touch /work/.sf-lead-write-probe 2>/dev/null; then echo FAIL_WROTE; exit 1; fi; echo PASS lead-readonly write-blocked",
     ]);
-    if (leadRun.code !== 0) {
-      console.error("FAIL lead LLM split:", redactSecrets(leadRun.stdout), redactSecrets(leadRun.stderr));
-      return { status: "error", exitCode: leadRun.code === 2 ? 2 : 1 };
+    if (leadProbe.code !== 0 || !leadProbe.stdout.includes("PASS lead-readonly")) {
+      console.error("FAIL lead read-only check:", leadProbe.stdout, leadProbe.stderr);
+      return { status: "error", exitCode: 1 };
     }
-    leadBrief = redactSecrets(leadRun.stdout.trim());
+    console.log(leadProbe.stdout.trim());
+
+    leadBrief = "Split: 1 worker ticket (" + ticket.id + ") -> " + ticket.outcome;
+    if (isLive) {
+      const leadPrompt = [
+        "You are the Lead agent. You NEVER write code. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
+        JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
+      ].join("\n");
+      const leadRun = await runPodmanAsync([
+        "run", "--rm", "--name", safeContainerName("sf-lead-plan", ticket.id), "--network", "sf",
+        "--userns", "keep-id", "--user", "1000:1000",
+        ...budgetEnvArgs,
+        "-v", repoRoot + ":/work:ro,Z",
+        "-v", FACTORY_ROOT + ":/sf-factory:ro,Z",
+        "-v", path.join(FACTORY_ROOT, "secrets") + ":/sf-secrets:ro,Z",
+        "-v", ledgerDir + ":/sf-ledger:Z",
+        "-w", "/work",
+        "localhost/sf-agent:local",
+        "node", "/sf-factory/layers/2-agents/run-agent.mjs",
+        "--cli", ticket.leadCli || ticket.cli || "claude",
+        "--model", ticket.leadModel || ticket.model || "claude-haiku-5-5",
+        "--role", "lead",
+        "--ticket", ticket.id,
+        "--secrets", "/sf-secrets",
+        "--ledger", ledgerInContainer,
+        "--est-usd", String(Math.min(0.1, ticket.budgetUsd)),
+        "--max-budget-usd", String(Math.min(0.25, ticket.budgetUsd)),
+        "--read-only-tools",
+        "--prompt", leadPrompt,
+      ]);
+      if (leadRun.code !== 0) {
+        console.error("FAIL lead LLM split:", redactSecrets(leadRun.stdout), redactSecrets(leadRun.stderr));
+        return { status: "error", exitCode: leadRun.code === 2 ? 2 : 1 };
+      }
+      leadBrief = redactSecrets(leadRun.stdout.trim());
+    }
+    console.log("LEAD SPLIT:\n" + leadBrief);
+
   }
-  console.log("LEAD SPLIT:\n" + leadBrief);
+  if (opts.forkGroup) return runForks(ticket, opts, ticketOutDir, leadBrief);
 
   // 3. Dispatch worker in its own fresh container on an isolated repo copy
-  const workerCopy = copyRepoForWorker(repoRoot);
-  const workerName = safeContainerName("sf-worker-" + opts.workerIndex, ticket.id);
+  const workerCopy = opts.fork ? opts.fork.workerCopy : copyRepoForWorker(repoRoot);
+  const workerName = safeContainerName("sf-worker-" + opts.workerIndex + (opts.fork ? "-" + opts.fork.id : ""), ticket.id);
   try {
     const commonMounts = [
       "-v", workerCopy + ":/work:Z",
@@ -335,10 +565,26 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
         if (lastGateFailure) {
           promptParts.push("Previous attempt failed verification. Fix the root cause:\n" + lastGateFailure);
         }
+        if (opts.fork) {
+          promptParts.push(opts.fork.index === 1
+            ? "You are attempt 1 of " + opts.fork.count + " on this ticket. Take the most obvious approach."
+            : "You are attempt " + opts.fork.index + " of " + opts.fork.count + " on this ticket. Attempt 1 is taking the most obvious approach. Take a genuinely different one: different data flow or a smaller change that solves the same outcome. Same verify, same constraints, same budget.");
+        }
         promptParts.push("Implement the minimal clean change now.");
 
+        let forkRemaining = ticket.budgetUsd;
+        if (opts.fork && attempt > 1) {
+          const spent = readLedger(ledgerPath)
+            .filter((r) => r.ticket === ticket.id && r.fork === opts.fork.id && r.forkRun === opts.fork.runId)
+            .reduce((sum, r) => sum + Number(r.estUsd || 0), 0);
+          forkRemaining = Math.round((ticket.budgetUsd - spent) * 1000000) / 1000000;
+          if (forkRemaining <= 0) {
+            console.error("FAIL " + opts.fork.id + ": fork budget exhausted");
+            return { status: "error", exitCode: 2 };
+          }
+        }
         const wRun = await runPodmanAsync([
-          "run", "--rm", "--name", safeContainerName("sf-worker-" + opts.workerIndex, ticket.id + "-a" + attempt), "--network", "sf",
+          "run", "--rm", "--name", safeContainerName("sf-worker-" + opts.workerIndex + (opts.fork ? "-" + opts.fork.id : ""), ticket.id + "-a" + attempt), "--network", "sf",
           "--userns", "keep-id", "--user", "1000:1000",
           ...budgetEnvArgs,
           ...commonMounts,
@@ -354,9 +600,14 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
           "--ticket", ticket.id,
           "--secrets", "/sf-secrets",
           "--ledger", ledgerInContainer,
-          "--est-usd", String(Math.min(ticket.budgetUsd, 0.5)),
-          "--max-budget-usd", String(ticket.budgetUsd),
+          "--est-usd", String(opts.fork && attempt > 1 ? forkRemaining : Math.min(ticket.budgetUsd, 0.5)),
+          "--max-budget-usd", String(opts.fork && attempt > 1 ? forkRemaining : ticket.budgetUsd),
           "--timeout-ms", String(ticket.timeoutMs || 300000),
+          ...(opts.fork ? [
+            "--fork", opts.fork.id,
+            "--fork-run", opts.fork.runId,
+            ...(attempt === 1 ? ["--reservation", opts.fork.reservationId] : []),
+          ] : []),
           "--prompt", promptParts.join("\n"),
         ], { timeout: (ticket.timeoutMs || 300000) + 30000 });
         fs.writeFileSync(path.join(ticketOutDir, "worker.log"), redactSecrets(wRun.stdout + "\n" + wRun.stderr));
@@ -377,7 +628,7 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
         console.log("PASS worker " + workerName + " ready on isolated repo copy");
       }
 
-      diffText = computeRepoDiff(repoRoot, workerCopy);
+      diffText = computeRepoDiff(repoRoot, workerCopy, Boolean(opts.fork));
       diffStats = countDiffStats(diffText);
       fs.writeFileSync(path.join(ticketOutDir, "worker.diff"), redactSecrets(diffText));
 
@@ -393,6 +644,7 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
       gateResults = [];
       allPass = true;
       lastGateFailure = "";
+      const gateStart = performance.now();
       const maxDiff = Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines;
       if (maxDiff != null && maxDiff > 0 && diffStats.total > maxDiff) {
         const msg = "diff-budget: " + diffStats.total + " changed lines (+" + diffStats.added + "/-" + diffStats.removed + ") exceeds cap " + maxDiff;
@@ -424,7 +676,8 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
           break;
         }
       }
-      if (allPass && (opts.review || opts.reviewFile)) {
+      if (opts.fork) opts.fork.gateMs = performance.now() - gateStart;
+      if (!opts.fork && allPass && (opts.review || opts.reviewFile)) {
         const rev = await runBlindReview({
           ticket,
           diffText,
@@ -458,74 +711,84 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
       previousGateFailure = lastGateFailure;
     }
 
-    let commitSha = null;
-    let ticketBranch = null;
-    if (allPass && opts.apply && opts.branchPrefix) {
-      const br = commitOnBranch({ workerCopy, repoRoot, ticketId: ticket.id, branchPrefix: opts.branchPrefix, applyFn: applyWorkerCopyToRepo, commitFn: gitCheckpointCommit });
-      ticketBranch = br.branch;
-      commitSha = br.sha;
-      console.log("BRANCH COMMIT: " + ticketBranch + " @ " + (commitSha || "no-changes") + " (restored " + br.baseRef + ")");
-    } else if (allPass && opts.apply && isLive) {
-      const oldPkgPath = path.join(repoRoot, "package.json");
-      const newPkgPath = path.join(workerCopy, "package.json");
-      const oldPkg = fs.existsSync(oldPkgPath) ? fs.readFileSync(oldPkgPath, "utf8") : null;
-      const newPkg = fs.existsSync(newPkgPath) ? fs.readFileSync(newPkgPath, "utf8") : null;
-      applyWorkerCopyToRepo(workerCopy, repoRoot);
-      console.log("APPLIED verified worker changes to " + repoRoot);
-      if (newPkg && (newPkg !== oldPkg || !fs.existsSync(path.join(repoRoot, "node_modules")))) {
-        console.log("SYNCING target node_modules via npm install...");
-        const inst = await runPodmanAsync([
-          "run", "--rm", "--name", safeContainerName("sf-npm", ticket.id), "--network", "sf",
-          "--userns", "keep-id", "--user", "1000:1000",
-          "-v", repoRoot + ":/work:Z",
-          "-w", "/work",
-          "localhost/sf-factory:local",
-          "npm", "install", "--no-audit", "--no-fund",
-        ], { timeout: 300000 });
-        if (inst.code !== 0) {
-          console.error("FAIL post-apply npm install:", inst.stdout.slice(-600), inst.stderr.slice(-600));
-          return { status: "error", exitCode: 1 };
-        }
-        console.log("PASS target node_modules synced");
-      }
-      if (opts.commit) {
-        commitSha = gitCheckpointCommit(repoRoot, ticket.id);
-        if (commitSha) console.log("COMMITTED checkpoint " + commitSha + " for " + ticket.id);
-      }
+    const state = { workerName, allPass, gateResults, diffText, diffStats, lastGateFailure, lastWorkerLog };
+    if (opts.fork) {
+      opts.fork.state = state;
+      return { status: allPass ? "done" : "rejected", exitCode: allPass ? 0 : 1 };
     }
-
-    const status = allPass ? "done" : "rejected";
-    const result = {
-      ticketId: ticket.id,
-      mode: opts.mode,
-      workerContainer: workerName,
-      status,
-      commitSha,
-      branch: ticketBranch,
-      leadBrief,
-      diffBytes: diffText.length,
-      diffStats,
-      gates: gateResults.map(({ cmd, ok, code }) => ({ cmd, ok, code })),
-      verifiedAt: new Date().toISOString(),
-    };
-    fs.writeFileSync(path.join(ticketOutDir, "result.json"), JSON.stringify(result, null, 2) + "\n");
-
-    if (!allPass) {
-      const parkDir = parkTicket(path.resolve(opts.outDir), ticket, {
-        reason: "gate_failed",
-        diffText: redactSecrets(diffText),
-        diffStats,
-        failedGate: lastGateFailure,
-        workerLog: lastWorkerLog,
-      });
-      console.error("LEAD STATUS: REJECTED ticket " + ticket.id + " (notes: " + parkDir + ")");
-      return { status: "rejected", exitCode: 1 };
-    }
-    console.log("LEAD STATUS: DONE ticket " + ticket.id + " (all gates passed)");
-    return { status: "done", exitCode: 0 };
+    return await finishTicket({ ticket, opts, ticketOutDir, repoRoot, workerCopy, isLive, leadBrief, ...state });
   } finally {
-    fs.rmSync(workerCopy, { recursive: true, force: true });
+    if (!opts.fork) fs.rmSync(workerCopy, { recursive: true, force: true });
   }
+}
+
+async function finishTicket({ ticket, opts, ticketOutDir, repoRoot, workerCopy, isLive, leadBrief, workerName, allPass, gateResults, diffText, diffStats, lastGateFailure, lastWorkerLog = "", extra = {} }) {
+  let commitSha = null;
+  let ticketBranch = null;
+  if (allPass && opts.apply && opts.branchPrefix) {
+    const br = commitOnBranch({ workerCopy, repoRoot, ticketId: ticket.id, branchPrefix: opts.branchPrefix, applyFn: applyWorkerCopyToRepo, commitFn: gitCheckpointCommit });
+    ticketBranch = br.branch;
+    commitSha = br.sha;
+    console.log("BRANCH COMMIT: " + ticketBranch + " @ " + (commitSha || "no-changes") + " (restored " + br.baseRef + ")");
+  } else if (allPass && opts.apply && isLive) {
+    const oldPkgPath = path.join(repoRoot, "package.json");
+    const newPkgPath = path.join(workerCopy, "package.json");
+    const oldPkg = fs.existsSync(oldPkgPath) ? fs.readFileSync(oldPkgPath, "utf8") : null;
+    const newPkg = fs.existsSync(newPkgPath) ? fs.readFileSync(newPkgPath, "utf8") : null;
+    applyWorkerCopyToRepo(workerCopy, repoRoot);
+    console.log("APPLIED verified worker changes to " + repoRoot);
+    if (newPkg && (newPkg !== oldPkg || !fs.existsSync(path.join(repoRoot, "node_modules")))) {
+      console.log("SYNCING target node_modules via npm install...");
+      const inst = await runPodmanAsync([
+        "run", "--rm", "--name", safeContainerName("sf-npm", ticket.id), "--network", "sf",
+        "--userns", "keep-id", "--user", "1000:1000",
+        "-v", repoRoot + ":/work:Z",
+        "-w", "/work",
+        "localhost/sf-factory:local",
+        "npm", "install", "--no-audit", "--no-fund",
+      ], { timeout: 300000 });
+      if (inst.code !== 0) {
+        console.error("FAIL post-apply npm install:", inst.stdout.slice(-600), inst.stderr.slice(-600));
+        return { status: "error", exitCode: 1 };
+      }
+      console.log("PASS target node_modules synced");
+    }
+    if (opts.commit) {
+      commitSha = gitCheckpointCommit(repoRoot, ticket.id);
+      if (commitSha) console.log("COMMITTED checkpoint " + commitSha + " for " + ticket.id);
+    }
+  }
+
+  const status = allPass ? "done" : "rejected";
+  const result = {
+    ticketId: ticket.id,
+    mode: opts.mode,
+    workerContainer: workerName,
+    status,
+    commitSha,
+    branch: ticketBranch,
+    leadBrief,
+    diffBytes: diffText.length,
+    diffStats,
+    gates: gateResults.map(({ cmd, ok, code }) => ({ cmd, ok, code })),
+    verifiedAt: new Date().toISOString(),
+    ...extra,
+  };
+  fs.writeFileSync(path.join(ticketOutDir, "result.json"), JSON.stringify(result, null, 2) + "\n");
+
+  if (!allPass) {
+    const parkDir = parkTicket(path.resolve(opts.outDir), ticket, {
+      reason: "gate_failed",
+      diffText: redactSecrets(diffText),
+      diffStats,
+      failedGate: lastGateFailure,
+      workerLog: lastWorkerLog,
+    });
+    console.error("LEAD STATUS: REJECTED ticket " + ticket.id + " (notes: " + parkDir + ")");
+    return { status: "rejected", exitCode: 1 };
+  }
+  console.log("LEAD STATUS: DONE ticket " + ticket.id + " (all gates passed)");
+  return { status: "done", exitCode: 0 };
 }
 
 async function runQueue(opts) {
@@ -591,7 +854,17 @@ async function runQueue(opts) {
       }
       break;
     }
-    const batch = ready.slice(0, effectiveConcurrency);
+    let batch = ready.slice(0, effectiveConcurrency);
+    if (opts.concurrencyExplicit && ready.some((t) => forkCount(t, opts) > 1)) {
+      batch = [];
+      let slots = 0;
+      for (const t of ready) {
+        const need = Math.min(forkCount(t, opts), Math.max(1, Math.floor(opts.concurrency)));
+        if (batch.length > 0 && (opts.apply || slots + need > opts.concurrency)) break;
+        batch.push(t);
+        slots += need;
+      }
+    }
     await Promise.all(batch.map(async (t, idx) => {
       running.add(t.id);
       const tOut = path.join(path.resolve(opts.outDir), t.id);
@@ -870,11 +1143,11 @@ export async function runPlanPhase(opts) {
   let verdict = null;
   if (opts.planFile) {
     tickets = parsePlan(fs.readFileSync(path.resolve(opts.planFile), "utf8"));
-    verdict = validatePlan(tickets, { checklist, remainingUsd });
+    verdict = validatePlan(tickets, { checklist, remainingUsd, forks: opts.forks });
     console.log("PLAN SOURCE: file " + opts.planFile);
   } else if (opts.resume && fs.existsSync(planPath)) {
     tickets = parsePlan(fs.readFileSync(planPath, "utf8"));
-    verdict = validatePlan(tickets, { checklist, remainingUsd });
+    verdict = validatePlan(tickets, { checklist, remainingUsd, forks: opts.forks });
     console.log("PLAN SOURCE: resumed " + planPath);
   } else {
     let errors = [];
@@ -889,7 +1162,7 @@ export async function runPlanPhase(opts) {
       }
       try {
         tickets = parsePlan(leadRun.stdout);
-        verdict = validatePlan(tickets, { checklist, remainingUsd });
+        verdict = validatePlan(tickets, { checklist, remainingUsd, forks: opts.forks });
       } catch (err) {
         tickets = null;
         verdict = { ok: false, errors: ["plan is not valid JSON: " + err.message], coverage: {}, budgetSum: 0 };
