@@ -50,7 +50,7 @@ $RUN_MATH sh -eu -c '
   head -n 15 "$tmp/out.txt"
 '
 
-echo "[mutant 4/4] Bombadil: planted UI bug in isolated temp copy of formatCount (renders 1 clicks)"
+echo "[mutant 4/5] Bombadil: planted UI bug in isolated temp copy of formatCount (renders 1 clicks)"
 podman compose -f compose.yaml exec -T factory sh -eu -c '
   tmp=$(mktemp -d /tmp/sf-bomb-m.XXXXXX)
   trap "rm -rf $tmp" EXIT
@@ -68,3 +68,20 @@ podman compose -f compose.yaml exec -T factory sh -eu -c '
 '
 
 echo "prove-7: ALL MUTANTS CAUGHT"
+
+echo "[mutant 5/5] TLA+: Dispatch without the Plan guard (ticket dispatched before the lead plan)"
+$RUN_MATH sh -eu -c '
+  tmp=$(mktemp -d /tmp/sf-tla-m5.XXXXXX)
+  trap "rm -rf $tmp" EXIT
+  cp layers/7-math/tla/TicketLifecycle.tla layers/7-math/tla/TicketLifecycle.cfg "$tmp/"
+  guard=$(grep -n -x -F "  /\ planned" "$tmp/TicketLifecycle.tla" | cut -d: -f1)
+  test "$(echo "$guard" | wc -l)" -eq 1
+  sed -i "${guard}d" "$tmp/TicketLifecycle.tla"
+  if tlc -workers 1 -metadir "$tmp/meta" -config "$tmp/TicketLifecycle.cfg" "$tmp/TicketLifecycle.tla" >"$tmp/out.txt" 2>&1; then
+    echo "FAIL: TLA+ plan mutant survived"
+    exit 1
+  fi
+  grep -q "Invariant DispatchRequiresPlan is violated" "$tmp/out.txt"
+  echo "CAUGHT TLA+ plan mutant:"
+  grep -A 12 "Invariant DispatchRequiresPlan is violated" "$tmp/out.txt" | head -n 14
+'
