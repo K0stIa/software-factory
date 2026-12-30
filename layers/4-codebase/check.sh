@@ -1,8 +1,29 @@
 #!/bin/sh
 # Layer 4, Codebase: the wrong way does not build.
 set -u
+FACTORY_DIR="${SF_FACTORY_DIR:-$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)}"
+PATH="./node_modules/.bin:$FACTORY_DIR/node_modules/.bin:$PATH"
+export PATH
+
 APP_DIR="${SF_APP_DIR:-app}"
 SRC_DIR="${SF_SRC_DIR:-$APP_DIR/src}"
+
+if [ -n "${SF_OXLINT_CONFIG:-}" ]; then
+  OXLINT_CFG="$SF_OXLINT_CONFIG"
+elif [ -f "oxlintrc.json" ]; then
+  OXLINT_CFG="oxlintrc.json"
+else
+  OXLINT_CFG="$FACTORY_DIR/layers/4-codebase/oxlintrc.json"
+fi
+
+if [ -n "${SF_DEPCRUISE_CONFIG:-}" ]; then
+  DEPCRUISE_CFG="$SF_DEPCRUISE_CONFIG"
+elif [ -f "dependency-cruiser.cjs" ]; then
+  DEPCRUISE_CFG="dependency-cruiser.cjs"
+else
+  DEPCRUISE_CFG="$FACTORY_DIR/layers/4-codebase/dependency-cruiser.cjs"
+fi
+
 dist=$(mktemp -d /tmp/sf-dist.XXXXXX)
 trap 'rm -rf "$dist"' EXIT
 
@@ -19,10 +40,10 @@ step() {
   fi
 }
 
-step "typescript strict" npx tsc -p "$APP_DIR/tsconfig.json"
-step "oxlint" npx oxlint --config layers/4-codebase/oxlintrc.json --deny-warnings "$SRC_DIR"
-step "dependency-cruiser" npx depcruise --config layers/4-codebase/dependency-cruiser.cjs "$SRC_DIR"
-step "react-compiler" env SF_SRC_DIR="$SRC_DIR" node layers/4-codebase/react-compiler-check.mjs
-step "vite build" npx vite build "$APP_DIR" --configLoader native --outDir "$dist" --emptyOutDir
+step "typescript strict" tsc -p "$APP_DIR/tsconfig.json"
+step "oxlint" oxlint --config "$OXLINT_CFG" --deny-warnings "$SRC_DIR"
+step "dependency-cruiser" depcruise --config "$DEPCRUISE_CFG" "$SRC_DIR"
+step "react-compiler" env SF_SRC_DIR="$SRC_DIR" node "$FACTORY_DIR/layers/4-codebase/react-compiler-check.mjs"
+step "vite build" vite build "$APP_DIR" --configLoader native --outDir "$dist" --emptyOutDir
 
 [ "$fail" -eq 0 ] && echo "check-4: ALL PASS" || { echo "check-4: FAIL"; exit 1; }

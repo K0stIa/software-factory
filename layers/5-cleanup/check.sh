@@ -1,7 +1,20 @@
 #!/bin/sh
 # Layer 5, Cleanup: banned patterns and unused code do not pass.
 set -u
+FACTORY_DIR="${SF_FACTORY_DIR:-$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)}"
+PATH="./node_modules/.bin:$FACTORY_DIR/node_modules/.bin:$PATH"
+export PATH
+
 SRC_DIR="${SF_SRC_DIR:-app/src}"
+
+if [ -n "${SF_SG_CONFIG:-}" ]; then
+  SG_CFG="$SF_SG_CONFIG"
+elif [ -f "sgconfig.yml" ]; then
+  SG_CFG="sgconfig.yml"
+else
+  SG_CFG="$FACTORY_DIR/layers/5-cleanup/sgconfig.yml"
+fi
+
 fail=0
 step() {
   name=$1; shift
@@ -15,7 +28,7 @@ step() {
   fi
 }
 
-step "ast-grep" npx ast-grep scan --config layers/5-cleanup/sgconfig.yml "$SRC_DIR"
-step "knip" npx knip --no-config-hints
+step "ast-grep" ast-grep scan --config "$SG_CFG" "$SRC_DIR"
+step "knip" knip --no-config-hints
 
 [ "$fail" -eq 0 ] && echo "check-5: ALL PASS" || { echo "check-5: FAIL"; exit 1; }
