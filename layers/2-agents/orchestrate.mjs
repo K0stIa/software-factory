@@ -93,11 +93,44 @@ function computeRepoDiff(repoRoot, workerCopy) {
   return diffRes.stdout || "";
 }
 
-function applyWorkerCopyToRepo(workerCopy, repoRoot) {
-  for (const entry of fs.readdirSync(workerCopy)) {
-    if (SKIP_COPY.has(entry)) continue;
-    fs.cpSync(path.join(workerCopy, entry), path.join(repoRoot, entry), { recursive: true, force: true });
+function syncDirRecursive(srcDir, dstDir, isRoot = false) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  const srcEntries = new Set(fs.readdirSync(srcDir));
+  for (const entry of fs.readdirSync(dstDir)) {
+    if (isRoot && SKIP_COPY.has(entry)) continue;
+    if (!srcEntries.has(entry)) {
+      fs.rmSync(path.join(dstDir, entry), { recursive: true, force: true });
+    }
   }
+  for (const entry of srcEntries) {
+    if (isRoot && SKIP_COPY.has(entry)) continue;
+    const s = path.join(srcDir, entry);
+    const d = path.join(dstDir, entry);
+    const st = fs.lstatSync(s);
+    if (st.isDirectory()) {
+      if (fs.existsSync(d) && !fs.lstatSync(d).isDirectory()) fs.rmSync(d, { force: true });
+      syncDirRecursive(s, d, false);
+    } else {
+      fs.cpSync(s, d, { force: true });
+    }
+  }
+}
+
+function applyWorkerCopyToRepo(workerCopy, repoRoot) {
+  syncDirRecursive(workerCopy, repoRoot, true);
+}
+
+function gitCheckpointCommit(repoRoot, ticketId) {
+  if (!fs.existsSync(path.join(repoRoot, ".git"))) return null;
+  spawnSync("git", ["-C", repoRoot, "add", "-A"], { encoding: "utf8" });
+  const st = spawnSync("git", ["-C", repoRoot, "status", "--porcelain"], { encoding: "utf8" });
+  if (!st.stdout || !st.stdout.trim()) return null;
+  const cm = spawnSync("git", ["-C", repoRoot, "commit", "-m", "feat(factory): apply ticket " + ticketId], { encoding: "utf8" });
+  if (cm.status !== 0) {
+    throw new Error("git commit failed: " + (cm.stderr || cm.stdout));
+  }
+  const sha = spawnSync("git", ["-C", repoRoot, "rev-parse", "--short", "HEAD"], { encoding: "utf8" });
+  return (sha.stdout || "").trim() || null;
 }
 
 function safeContainerName(prefix, id) {
@@ -117,6 +150,8 @@ function parseArgs(argv) {
     concurrency: 1,
     retries: 0,
     apply: false,
+    commit: false,
+    resume: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -131,6 +166,8 @@ function parseArgs(argv) {
     else if (a === "--concurrency") opts.concurrency = Math.max(1, Number(argv[++i]) || 1);
     else if (a === "--retries") opts.retries = Math.max(0, Number(argv[++i]) || 0);
     else if (a === "--apply") opts.apply = true;
+    else if (a === "--commit") opts.commit = true;
+    else if (a === "--resume") opts.resume = true;
   }
   return opts;
 }
@@ -192,8 +229,8 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
       "-w", "/work",
       "localhost/sf-agent:local",
       "node", "/sf-factory/layers/2-agents/run-agent.mjs",
-      "--cli", ticket.cli || "claude",
-      "--model", ticket.model || "claude-haiku-5-5",
+      "--cli", ticket.leadCli || ticket.cli || "claude",
+      "--model", ticket.leadModel || ticket.model || "claude-haiku-5-5",
       "--role", "lead",
       "--ticket", ticket.id,
       "--secrets", "/sf-secrets",
@@ -307,11 +344,12 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
         const gRun = await runPodmanAsync([
           "run", "--rm", "--name", safeContainerName("sf-gate-" + gi, ticket.id), "--network", "sf",
           "--userns", "keep-id", "--user", "1000:1000",
+          "-e", "SF_FACTORY_DIR=/sf-factory",
           ...commonMounts,
           "-w", "/work",
           "localhost/sf-factory:local",
           "sh", "-c", cmd,
-        ]);
+        ], { timeout: ticket.gateTimeoutMs || 240000 });
         const ok = gRun.code === 0;
         const output = redactSecrets((gRun.stdout + "\n" + gRun.stderr).trim());
         gateResults.push({ cmd, ok, code: gRun.code, output });
@@ -327,9 +365,34 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
       if (allPass) break;
     }
 
+    let commitSha = null;
     if (allPass && opts.apply && isLive) {
+      const oldPkgPath = path.join(repoRoot, "package.json");
+      const newPkgPath = path.join(workerCopy, "package.json");
+      const oldPkg = fs.existsSync(oldPkgPath) ? fs.readFileSync(oldPkgPath, "utf8") : null;
+      const newPkg = fs.existsSync(newPkgPath) ? fs.readFileSync(newPkgPath, "utf8") : null;
       applyWorkerCopyToRepo(workerCopy, repoRoot);
       console.log("APPLIED verified worker changes to " + repoRoot);
+      if (newPkg && (newPkg !== oldPkg || !fs.existsSync(path.join(repoRoot, "node_modules")))) {
+        console.log("SYNCING target node_modules via npm install...");
+        const inst = await runPodmanAsync([
+          "run", "--rm", "--name", safeContainerName("sf-npm", ticket.id), "--network", "sf",
+          "--userns", "keep-id", "--user", "1000:1000",
+          "-v", repoRoot + ":/work:Z",
+          "-w", "/work",
+          "localhost/sf-factory:local",
+          "npm", "install", "--no-audit", "--no-fund",
+        ], { timeout: 300000 });
+        if (inst.code !== 0) {
+          console.error("FAIL post-apply npm install:", inst.stdout.slice(-600), inst.stderr.slice(-600));
+          return { status: "error", exitCode: 1 };
+        }
+        console.log("PASS target node_modules synced");
+      }
+      if (opts.commit) {
+        commitSha = gitCheckpointCommit(repoRoot, ticket.id);
+        if (commitSha) console.log("COMMITTED checkpoint " + commitSha + " for " + ticket.id);
+      }
     }
 
     const status = allPass ? "done" : "rejected";
@@ -338,6 +401,7 @@ async function runSingleTicket(ticket, opts, ticketOutDir) {
       mode: opts.mode,
       workerContainer: workerName,
       status,
+      commitSha,
       leadBrief,
       diffBytes: diffText.length,
       gates: gateResults.map(({ cmd, ok, code }) => ({ cmd, ok, code })),
@@ -367,6 +431,21 @@ async function runQueue(opts) {
   const running = new Set();
   const order = [];
   const effectiveConcurrency = opts.apply ? 1 : opts.concurrency;
+  if (opts.resume) {
+    for (const t of tickets) {
+      const rp = path.join(path.resolve(opts.outDir), t.id, "result.json");
+      if (fs.existsSync(rp)) {
+        try {
+          const prev = JSON.parse(fs.readFileSync(rp, "utf8"));
+          if (prev && prev.status === "done") {
+            done.add(t.id);
+            order.push(t.id);
+            console.log("RESUME SKIP (already done): " + t.id);
+          }
+        } catch {}
+      }
+    }
+  }
 
   while (done.size + failed.size < tickets.length) {
     const ready = tickets.filter((t) =>
