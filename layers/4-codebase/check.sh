@@ -18,6 +18,6 @@ step "typescript strict" npx tsc -p app/tsconfig.json
 step "oxlint" npx oxlint --config layers/4-codebase/oxlintrc.json --deny-warnings app/src
 step "dependency-cruiser" npx depcruise --config layers/4-codebase/dependency-cruiser.cjs app/src
 step "react-compiler" node layers/4-codebase/react-compiler-check.mjs
-step "vite build" npx vite build app --outDir /tmp/sf-dist --emptyOutDir
+step "vite build" npx vite build app --configLoader native --outDir /tmp/sf-dist --emptyOutDir
 
 [ "$fail" -eq 0 ] && echo "check-4: ALL PASS" || { echo "check-4: FAIL"; exit 1; }

@@ -72,7 +72,7 @@ const outPath = path.join(tmpRoot, "trace");
 
 let server;
 try {
-  execFileSync("npx", ["vite", "build", "app", "--outDir", distDir, "--emptyOutDir"], {
+  execFileSync("npx", ["vite", "build", "app", "--configLoader", "native", "--outDir", distDir, "--emptyOutDir"], {
     stdio: "pipe",
   });
   const started = await serveDir(distDir);

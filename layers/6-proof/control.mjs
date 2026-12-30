@@ -78,7 +78,7 @@ async function main() {
   const outDir = path.resolve(root, opts.outDir);
   const distDir = fs.mkdtempSync("/tmp/sf-proof-dist-");
   fs.mkdirSync(outDir, { recursive: true });
-  execFileSync("npx", ["vite", "build", "app", "--outDir", distDir, "--emptyOutDir"], {
+  execFileSync("npx", ["vite", "build", "app", "--configLoader", "native", "--outDir", distDir, "--emptyOutDir"], {
     cwd: root, stdio: "pipe",
   });
   const { server, url } = await startStaticServer(distDir);
