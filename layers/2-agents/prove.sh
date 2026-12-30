@@ -101,4 +101,45 @@ import("./layers/2-agents/orchestrate.mjs").then(({ redactSecrets }) => {
 });
 ' || fail=1
 
+echo "== mutant acceptance: repo missing a required deliverable (compose bot service) =="
+acc="$tmp/accept"
+mkdir -p "$acc/repo/bot" "$acc/q" "$acc/good"
+printf 'services:
+  web:
+    image: x
+' > "$acc/repo/compose.yaml"
+printf 'services:
+  web:
+    image: x
+  bot:
+    image: x
+    command: ["node", "bot/index.mjs"]
+' > "$acc/good/compose.yaml"
+mkdir -p "$acc/good/bot"
+printf 'const commands = ["/start"];
+' > "$acc/repo/bot/index.mjs"
+cp "$acc/repo/bot/index.mjs" "$acc/good/bot/index.mjs"
+cat > "$acc/checklist.json" <<'JSON'
+{"items":[{"id":"compose-web","kind":"compose-service","service":"web"},{"id":"compose-bot","kind":"compose-service","service":"bot","commandIncludes":"bot/"},{"id":"bot-start","kind":"source-includes","path":"bot","text":"/start"}]}
+JSON
+echo '{"id":"noop","outcome":"x","constraints":["c"],"verify":["true"],"budgetUsd":0.1}' > "$acc/q/001.json"
+out=$(node layers/2-agents/orchestrate.mjs --queue "$acc/q" --repo "$acc/repo" --out "$acc/out-missing" --acceptance --acceptance-checklist "$acc/checklist.json" --acceptance-rounds 0 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "ACCEPTANCE: FAIL 1/3 missing: compose-bot" && echo "$out" | grep -qF "RUN STATUS: NOT DONE"; then
+  echo "  CAUGHT exit=$code"
+  echo "$out" | grep -E "FAIL compose-bot|ACCEPTANCE: FAIL|RUN STATUS" | sed 's/^/  /'
+else
+  echo "  SURVIVED exit=$code"
+  echo "$out" | sed 's/^/    /'
+  fail=1
+fi
+if [ -f "$acc/out-missing/followup-acceptance-1.json" ]; then
+  echo "  FAIL follow-up ticket written although --acceptance-rounds 0"; fail=1
+fi
+out=$(node layers/2-agents/acceptance.mjs --repo "$acc/good" --checklist "$acc/checklist.json" 2>&1); code=$?
+if [ "$code" -eq 0 ] && echo "$out" | grep -qF "ACCEPTANCE: PASS 3/3"; then
+  echo "  PASS complete repo accepted: ACCEPTANCE: PASS 3/3"
+else
+  echo "  FAIL complete repo rejected exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }

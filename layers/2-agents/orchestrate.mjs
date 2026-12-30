@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkBudget, DEFAULT_LEDGER } from "./ledger.mjs";
+import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 
 const FACTORY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const REQUIRED_FIELDS = ["id", "outcome", "constraints", "verify", "budgetUsd"];
@@ -152,6 +153,11 @@ function parseArgs(argv) {
     apply: false,
     commit: false,
     resume: false,
+    acceptance: false,
+    acceptanceChecklist: null,
+    acceptanceRounds: 2,
+    acceptCli: "claude",
+    acceptModel: "claude-sonnet-5-5",
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -168,6 +174,9 @@ function parseArgs(argv) {
     else if (a === "--apply") opts.apply = true;
     else if (a === "--commit") opts.commit = true;
     else if (a === "--resume") opts.resume = true;
+    else if (a === "--acceptance") opts.acceptance = true;
+    else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
+    else if (a === "--acceptance-rounds") opts.acceptanceRounds = Math.max(0, Number(argv[++i]) || 0);
   }
   return opts;
 }
@@ -508,13 +517,166 @@ function acquireOutLock(outDir) {
   throw new Error("Could not acquire orchestrator lock: " + lockPath);
 }
 
+// ---- Spec acceptance phase (runs after the queue) ----
+
+const ACCEPT_TICKET_ID = "accept-lead";
+
+function acceptanceLeadPrompt(specName) {
+  return [
+    "You are the Lead agent. You NEVER write code.",
+    "Read " + specName + " in the repository root and derive a machine-checkable acceptance checklist of the deliverables it requires.",
+    "Cover every required deliverable: files (Containerfile, compose, README), every service that must exist in compose.yaml (for example a bot service), required screens or routes, bot commands, and required runtime features.",
+    "Output ONLY one JSON object, no prose, no code fence:",
+    '{"items":[{"id":"short-id","kind":"file","path":"Containerfile"},{"id":"compose-bot","kind":"compose-service","service":"bot","commandIncludes":"bot/"},{"id":"bot-start","kind":"source-includes","path":"bot","text":"/start"}]}',
+    "kinds: file {path}; compose-service {service, optional file, optional commandIncludes: text that must appear in that service block}; source-includes {path: file or directory, text}.",
+    "Use 5 to 60 items. Each id unique. Only list deliverables the spec actually requires.",
+  ].join("\n");
+}
+
+function runAcceptanceCheck(repo, checklistPath) {
+  const checklist = parseChecklist(fs.readFileSync(checklistPath, "utf8"));
+  const results = checkAcceptance(repo, checklist);
+  for (const r of results) {
+    console.log("  " + (r.ok ? "PASS " : "FAIL ") + r.id + " [" + r.kind + "]" + (r.ok ? "" : ": " + r.reason));
+  }
+  const failed = results.filter((r) => !r.ok);
+  console.log(failed.length === 0
+    ? "ACCEPTANCE: PASS " + results.length + "/" + results.length
+    : "ACCEPTANCE: FAIL " + failed.length + "/" + results.length + " missing: " + failed.map((r) => r.id).join(", "));
+  return { results, failed, total: results.length };
+}
+
+async function deriveChecklist(opts, repoRoot, outDir) {
+  const checklistPath = path.join(outDir, "acceptance.json");
+  if (opts.acceptanceChecklist) {
+    fs.copyFileSync(path.resolve(opts.acceptanceChecklist), checklistPath);
+    parseChecklist(fs.readFileSync(checklistPath, "utf8"));
+    console.log("ACCEPTANCE CHECKLIST: reused " + opts.acceptanceChecklist);
+    return checklistPath;
+  }
+  if (opts.resume && fs.existsSync(checklistPath)) {
+    parseChecklist(fs.readFileSync(checklistPath, "utf8"));
+    console.log("ACCEPTANCE CHECKLIST: reused " + checklistPath);
+    return checklistPath;
+  }
+  const specName = fs.existsSync(path.join(repoRoot, "SPEC.md")) ? "SPEC.md" : null;
+  if (!specName) throw new Error("acceptance: no SPEC.md in " + repoRoot + " and no --acceptance-checklist");
+  const ledgerPath = path.resolve(opts.ledger);
+  const ledgerDir = path.dirname(ledgerPath);
+  const budgetEnvArgs = opts.budgetUsd != null && Number.isFinite(opts.budgetUsd) ? ["-e", "SF_BUDGET_USD=" + String(opts.budgetUsd)] : [];
+  const leadRun = await runPodmanAsync([
+    "run", "--rm", "--name", safeContainerName("sf-lead-accept", "spec"), "--network", "sf",
+    "--userns", "keep-id", "--user", "1000:1000",
+    ...budgetEnvArgs,
+    "-v", repoRoot + ":/work:ro,Z",
+    "-v", FACTORY_ROOT + ":/sf-factory:ro,Z",
+    "-v", path.join(FACTORY_ROOT, "secrets") + ":/sf-secrets:ro,Z",
+    "-v", ledgerDir + ":/sf-ledger:Z",
+    "-w", "/work",
+    "localhost/sf-agent:local",
+    "node", "/sf-factory/layers/2-agents/run-agent.mjs",
+    "--cli", opts.acceptCli,
+    "--model", opts.acceptModel,
+    "--role", "lead",
+    "--ticket", ACCEPT_TICKET_ID,
+    "--secrets", "/sf-secrets",
+    "--ledger", "/sf-ledger/" + path.basename(ledgerPath),
+    "--est-usd", "0.1",
+    "--max-budget-usd", "0.5",
+    "--read-only-tools",
+    "--prompt", acceptanceLeadPrompt(specName),
+  ], { timeout: 300000 });
+  fs.writeFileSync(path.join(outDir, "acceptance-lead.log"), redactSecrets(leadRun.stdout + "\n" + leadRun.stderr));
+  if (leadRun.code !== 0) throw new Error("acceptance: lead failed to derive checklist (exit " + leadRun.code + ")");
+  const checklist = parseChecklist(leadRun.stdout);
+  fs.writeFileSync(checklistPath, JSON.stringify(checklist, null, 2) + "\n");
+  console.log("ACCEPTANCE CHECKLIST: lead derived " + checklist.items.length + " items from " + specName);
+  return checklistPath;
+}
+
+function buildFollowupTicket(round, failed, checklistPath, queueTickets) {
+  const last = queueTickets[queueTickets.length - 1] || {};
+  const verify = [
+    "sh /sf-factory/layers/4-codebase/check.sh",
+    "sh /sf-factory/layers/5-cleanup/check.sh",
+  ];
+  for (const t of queueTickets) for (const v of t.verify || []) {
+    if (/node --test/.test(v) && !verify.includes(v)) verify.push(v);
+    if (/verify-e2e/.test(v) && !verify.includes(v)) verify.push(v);
+  }
+  verify.push("node /sf-factory/layers/2-agents/acceptance.mjs --repo /work --checklist /sf-evidence/acceptance.json");
+  return {
+    id: "followup-acceptance-" + round,
+    outcome: "Spec acceptance failed. Implement every missing deliverable below so the acceptance check passes, without breaking existing behavior:\n"
+      + failed.map((f) => "- " + f.id + " [" + f.kind + "]: " + f.reason).join("\n")
+      + "\nThe checklist is " + checklistPath + ". Read SPEC.md for the intended behavior of each deliverable.",
+    constraints: [
+      "Read SPEC.md and AGENTS.md first; implement only what the missing acceptance items require.",
+      "Keep all existing gates, tests and screens passing.",
+      "Never print, log or commit secrets or tokens.",
+    ],
+    verify,
+    leadCli: last.leadCli || "claude",
+    leadModel: last.leadModel || "claude-sonnet-5-5",
+    cli: last.cli || "claude",
+    model: last.model || "claude-sonnet-5-5",
+    budgetUsd: 4,
+    timeoutMs: 420000,
+    gateTimeoutMs: 300000,
+  };
+}
+
+export async function runAcceptancePhase(opts, queueTickets, queueCode) {
+  const repoRoot = path.resolve(opts.repo);
+  const outDir = path.resolve(opts.outDir);
+  const checklistPath = await deriveChecklist(opts, repoRoot, outDir);
+  console.log("ACCEPTANCE CHECK (before follow-up):");
+  let acc = runAcceptanceCheck(repoRoot, checklistPath);
+  const followups = [];
+  let round = 0;
+  while (acc.failed.length > 0 && queueCode === 0 && opts.apply && round < opts.acceptanceRounds) {
+    round++;
+    const ticket = buildFollowupTicket(round, acc.failed, checklistPath, queueTickets);
+    const ticketPath = path.join(outDir, ticket.id + ".json");
+    fs.writeFileSync(ticketPath, JSON.stringify(ticket, null, 2) + "\n");
+    console.log("ACCEPTANCE FOLLOW-UP ticket " + ticket.id + " written: " + ticketPath);
+    const tOut = path.join(outDir, ticket.id);
+    fs.mkdirSync(tOut, { recursive: true });
+    fs.copyFileSync(checklistPath, path.join(tOut, "acceptance.json"));
+    const res = await runSingleTicket(ticket, { ...opts, workerIndex: "1" }, tOut);
+    followups.push({ id: ticket.id, status: res.status });
+    if (res.status !== "done") break;
+    console.log("ACCEPTANCE CHECK (after " + ticket.id + "):");
+    acc = runAcceptanceCheck(repoRoot, checklistPath);
+  }
+  const ok = queueCode === 0 && acc.failed.length === 0;
+  const summary = {
+    acceptance: acc.failed.length === 0 ? "pass" : "fail",
+    passed: acc.total - acc.failed.length,
+    total: acc.total,
+    missing: acc.failed.map((f) => ({ id: f.id, reason: f.reason })),
+    followups,
+    queueExitCode: queueCode,
+  };
+  fs.writeFileSync(path.join(outDir, "acceptance-summary.json"), JSON.stringify(summary, null, 2) + "\n");
+  console.log(ok ? "RUN STATUS: DONE (queue + spec acceptance passed)" : "RUN STATUS: NOT DONE (spec acceptance or queue failed)");
+  return ok ? 0 : 1;
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   const releaseLock = acquireOutLock(opts.outDir);
   try {
     if (opts.queue) {
       const code = await runQueue(opts);
-      process.exitCode = code;
+      if (opts.acceptance) {
+        const queueDir = path.resolve(opts.queue);
+        const tickets = fs.readdirSync(queueDir).filter((f) => f.endsWith(".json")).sort()
+          .map((f) => JSON.parse(fs.readFileSync(path.join(queueDir, f), "utf8")));
+        process.exitCode = await runAcceptancePhase(opts, tickets, code);
+      } else {
+        process.exitCode = code;
+      }
       return;
     }
     const ticketPath = path.resolve(opts.ticket);
