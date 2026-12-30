@@ -10,7 +10,7 @@ Everything runs in rootless Podman on its own network `sf`. Nothing from other s
 flowchart TD
   S["Layer 3: Signals<br/>file inbox + HTTP /signal<br/>decision-only digest"] --> L
   I["Layer 1: Intent<br/>AGENTS.md + pstack skills"] --> L
-  L["Layer 2: Lead Agent<br/>sf-lead container (repo :ro)<br/>splits tickets & checks budget"] --> W["Layer 2: Worker Agent<br/>fresh sf-worker container<br/>isolated repo copy"]
+  L["Layer 2: Lead Agent<br/>sf-lead container (repo :ro)<br/>plans ticket DAG from SPEC.md,<br/>validates coverage & budget, checks gates"] --> W["Layer 2: Worker Agent<br/>fresh sf-worker container<br/>isolated repo copy"]
   W --> G4["Layer 4: Codebase<br/>tsc strict, oxlint, dep-cruiser, React Compiler"]
   G4 --> G5["Layer 5: Cleanup<br/>ast-grep, knip"]
   G5 --> G6["Layer 6: Proof<br/>Playwright Chromium .webm + break-it agent"]
