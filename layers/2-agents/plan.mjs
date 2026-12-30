@@ -16,6 +16,7 @@ function validateTicket(ticket) {
   if (!Array.isArray(ticket.verify) || ticket.verify.length === 0) throw new Error("Ticket verify must be a non-empty array");
   if (typeof ticket.budgetUsd !== "number" || !Number.isFinite(ticket.budgetUsd) || ticket.budgetUsd <= 0) throw new Error("Ticket budgetUsd must be a positive number");
   if (ticket.dependsOn !== undefined && !Array.isArray(ticket.dependsOn)) throw new Error("Ticket dependsOn must be an array of ticket ids");
+  if (ticket.forks !== undefined && (!Number.isInteger(ticket.forks) || ticket.forks < 1)) throw new Error("Ticket forks must be a positive integer");
   if (ticket.covers !== undefined && !Array.isArray(ticket.covers)) throw new Error("Ticket covers must be an array of acceptance item ids");
   return ticket;
 }
@@ -78,7 +79,7 @@ export function findCycle(tickets) {
   return cycle;
 }
 
-export function validatePlan(tickets, { checklist, remainingUsd }) {
+export function validatePlan(tickets, { checklist, remainingUsd, forks = 1 }) {
   const errors = [];
   const ids = new Set();
   for (const [i, t] of tickets.entries()) {
@@ -100,7 +101,7 @@ export function validatePlan(tickets, { checklist, remainingUsd }) {
   }
   const cycle = findCycle(tickets.filter((t) => t && typeof t.id === "string"));
   if (cycle) errors.push("dependency cycle: " + cycle.join(" -> "));
-  const sum = tickets.reduce((a, t) => a + (t && typeof t.budgetUsd === "number" ? t.budgetUsd : 0), 0);
+  const sum = tickets.reduce((a, t) => a + (t && typeof t.budgetUsd === "number" ? t.budgetUsd * (Number.isInteger(t.forks) && t.forks > 0 ? t.forks : forks) : 0), 0);
   if (Number.isFinite(remainingUsd) && sum > remainingUsd + 1e-9) {
     errors.push("plan budget $" + sum.toFixed(2) + " exceeds remaining cap $" + remainingUsd.toFixed(2));
   }

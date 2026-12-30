@@ -342,4 +342,7 @@ node --input-type=module -e '
   console.log("  CAUGHT mutant lander-bisect: landed=" + r.landed.join(",") + " rejected=" + r.rejected.join(",") + " calls=" + r.testCalls);
 ' "$lr" || { echo "  SURVIVED mutant lander-bisect"; fail=1; }
 
+echo "--- Check: optional parallel worker forks (deterministic fixtures) ---"
+node layers/2-agents/prove-forks.mjs || fail=1
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }

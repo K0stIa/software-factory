@@ -35,3 +35,20 @@ Without `--queue` or `--ticket`, a live run (`--mode run`) starts with the lead 
 - **Branch-per-ticket**: `--apply --branch-prefix night/` commits each verified ticket onto its own local branch (`night/<id>`) and restores the base branch untouched.
 - **Morning digest (`digest.mjs`)**: auto-generated at queue end as `morning-digest.md` (<=25 lines, ready items sorted largest diff first, per-ticket cost in cents, parked decisions) and `morning-digest.json`.
 - **Lander batch-of-3 bisect (`lander.mjs`)**: single-writer batch verifier that tests up to 3 verified branches together and binary-splits on red so only the broken branch is sent back while good branches land.
+
+## Optional best-of-N forks
+
+Forks are off by default: each ticket runs one worker (`--forks 1`). To try three alternatives for a hard ticket:
+
+```sh
+node layers/2-agents/orchestrate.mjs --mode run --ticket path/to/ticket.json --forks 3 --apply
+```
+
+A ticket can set `"forks": 3` itself. `ticket.forks` overrides `--forks`, so `"forks": 1` keeps one ticket on a single worker in a forked run. N is a positive integer.
+
+- The orchestrator atomically reserves `ticket.budgetUsd` for every fork before starting any container. If all N reservations do not fit, it refuses the ticket. `ticket.budgetUsd` is per fork. Each live worker run records its cost in the ledger with `fork` (`fork-1`, `fork-2`, …) and `forkRun`.
+- All forks receive the same lead brief and start from separate copies of the same repository. Fork 1 takes the obvious approach; later forks are asked for a different approach. Each fork runs the ticket's gates.
+- With an explicit `--concurrency C`, at most C workers run at a time. Without it, `--forks N` starts the N forks of one ticket in parallel.
+- Winner: discard forks that failed a gate or whose worker exited with an error. Rank the rest by smallest net diff (added minus removed lines), then fastest verification, then lowest cost, then lowest fork number. If `--review` is enabled, the blind reviewer reads the first-ranked fork; if it fails, the next fork is reviewed, up to `--review-rounds` (default 2). Only a fork that passes review can win.
+- Only the winner is applied or committed. Temporary worker copies are deleted, and every fork's diff, log, and result remain in `<ticket out>/forks/fork-<n>/`, with the selection in `<ticket out>/forks/selection.json`.
+- If no fork wins, the ticket is parked in `<out>/parked/<id>/`.

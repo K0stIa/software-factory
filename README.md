@@ -10,7 +10,7 @@ Everything runs in rootless Podman on its own network `sf`. Nothing from other s
 flowchart TD
   S["Layer 3: Signals<br/>file inbox + HTTP /signal<br/>decision-only digest"] --> L
   I["Layer 1: Intent<br/>AGENTS.md + pstack skills"] --> L
-  L["Layer 2: Lead Agent<br/>sf-lead container (repo :ro)<br/>plans ticket DAG from SPEC.md,<br/>validates coverage & budget, checks gates"] --> W["Layer 2: Worker Agent<br/>fresh sf-worker container<br/>isolated repo copy"]
+  L["Layer 2: Lead Agent<br/>sf-lead container (repo :ro)<br/>plans ticket DAG from SPEC.md,<br/>validates coverage & budget, checks gates"] --> W["Layer 2: Worker Agent<br/>fresh sf-worker container<br/>isolated repo copy<br/>optional --forks N, default 1"]
   W --> G4["Layer 4: Codebase<br/>tsc strict, oxlint, dep-cruiser, React Compiler"]
   G4 --> G5["Layer 5: Cleanup<br/>ast-grep, knip"]
   G5 --> G6["Layer 6: Proof<br/>Playwright Chromium .webm + break-it agent"]
@@ -55,5 +55,9 @@ make demo-2       # end-to-end LLM ticket demo (001-counter-reset) with video in
 make break-6      # fresh agent tries to break the demo app with video in evidence/layer6-break/
 make down         # stop and remove the sf stack
 ```
+
+## Optional parallel forks
+
+By default the factory runs one worker per ticket. Add `--forks 3` to `layers/2-agents/orchestrate.mjs`, or set `"forks": 3` in a ticket, to run three isolated workers in parallel and keep the best one that passes the gates. See [Layer 2](layers/2-agents/README.md#optional-best-of-n-forks) for the budget rules and winner selection.
 
 Each `layers/<n>-<name>/` folder holds that layer's config, `check.sh`, `prove.sh`, and README.
