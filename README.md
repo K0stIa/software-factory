@@ -16,7 +16,7 @@ flowchart TD
   G5 --> G6["Layer 6: Proof<br/>Playwright Chromium .webm + break-it agent"]
   G6 -->|all pass| D["Lead marks ticket DONE"]
   G6 -->|any fail| R["Lead REJECTS ticket"]
-  G6 -.-> G7["Layer 7: Math (planned)<br/>Bombadil, TLA+, Lean"]
+  G6 --> G7["Layer 7: Math<br/>TLA+ (TLC), Lean 4, Bombadil"]
 ```
 
 ## The 7 layers
@@ -30,7 +30,7 @@ flowchart TD
 | 4 | Codebase | Fix the repo, not the agent: the wrong way does not build | oxlint, dependency-cruiser, TypeScript strict, React Compiler | built |
 | 5 | Cleanup | Remove the bad examples agents copy | ast-grep, knip | built |
 | 6 | Proof | Done means a `.webm` video; fresh agent tries to break it | Playwright Chromium, `control.mjs`, `break-it.mjs` | built |
-| 7 | Math | Formal checks only for parts that must never break | Bombadil, TLA+, Lean | not built |
+| 7 | Math | Formal checks only for parts that must never break | TLA+ (TLC), Lean 4, Bombadil | built |
 
 ## Target
 
@@ -41,14 +41,16 @@ flowchart TD
 ```sh
 make up           # build localhost/sf-factory:local and start sf-factory on network sf
 make image-agent  # build localhost/sf-agent:local (claude, codex, grok + pstack skills)
+make image-math   # build localhost/sf-math:local (TLA+ TLC + Lean 4)
 make sync-auth    # copy access tokens only (no refresh tokens) into gitignored secrets/
-make check        # run all built layers: check-0 check-1 check-2 check-3 check-4 check-5 check-6
+make check        # run all 8 checks: check-0 through check-7
 make prove-1      # Layer 1 mutants (missing intent rule, missing mermaid)
 make prove-2      # Layer 2 mutants (bad worker rejected by lead, over-budget refused)
 make prove-3      # Layer 3 mutants (noise leaks, broken grouping)
 make prove-4      # Layer 4 mutants (useEffect, any, layer boundary, React Compiler immutability)
 make prove-5      # Layer 5 mutants (timers, unused file/export/dependency)
 make prove-6      # Layer 6 mutants (broken click, broken greeting)
+make prove-7      # Layer 7 mutants (TLA+ budget/gates, Lean budget proof, Bombadil UI bug)
 make demo-2       # end-to-end LLM ticket demo (001-counter-reset) with video in evidence/layer2-demo/
 make break-6      # fresh agent tries to break the demo app with video in evidence/layer6-break/
 make down         # stop and remove the sf stack

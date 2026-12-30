@@ -9,6 +9,9 @@ RUN apt-get update \
  && npx --yes playwright@1.66.1 install --with-deps chromium \
  && rm -rf /var/lib/apt/lists/* /root/.npm /tmp/*
 
+# Layer 7: Bombadil v0.9.0 binary (~21 MB), reuses Playwright Chromium above.
+RUN node -e 'const fs=require("node:fs"); (async()=>{ const r=await fetch("https://github.com/antithesishq/bombadil/releases/download/v0.9.0/bombadil-x86_64-linux"); if(!r.ok) throw new Error("HTTP "+r.status); fs.writeFileSync("/usr/local/bin/bombadil", Buffer.from(await r.arrayBuffer())); fs.chmodSync("/usr/local/bin/bombadil", 0o755); })();'
+
 # Non-root. compose runs with userns keep-id, so uid 1000 here is the host user
 # and can write the mounted repo, while the host home stays invisible.
 USER node

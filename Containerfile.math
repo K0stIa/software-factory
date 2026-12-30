@@ -1,0 +1,20 @@
+# Layer 7 Math image: TLA+ (TLC + OpenJDK JRE headless) and Lean 4.
+# Base is node:22-slim (already local on minis) so Node equivalence tests run here too.
+FROM docker.io/library/node:22-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends default-jre-headless curl ca-certificates zstd tar \
+ && mkdir -p /opt/tla /opt/lean \
+ && curl -fsSL -o /opt/tla/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar \
+ && curl -fsSL https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux.tar.zst \
+    | tar --zstd -xf - --strip-components=1 -C /opt/lean \
+ && rm -rf /opt/lean/share /opt/lean/include /opt/lean/src /var/lib/apt/lists/* /tmp/*
+
+ENV PATH="/opt/lean/bin:${PATH}"
+
+RUN printf '#!/bin/sh\nexec java -XX:+UseParallelGC -cp /opt/tla/tla2tools.jar tlc2.TLC "$@"\n' > /usr/local/bin/tlc \
+ && chmod 0755 /usr/local/bin/tlc
+
+USER node
+WORKDIR /work
+CMD ["sleep", "infinity"]

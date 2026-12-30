@@ -11,5 +11,5 @@
     }
   },
   "ignoreDependencies": [],
-  "ignoreBinaries": ["podman", "diff"]
+  "ignoreBinaries": ["podman", "diff", "bombadil", "lean"]
 }

@@ -1,15 +1,18 @@
-# Every check runs inside the sf-factory or sf-agent container.
+# Every check runs inside the sf-factory, sf-agent, or sf-math container.
 COMPOSE := podman compose -f compose.yaml
 RUN := $(COMPOSE) exec -T factory
 RUN_AGENT := podman run --rm --network sf --userns keep-id --user 1000:1000 -v $(CURDIR):/work:Z -w /work localhost/sf-agent:local
 
-.PHONY: image image-agent up down sync-auth check check-0 check-1 prove-1 check-2 prove-2 demo-2 check-3 prove-3 check-4 prove-4 check-5 prove-5 check-6 prove-6 break-6 check-models
+.PHONY: image image-agent image-math up down sync-auth check check-0 check-1 prove-1 check-2 prove-2 demo-2 check-3 prove-3 check-4 prove-4 check-5 prove-5 check-6 prove-6 break-6 check-7 prove-7 check-models
 
 image:
 	$(COMPOSE) build
 
 image-agent: image
 	sh layers/2-agents/build-agent-image.sh
+
+image-math:
+	podman build -f Containerfile.math -t localhost/sf-math:local .
 
 up: image
 	$(COMPOSE) up -d
@@ -62,10 +65,16 @@ check-6:
 prove-6:
 	$(RUN) sh layers/6-proof/prove.sh
 
+check-7:
+	sh layers/7-math/check.sh
+
+prove-7:
+	sh layers/7-math/prove.sh
+
 check-models:
 	$(RUN_AGENT) sh layers/2-agents/check-models.sh
 
 break-6:
 	$(RUN_AGENT) node layers/6-proof/break-it.mjs
 
-check: check-0 check-1 check-2 check-3 check-4 check-5 check-6
+check: check-0 check-1 check-2 check-3 check-4 check-5 check-6 check-7
