@@ -1,9 +1,9 @@
-// Fails when React Compiler reports an error for any component under app/src.
+// Fails when React Compiler reports an error for any component under SF_SRC_DIR (default app/src).
 import { transformSync } from "@babel/core";
 import fs from "node:fs";
 import path from "node:path";
 
-const root = "app/src";
+const root = process.env.SF_SRC_DIR || "app/src";
 const files = fs.readdirSync(root, { recursive: true })
   .map((f) => path.join(root, String(f)))
   .filter((f) => /\.[jt]sx?$/.test(f) && fs.statSync(f).isFile())
@@ -28,9 +28,9 @@ for (const file of files) {
     if (e.kind === "CompileError") {
       errors++;
       const line = e.detail?.details?.[0]?.loc?.start?.line ?? e.fnLoc?.start?.line ?? "?";
-      console.log(`${file}:${line} CompileError [${e.detail?.options?.category}] ${e.detail?.options?.reason}: ${e.detail?.options?.description ?? ""}`);
+      console.log(file + ":" + line + " CompileError [" + e.detail?.options?.category + "] " + e.detail?.options?.reason + ": " + (e.detail?.options?.description ?? ""));
     }
   }
 }
-console.log(`react-compiler: ${files.length} files, ${compiled} functions compiled, ${errors} errors`);
+console.log("react-compiler: " + files.length + " files, " + compiled + " functions compiled, " + errors + " errors");
 process.exit(errors === 0 ? 0 : 1);

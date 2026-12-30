@@ -18,22 +18,25 @@ const MIME = {
 };
 
 function parseArgs(argv) {
-  const opts = { outDir: "evidence/layer6", scenario: null, cwd: process.cwd() };
+  const opts = { outDir: "evidence/layer6", scenario: null, cwd: process.cwd(), appDir: process.env.SF_APP_DIR || "app" };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--out" && argv[i + 1]) opts.outDir = argv[++i];
     else if (argv[i] === "--scenario" && argv[i + 1]) opts.scenario = argv[++i];
     else if (argv[i] === "--cwd" && argv[i + 1]) opts.cwd = argv[++i];
+    else if (argv[i] === "--app-dir" && argv[i + 1]) opts.appDir = argv[++i];
   }
   return opts;
 }
 
 function startStaticServer(distDir) {
+  const resolvedRoot = path.resolve(distDir);
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const reqPath = (req.url || "/").split("?")[0];
       const rel = reqPath === "/" ? "index.html" : reqPath.replace(/^\/+/, "");
-      const filePath = path.resolve(distDir, rel);
-      if (!filePath.startsWith(distDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      const filePath = path.resolve(resolvedRoot, rel);
+      if (!filePath.startsWith(rootPrefix) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         res.writeHead(404);
         res.end("not found");
         return;
@@ -78,7 +81,7 @@ async function main() {
   const outDir = path.resolve(root, opts.outDir);
   const distDir = fs.mkdtempSync("/tmp/sf-proof-dist-");
   fs.mkdirSync(outDir, { recursive: true });
-  execFileSync("npx", ["vite", "build", "app", "--configLoader", "native", "--outDir", distDir, "--emptyOutDir"], {
+  execFileSync("npx", ["vite", "build", opts.appDir, "--configLoader", "native", "--outDir", distDir, "--emptyOutDir"], {
     cwd: root, stdio: "pipe",
   });
   const { server, url } = await startStaticServer(distDir);

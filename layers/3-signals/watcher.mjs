@@ -1,12 +1,21 @@
 #!/usr/bin/env node
 // Layer 3 Signals watcher: wakes on file drops in inbox/ or HTTP POST /signal
 // (container-only on the sf network, no host port), groups related events,
-// drops noise/info, and writes a decision-only digest.
+// drops noise/info, and writes a decision-only digest atomically.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
 const DECISION_KINDS = new Set(["decision", "alert"]);
+const MAX_BODY_BYTES = 1024 * 1024;
+
+function writeAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, ".tmp-" + process.pid + "-" + Math.random().toString(36).slice(2, 8));
+  fs.writeFileSync(tmp, content);
+  fs.renameSync(tmp, filePath);
+}
 
 export function buildDigest(events) {
   const groups = new Map();
@@ -16,7 +25,7 @@ export function buildDigest(events) {
       droppedCount += 1;
       continue;
     }
-    const key = ev.group || `${ev.source || "unknown"}:${ev.id || "anon"}`;
+    const key = ev.group || ((ev.source || "unknown") + ":" + (ev.id || "anon"));
     if (!groups.has(key)) {
       groups.set(key, {
         group: key,
@@ -51,11 +60,11 @@ export function buildDigest(events) {
 }
 
 function renderMarkdown(digest) {
-  const lines = ["# Signal Digest", "", `Decisions: ${digest.decisionsCount} | Dropped noise: ${digest.droppedCount} | Total: ${digest.totalEvents}`, ""];
+  const lines = ["# Signal Digest", "", "Decisions: " + digest.decisionsCount + " | Dropped noise: " + digest.droppedCount + " | Total: " + digest.totalEvents, ""];
   for (const d of digest.decisions) {
-    lines.push(`## [${d.kind}] ${d.group} (${d.count} events)`);
-    for (const s of d.summaries) lines.push(`- ${s}`);
-    for (const a of d.actions) lines.push(`- Action: ${a}`);
+    lines.push("## [" + d.kind + "] " + d.group + " (" + d.count + " events)");
+    for (const s of d.summaries) lines.push("- " + s);
+    for (const a of d.actions) lines.push("- Action: " + a);
     lines.push("");
   }
   return lines.join("\n");
@@ -64,7 +73,7 @@ function renderMarkdown(digest) {
 function processInbox(inboxDir, outDir) {
   fs.mkdirSync(inboxDir, { recursive: true });
   fs.mkdirSync(outDir, { recursive: true });
-  const files = fs.readdirSync(inboxDir).filter((f) => f.endsWith(".json")).sort();
+  const files = fs.readdirSync(inboxDir).filter((f) => f.endsWith(".json") && !f.startsWith(".")).sort();
   const events = [];
   for (const f of files) {
     const full = path.join(inboxDir, f);
@@ -75,8 +84,8 @@ function processInbox(inboxDir, outDir) {
     } catch {}
   }
   const digest = buildDigest(events);
-  fs.writeFileSync(path.join(outDir, "digest.json"), JSON.stringify(digest, null, 2) + "\n");
-  fs.writeFileSync(path.join(outDir, "digest.md"), renderMarkdown(digest));
+  writeAtomic(path.join(outDir, "digest.json"), JSON.stringify(digest, null, 2) + "\n");
+  writeAtomic(path.join(outDir, "digest.md"), renderMarkdown(digest));
   return digest;
 }
 
@@ -91,16 +100,22 @@ function parseArgs(argv) {
   return opts;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (import.meta.url === "file://" + process.argv[1]) {
   const opts = parseArgs(process.argv);
   const inboxDir = path.resolve(opts.inbox);
   const outDir = path.resolve(opts.out);
   const initial = processInbox(inboxDir, outDir);
   if (opts.once) {
-    console.log(`DIGEST decisions=${initial.decisionsCount} dropped=${initial.droppedCount} total=${initial.totalEvents}`);
+    console.log("DIGEST decisions=" + initial.decisionsCount + " dropped=" + initial.droppedCount + " total=" + initial.totalEvents);
     process.exit(0);
   }
-  const watcher = fs.watch(inboxDir, () => {
+  let ignoreNextWatch = false;
+  const watcher = fs.watch(inboxDir, (_ev, filename) => {
+    if (filename && String(filename).startsWith(".")) return;
+    if (ignoreNextWatch) {
+      ignoreNextWatch = false;
+      return;
+    }
     processInbox(inboxDir, outDir);
   });
   const server = http.createServer((req, res) => {
@@ -111,12 +126,26 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     }
     if (req.method === "POST" && req.url === "/signal") {
       let body = "";
-      req.on("data", (c) => (body += c));
+      let bytes = 0;
+      let tooLarge = false;
+      req.on("data", (c) => {
+        bytes += c.length;
+        if (bytes > MAX_BODY_BYTES) {
+          tooLarge = true;
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "payload too large" }));
+          req.destroy();
+          return;
+        }
+        body += c;
+      });
       req.on("end", () => {
+        if (tooLarge) return;
         try {
           const ev = JSON.parse(body);
-          const name = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`;
-          fs.writeFileSync(path.join(inboxDir, name), JSON.stringify(ev, null, 2));
+          const name = Date.now() + "-" + Math.random().toString(36).slice(2, 8) + ".json";
+          ignoreNextWatch = true;
+          writeAtomic(path.join(inboxDir, name), JSON.stringify(ev, null, 2));
           const d = processInbox(inboxDir, outDir);
           res.writeHead(202, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ accepted: true, decisionsCount: d.decisionsCount, droppedCount: d.droppedCount }));
@@ -132,7 +161,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   });
   server.listen(opts.port || 8787, "0.0.0.0", () => {
     const { port } = server.address();
-    console.log(`LISTENING 0.0.0.0:${port}`);
+    console.log("LISTENING 0.0.0.0:" + port);
   });
   const stop = () => { watcher.close(); server.close(() => process.exit(0)); };
   process.on("SIGTERM", stop);

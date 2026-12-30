@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Layer 7 Bombadil runner: builds app/ to a temp dir, serves it on an ephemeral port,
+// Layer 7 Bombadil runner: builds app/ (or --app-dir) to a temp dir, serves it on an ephemeral port,
 // and runs Bombadil property-based exploration using Playwright's Chromium (--headless --no-sandbox).
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -26,6 +26,8 @@ function findChrome() {
 }
 
 function serveDir(dir) {
+  const resolvedRoot = path.resolve(dir);
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const urlPath = (req.url || "/").split("?")[0];
@@ -35,8 +37,8 @@ function serveDir(dir) {
         return;
       }
       const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
-      const file = path.join(dir, rel);
-      if (!file.startsWith(dir) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+      const file = path.resolve(resolvedRoot, rel);
+      if (!file.startsWith(rootPrefix) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
         res.writeHead(404);
         res.end("not found");
         return;
@@ -64,21 +66,30 @@ function runAsync(cmd, args, opts) {
   });
 }
 
-const timeLimit = process.argv[2] || "8s";
-const specPath = process.argv[3] || "layers/7-math/bombadil/spec.ts";
+let timeLimit = "8s";
+let specPath = "layers/7-math/bombadil/spec.ts";
+let appDir = process.env.SF_APP_DIR || "app";
+const positional = [];
+for (let i = 2; i < process.argv.length; i++) {
+  if (process.argv[i] === "--app-dir" && process.argv[i + 1]) appDir = process.argv[++i];
+  else positional.push(process.argv[i]);
+}
+if (positional[0]) timeLimit = positional[0];
+if (positional[1]) specPath = positional[1];
+
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sf-bombadil-"));
 const distDir = path.join(tmpRoot, "dist");
 const outPath = path.join(tmpRoot, "trace");
 
 let server;
 try {
-  execFileSync("npx", ["vite", "build", "app", "--configLoader", "native", "--outDir", distDir, "--emptyOutDir"], {
+  execFileSync("npx", ["vite", "build", appDir, "--configLoader", "native", "--outDir", distDir, "--emptyOutDir"], {
     stdio: "pipe",
   });
   const started = await serveDir(distDir);
   server = started.server;
   const chrome = findChrome();
-  const url = `http://127.0.0.1:${started.port}`;
+  const url = "http://127.0.0.1:" + started.port;
   const res = await runAsync(
     "bombadil",
     [
@@ -102,7 +113,7 @@ try {
 
   const traceOut = spawnSync("bombadil", ["trace", outPath], { encoding: "utf8" });
   const steps = (traceOut.stdout || "").split("\n").filter((l) => /^#\d+/.test(l));
-  console.log(`bombadil explored ${steps.length} states`);
+  console.log("bombadil explored " + steps.length + " states");
   if (res.status === 0 && steps.length < 3) {
     console.error("FAIL: bombadil explored fewer than 3 states");
     process.exit(1);

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Layer 5, Cleanup: banned patterns and unused code do not pass.
 set -u
+SRC_DIR="${SF_SRC_DIR:-app/src}"
 fail=0
 step() {
   name=$1; shift
@@ -14,7 +15,7 @@ step() {
   fi
 }
 
-step "ast-grep" npx ast-grep scan --config layers/5-cleanup/sgconfig.yml app/src
+step "ast-grep" npx ast-grep scan --config layers/5-cleanup/sgconfig.yml "$SRC_DIR"
 step "knip" npx knip --no-config-hints
 
 [ "$fail" -eq 0 ] && echo "check-5: ALL PASS" || { echo "check-5: FAIL"; exit 1; }

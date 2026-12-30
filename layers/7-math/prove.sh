@@ -23,11 +23,10 @@ $RUN_MATH sh -eu -c '
   tmp=$(mktemp -d /tmp/sf-tla-m2.XXXXXX)
   trap "rm -rf $tmp" EXIT
   cp layers/7-math/tla/TicketLifecycle.tla layers/7-math/tla/TicketLifecycle.cfg "$tmp/"
-  # Delete only the MarkDone guard line (the DoneRequiresGates invariant also mentions gatesPassed[t] = TRUE).
-  guard=$(grep -n -x -F "  /\\ gatesPassed[t] = TRUE" "$tmp/TicketLifecycle.tla" | cut -d: -f1)
+  guard=$(grep -n -x -F "  /\ gatesPassed[t] = TRUE" "$tmp/TicketLifecycle.tla" | cut -d: -f1)
   test "$(echo "$guard" | wc -l)" -eq 1
   sed -i "${guard}d" "$tmp/TicketLifecycle.tla"
-  grep -q -x -F "DoneRequiresGates == \\A t \\in Tickets : status[t] = \"done\" => gatesPassed[t] = TRUE" "$tmp/TicketLifecycle.tla"
+  grep -q -x -F "DoneRequiresGates == \A t \in Tickets : status[t] = \"done\" => gatesPassed[t] = TRUE" "$tmp/TicketLifecycle.tla"
   if tlc -workers 1 -metadir "$tmp/meta" -config "$tmp/TicketLifecycle.cfg" "$tmp/TicketLifecycle.tla" >"$tmp/out.txt" 2>&1; then
     echo "FAIL: TLA+ gates mutant survived"
     exit 1
@@ -51,20 +50,21 @@ $RUN_MATH sh -eu -c '
   head -n 15 "$tmp/out.txt"
 '
 
-echo "[mutant 4/4] Bombadil: planted UI bug in formatCount (renders 1 clicks)"
+echo "[mutant 4/4] Bombadil: planted UI bug in isolated temp copy of formatCount (renders 1 clicks)"
 podman compose -f compose.yaml exec -T factory sh -eu -c '
   tmp=$(mktemp -d /tmp/sf-bomb-m.XXXXXX)
-  cp app/src/shared/format.ts "$tmp/format.ts.bak"
-  trap "cp $tmp/format.ts.bak app/src/shared/format.ts; rm -rf $tmp" EXIT
-  sed -i "s/count === 1/false/" app/src/shared/format.ts
-  if node layers/7-math/bombadil/run-bombadil.mjs 10s >"$tmp/out.txt" 2>&1; then
+  trap "rm -rf $tmp" EXIT
+  ln -s "$PWD/node_modules" "$tmp/node_modules"
+  cp -r app "$tmp/app"
+  sed -i "s/count === 1/false/" "$tmp/app/src/shared/format.ts"
+  if node layers/7-math/bombadil/run-bombadil.mjs 10s layers/7-math/bombadil/spec.ts --app-dir "$tmp/app" >"$tmp/out.txt" 2>&1; then
     echo "FAIL: Bombadil UI mutant survived"
     cat "$tmp/out.txt"
     exit 1
   fi
   grep -q "counterFormatValid was violated" "$tmp/out.txt"
   echo "CAUGHT Bombadil UI mutant:"
-  grep -A 14 "counterFormatValid was violated" "$tmp/out.txt" | head -n 16
+  grep -A 5 "counterFormatValid was violated" "$tmp/out.txt" || tail -n 10 "$tmp/out.txt"
 '
 
 echo "prove-7: ALL MUTANTS CAUGHT"
