@@ -1,0 +1,22 @@
+# Isolated factory stack. Only this repo is mounted. No host ports.
+name: sf
+
+services:
+  factory:
+    container_name: sf-factory
+    image: localhost/sf-factory:local
+    build:
+      context: .
+      dockerfile: Containerfile
+    userns_mode: keep-id
+    user: "1000:1000"
+    working_dir: /work
+    volumes:
+      - .:/work:Z
+    networks:
+      - sf
+    command: ["sleep", "infinity"]
+
+networks:
+  sf:
+    name: sf
