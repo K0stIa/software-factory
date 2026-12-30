@@ -6,6 +6,6 @@ secrets/
 *.log
 evidence/
 
-bin/
-.noodle/
-.worktrees/
+/bin/
+/.noodle/
+/.worktrees/

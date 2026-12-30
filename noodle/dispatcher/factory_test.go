@@ -98,6 +98,7 @@ func (s *failingDispatcherStub) Dispatch(_ context.Context, _ DispatchRequest) (
 }
 
 func TestDispatcherFactoryFallsBackToProcessOnRemoteFailure(t *testing.T) {
+	t.Setenv("SF_ALLOW_HOST_PROCESS", "1")
 	factory := NewDispatcherFactory()
 	processStub := &factoryDispatcherStub{session: &factorySessionStub{id: "fallback-1", status: "running"}}
 	spritesStub := &failingDispatcherStub{err: fmt.Errorf("clone on sprite: remote: Invalid username or token")}

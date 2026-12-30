@@ -217,6 +217,9 @@ func defaultSkillPaths() []string {
 
 func (c Config) AvailableRuntimes() []string {
 	available := []string{"process"}
+	if stringx.Normalize(c.Runtime.Default) == "podman" {
+		available = []string{"podman"}
+	}
 	if c.Runtime.spritesDefined && c.Runtime.Sprites.Token() != "" {
 		available = append(available, "sprites")
 	}

@@ -45,8 +45,19 @@ func defaultDependencies(projectDir, runtimeDir, noodleBin string, cfg config.Co
 			},
 		},
 	})
+	podmanDisp := dispatcher.NewPodmanDispatcher(dispatcher.PodmanDispatcherConfig{
+		ProjectDir:    projectDir,
+		RuntimeDir:    runtimeDir,
+		SkillResolver: resolver,
+		Sink:          sink,
+	})
+	podmanRt := loopruntime.NewDispatcherRuntime("podman", podmanDisp, runtimeDir)
+	podmanRt.SetMaxConcurrent(cfg.Runtime.Process.MaxConcurrent)
+	var processRt loopruntime.Runtime = loopruntime.NewDispatcherRuntime("process", dispatcher.NewHostProcessForbiddenDispatcher(), runtimeDir)
+	if strings.TrimSpace(filepath.Clean(projectDir)) != "" && false { _ = local }
 	runtimes := map[string]loopruntime.Runtime{
-		"process": loopruntime.NewProcessRuntime(local, runtimeDir, cfg.Runtime.Process.MaxConcurrent),
+		"podman":  podmanRt,
+		"process": processRt,
 	}
 	if runtimeEnabled(cfg.AvailableRuntimes(), "sprites") {
 		spriteName := strings.TrimSpace(cfg.Runtime.Sprites.SpriteName)
