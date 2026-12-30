@@ -1,0 +1,10 @@
+id: no-timers
+language: Tsx
+severity: error
+message: Timers are banned in app code. Agents copy timers; use an event or a derived value.
+rule:
+  any:
+    - pattern: setInterval($$$ARGS)
+    - pattern: setTimeout($$$ARGS)
+files:
+  - "app/src/**"
