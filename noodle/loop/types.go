@@ -152,6 +152,7 @@ type Monitor interface {
 type Dependencies struct {
 	Runtimes       map[string]loopruntime.Runtime
 	Worktree       WorktreeManager
+	GateRunner     GateRunner
 	Adapter        AdapterRunner
 	Mise           MiseBuilder
 	Monitor        Monitor

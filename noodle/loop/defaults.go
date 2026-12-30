@@ -92,6 +92,7 @@ func defaultDependencies(projectDir, runtimeDir, noodleBin string, cfg config.Co
 	return Dependencies{
 		Runtimes:       runtimes,
 		Worktree:       wt,
+		GateRunner:     NewDefaultGateRunner(),
 		Adapter:        adapter.NewRunner(projectDir, cfg),
 		Mise:           mise.NewBuilder(projectDir, cfg),
 		Monitor:        monitor.NewMonitor(runtimeDir),

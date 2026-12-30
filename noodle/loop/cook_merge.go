@@ -17,6 +17,18 @@ import (
 
 // mergeCookWorktree merges the cook's worktree to main.
 func (l *Loop) mergeCookWorktree(ctx context.Context, cook *cookHandle) error {
+	if l.deps.GateRunner != nil {
+		if err := l.deps.GateRunner.Verify(ctx, GateRequest{
+			OrderID:      cook.orderID,
+			StageIndex:   cook.stageIndex,
+			WorktreeName: cook.worktreeName,
+			WorktreePath: cook.worktreePath,
+			ProjectDir:   l.projectDir,
+			RuntimeDir:   l.runtimeDir,
+		}); err != nil {
+			return err
+		}
+	}
 	syncResult, hasSyncResult, err := l.readSessionSyncResult(cook.session.ID())
 	if err != nil {
 		return err
