@@ -26,3 +26,12 @@ Without `--queue` or `--ticket`, a live run (`--mode run`) starts with the lead 
 4. Valid tickets are written to `<out>/plan/` (and to `--plan-dir <dir>` in the target repo, committed with `--commit`).
 
 `--plan` stops after planning. `--plan-file <json>` validates a plan file without calling the lead. An explicit `--queue <dir>` keeps an operator-written queue.
+
+## Night-shift caps, blind review, digest, and Lander
+
+- **Caps & shift stop-time (`caps.mjs`)**: `--max-diff-lines <N>` (or `ticket.maxDiffLines`) rejects oversized diffs before merge; `--stop-at HH:MM` and `--max-minutes <N>` halt new dispatches at the shift boundary and park remaining tickets cleanly.
+- **Stop-and-keep-files parking**: rejected, timed-out, or cutoff tickets write `parked/<id>/NOTES.md`, `worker.diff`, `worker.log`, and append a one-line decision prompt to `questions.md` while independent queued tickets keep running.
+- **Blind diff reviewer (`review.mjs`)**: `--review` (`--review-rounds 2`, `--review-cli`, `--review-model`) runs a fresh read-only container that sees only the ticket contract and unified diff (never worker logs) and parses an exact fail-closed `PASS` or `FAIL` verdict.
+- **Branch-per-ticket**: `--apply --branch-prefix night/` commits each verified ticket onto its own local branch (`night/<id>`) and restores the base branch untouched.
+- **Morning digest (`digest.mjs`)**: auto-generated at queue end as `morning-digest.md` (<=25 lines, ready items sorted largest diff first, per-ticket cost in cents, parked decisions) and `morning-digest.json`.
+- **Lander batch-of-3 bisect (`lander.mjs`)**: single-writer batch verifier that tests up to 3 verified branches together and binary-splits on red so only the broken branch is sent back while good branches land.

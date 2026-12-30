@@ -278,4 +278,68 @@ node --input-type=module -e '
   console.log("  PASS branch-per-ticket isolated " + br.branch + " @ " + br.sha + " (base " + br.baseRef + " unchanged)");
 ' "$br" "$wc" || { echo "  FAIL branch-per-ticket check"; fail=1; }
 
+
+echo "--- Check: morning digest <=25 lines, biggest diff first, cents & parked decisions ---"
+dg="$tmp/digest"
+mkdir -p "$dg/t-small" "$dg/t-big" "$dg/parked/t-park"
+cat > "$dg/queue-summary.json" <<'JSON'
+{"total":3,"done":["t-small","t-big"],"failed":["t-park"],"parked":[],"blocked":[]}
+JSON
+cat > "$dg/t-small/result.json" <<'JSON'
+{"ticketId":"t-small","status":"done","branch":"night/t-small","diffStats":{"added":5,"removed":2,"total":7}}
+JSON
+cat > "$dg/t-big/result.json" <<'JSON'
+{"ticketId":"t-big","status":"done","branch":"night/t-big","diffStats":{"added":120,"removed":30,"total":150}}
+JSON
+printf '# Parked: t-park\n- Failure: test failed on port 3000\n' > "$dg/parked/t-park/NOTES.md"
+printf '%s\n' '- [t-park] (gate_failed): test failed on port 3000' > "$dg/questions.md"
+printf '{"ticketId":"t-big","actualUsd":0.42}\n{"ticketId":"t-small","actualUsd":0.13}\n{"ticketId":"t-park","actualUsd":0.05}\n' > "$dg/ledger.jsonl"
+node layers/2-agents/digest.mjs --out "$dg" --ledger "$dg/ledger.jsonl" > "$dg/out.md"
+dlines=$(wc -l < "$dg/morning-digest.md")
+big_line=$(grep -n "t-big" "$dg/morning-digest.md" | head -n 1 | cut -d: -f1)
+small_line=$(grep -n "t-small" "$dg/morning-digest.md" | head -n 1 | cut -d: -f1)
+if [ "$dlines" -le 25 ] && [ -n "$big_line" ] && [ -n "$small_line" ] && [ "$big_line" -lt "$small_line" ] && grep -qF "(60c)" "$dg/morning-digest.md" && grep -qF "t-park" "$dg/morning-digest.md"; then
+  echo "  PASS morning digest ($dlines lines <= 25, biggest diff first, 60c total)"
+else
+  echo "  FAIL morning digest (lines=$dlines)"; cat "$dg/morning-digest.md" | sed 's/^/    /'; fail=1
+fi
+
+echo "--- Mutant: Lander batch-of-3 bisect isolates 1 broken branch and lands 2 good branches ---"
+lr="$tmp/lander-repo"
+mkdir -p "$lr"
+git -C "$lr" init -q -b main
+git -C "$lr" config user.name "sf-test"
+git -C "$lr" config user.email "sf-test@local"
+echo "ok" > "$lr/base.txt"
+git -C "$lr" add base.txt && git -C "$lr" commit -q -m "init"
+for b in good-1 bad-2 good-3; do
+  git -C "$lr" checkout -q -b "night/$b" main
+  if [ "$b" = "bad-2" ]; then echo "BROKEN" > "$lr/$b.txt"; else echo "ok" > "$lr/$b.txt"; fi
+  git -C "$lr" add "$b.txt" && git -C "$lr" commit -q -m "add $b"
+done
+git -C "$lr" checkout -q main
+node --input-type=module -e '
+  import fs from "node:fs";
+  import path from "node:path";
+  import { landGitBranches } from "./layers/2-agents/lander.mjs";
+  const repo = process.argv[1];
+  const r = await landGitBranches({
+    repoRoot: repo,
+    baseBranch: "main",
+    branches: ["night/good-1", "night/bad-2", "night/good-3"],
+    verifyCmd: "! grep -rq BROKEN *.txt",
+    batchSize: 3,
+  });
+  const ok = r.landed.join(",") === "night/good-1,night/good-3"
+    && r.rejected.join(",") === "night/bad-2"
+    && fs.existsSync(path.join(repo, "good-1.txt"))
+    && fs.existsSync(path.join(repo, "good-3.txt"))
+    && !fs.existsSync(path.join(repo, "bad-2.txt"));
+  if (!ok) {
+    console.error("FAIL lander bisect", r);
+    process.exit(1);
+  }
+  console.log("  CAUGHT mutant lander-bisect: landed=" + r.landed.join(",") + " rejected=" + r.rejected.join(",") + " calls=" + r.testCalls);
+' "$lr" || { echo "  SURVIVED mutant lander-bisect"; fail=1; }
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }

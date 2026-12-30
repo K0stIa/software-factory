@@ -609,6 +609,7 @@ async function runQueue(opts) {
 
   const summary = { total: tickets.length, done: order, failed: Array.from(failed), parked: Array.from(parked), blocked: Array.from(blockedSet) };
   fs.writeFileSync(path.join(path.resolve(opts.outDir), "queue-summary.json"), JSON.stringify(summary, null, 2) + "\n");
+  buildDigest({ outDir: opts.outDir, ledgerPath: opts.ledger });
   console.log("QUEUE SUMMARY: done=" + order.join(",") + " failed=" + Array.from(failed).join(",") + " parked=" + Array.from(parked).join(","));
   return failed.size === 0 ? 0 : 1;
 }
@@ -791,6 +792,7 @@ export async function runAcceptancePhase(opts, queueTickets, queueCode) {
 import { parsePlan, validatePlan } from "./plan.mjs";
 import { countDiffStats, parseStopDeadline, isPastDeadline, parkTicket, commitOnBranch } from "./caps.mjs";
 import { runBlindReview } from "./review.mjs";
+import { buildDigest } from "./digest.mjs";
 
 function planLeadPrompt(checklist, errors, previous) {
   const lines = [
