@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
@@ -24,6 +25,35 @@ const EXCLUDE_GLOBS = [
  * from a unified git diff. Inspects both removed (-) and added (+) lines so
  * renamed or removed interfaces are included.
  */
+function scanInterfaces(line, symbols, routes, messages) {
+  // 1. Exported symbols (JS/TS, CommonJS, Go, Python)
+  const jsExport = /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]{2,})/.exec(line);
+  if (jsExport && !NOISE_SYMBOLS.has(jsExport[1])) symbols.add(jsExport[1]);
+
+  const cjsExport = /\b(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]{2,})\s*=/.exec(line);
+  if (cjsExport && !NOISE_SYMBOLS.has(cjsExport[1])) symbols.add(cjsExport[1]);
+
+  const goExport = /^\s*func\s+(?:\([^)]*\)\s+)?([A-Z][A-Za-z0-9_]{2,})\s*\(/.exec(line);
+  if (goExport && !NOISE_SYMBOLS.has(goExport[1])) symbols.add(goExport[1]);
+
+  const pyExport = /^\s*(?:def|class)\s+([A-Za-z][A-Za-z0-9_]{2,})\s*[:(]/.exec(line);
+  if (pyExport && !pyExport[1].startsWith("_") && !NOISE_SYMBOLS.has(pyExport[1])) symbols.add(pyExport[1]);
+
+  // 2. HTTP routes
+  const routeMethod = /\.(?:get|post|put|patch|delete|use|route|all)\s*\(\s*["'\x60](\/[A-Za-z0-9_.:/{}-]{2,})["'\x60]/.exec(line);
+  if (routeMethod) routes.add(routeMethod[1]);
+
+  const apiPath = /["'\x60](\/api\/[A-Za-z0-9_.:/{}-]{2,})["'\x60]/.exec(line);
+  if (apiPath) routes.add(apiPath[1]);
+
+  // 3. Message / event formats
+  const msgType = /\btype\s*:\s*["']([A-Za-z0-9_.:/-]{3,})["']/.exec(line);
+  if (msgType && !NOISE_SYMBOLS.has(msgType[1])) messages.add(msgType[1]);
+
+  const emitEvent = /\bemit\s*\(\s*["']([A-Za-z0-9_.:/-]{3,})["']/.exec(line);
+  if (emitEvent && !NOISE_SYMBOLS.has(emitEvent[1])) messages.add(emitEvent[1]);
+}
+
 export function extractChangedInterfaces(diffText) {
   const changedFiles = new Set();
   const symbols = new Set();
@@ -46,32 +76,7 @@ export function extractChangedInterfaces(diffText) {
 
     const line = rawLine.slice(1);
 
-    // 1. Exported symbols (JS/TS, CommonJS, Go, Python)
-    const jsExport = /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]{2,})/.exec(line);
-    if (jsExport && !NOISE_SYMBOLS.has(jsExport[1])) symbols.add(jsExport[1]);
-
-    const cjsExport = /\b(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]{2,})\s*=/.exec(line);
-    if (cjsExport && !NOISE_SYMBOLS.has(cjsExport[1])) symbols.add(cjsExport[1]);
-
-    const goExport = /^\s*func\s+(?:\([^)]*\)\s+)?([A-Z][A-Za-z0-9_]{2,})\s*\(/.exec(line);
-    if (goExport && !NOISE_SYMBOLS.has(goExport[1])) symbols.add(goExport[1]);
-
-    const pyExport = /^\s*(?:def|class)\s+([A-Za-z][A-Za-z0-9_]{2,})\s*[:(]/.exec(line);
-    if (pyExport && !pyExport[1].startsWith("_") && !NOISE_SYMBOLS.has(pyExport[1])) symbols.add(pyExport[1]);
-
-    // 2. HTTP routes
-    const routeMethod = /\.(?:get|post|put|patch|delete|use|route|all)\s*\(\s*["'\x60](\/[A-Za-z0-9_.:/{}-]{2,})["'\x60]/.exec(line);
-    if (routeMethod) routes.add(routeMethod[1]);
-
-    const apiPath = /["'\x60](\/api\/[A-Za-z0-9_.:/{}-]{2,})["'\x60]/.exec(line);
-    if (apiPath) routes.add(apiPath[1]);
-
-    // 3. Message / event formats
-    const msgType = /\btype\s*:\s*["']([A-Za-z0-9_.:/-]{3,})["']/.exec(line);
-    if (msgType && !NOISE_SYMBOLS.has(msgType[1])) messages.add(msgType[1]);
-
-    const emitEvent = /\bemit\s*\(\s*["']([A-Za-z0-9_.:/-]{3,})["']/.exec(line);
-    if (emitEvent && !NOISE_SYMBOLS.has(emitEvent[1])) messages.add(emitEvent[1]);
+    scanInterfaces(line, symbols, routes, messages);
   }
 
   return {
@@ -123,11 +128,20 @@ export function collectCallSites(repoRoot, diffText, {
   const root = path.resolve(repoRoot);
   const extracted = extractChangedInterfaces(diffText);
   const changedSet = new Set(extracted.changedFiles);
+  const symbolsInFiles = new Set(extracted.symbols);
+  const routesInFiles = new Set(extracted.routes);
+  const messagesInFiles = new Set(extracted.messages);
+  // A body-only edit leaves the export/route declaration on a context line, so scan whole changed files.
+  for (const f of extracted.changedFiles) {
+    let content = "";
+    try { content = fs.readFileSync(path.join(root, f), "utf8"); } catch { continue; }
+    for (const line of content.split(/\r?\n/)) scanInterfaces(line, symbolsInFiles, routesInFiles, messagesInFiles);
+  }
 
   const targets = [
-    ...extracted.routes.map((v) => ({ kind: "route", value: v, word: false })),
-    ...extracted.symbols.map((v) => ({ kind: "symbol", value: v, word: true })),
-    ...extracted.messages.map((v) => ({ kind: "message", value: v, word: false })),
+    ...[...routesInFiles].map((v) => ({ kind: "route", value: v, word: false })),
+    ...[...symbolsInFiles].map((v) => ({ kind: "symbol", value: v, word: true })),
+    ...[...messagesInFiles].map((v) => ({ kind: "message", value: v, word: false })),
   ].slice(0, maxTargets);
 
   const matches = [];

@@ -116,6 +116,24 @@ try {
   const rMut2 = spawnSync("node", ["-e", "import(" + JSON.stringify("file://" + mutSym) + ").then((m) => { const cs = m.collectCallSites(" + JSON.stringify(repo) + ", " + JSON.stringify(diff) + "); process.exit(cs.text.includes('scoreView.js') ? 0 : 1); });"], { encoding: "utf8" });
   assert.notEqual(rMut2.status, 0, "symbol-skip mutant must be caught");
   console.log("  CAUGHT mutant callsites-symbol-skip: unchanged symbol caller missed when symbol extraction removed");
+
+  // 4. Body-only edit: the export declaration stays on a context line, callers must still be collected
+  const bodyRepo = path.join(tmp, "body-repo");
+  fs.mkdirSync(bodyRepo, { recursive: true });
+  fs.writeFileSync(path.join(bodyRepo, "api.js"), "export function formatGreeting(name) {\n  return \"Hello \" + String(name).trim();\n}\n");
+  fs.writeFileSync(path.join(bodyRepo, "caller.js"), "import { formatGreeting } from \"./api.js\";\nexport function banner(user) {\n  return formatGreeting(user);\n}\n");
+  const bodyDiff = ["diff --git a/api.js b/api.js", "--- a/api.js", "+++ b/api.js", "@@ -1,3 +1,3 @@", " export function formatGreeting(name) {", "-  return \"Hello \" + name;", "+  return \"Hello \" + String(name).trim();", " }", ""].join("\n");
+  const bodyCs = collectCallSites(bodyRepo, bodyDiff);
+  assert.ok(bodyCs.text.includes("caller.js:3"), "body-only edit must still surface unchanged caller: " + JSON.stringify(bodyCs.text));
+  console.log("  PASS callsites body-only edit: enclosing exported symbol caller.js:3 collected");
+  const origCs = fs.readFileSync(path.join(SELF_DIR, "callsites.mjs"), "utf8");
+  const mutBody = path.join(tmp, "callsites-mut-body.mjs");
+  const scanCall = "for (const line of content.split(/\\r?\\n/)) scanInterfaces(line, symbolsInFiles, routesInFiles, messagesInFiles);";
+  assert.ok(origCs.includes(scanCall), "whole-file scan line must exist");
+  fs.writeFileSync(mutBody, origCs.replace(scanCall, ""));
+  const rMut3 = spawnSync("node", ["-e", "import(" + JSON.stringify("file://" + mutBody) + ").then((m) => { const cs = m.collectCallSites(" + JSON.stringify(bodyRepo) + ", " + JSON.stringify(bodyDiff) + "); process.exit(cs.text.includes('caller.js:3') ? 0 : 1); });"], { encoding: "utf8" });
+  assert.notEqual(rMut3.status, 0, "whole-file-scan removal mutant must be caught");
+  console.log("  CAUGHT mutant callsites-body-only-skip: caller missed when whole changed-file scan removed");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
