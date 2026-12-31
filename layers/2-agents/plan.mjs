@@ -16,6 +16,12 @@ export function validateTicket(ticket) {
   if (typeof ticket.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(ticket.id)) throw new Error("Ticket id must be a simple slug");
   if (!Array.isArray(ticket.constraints) || ticket.constraints.length === 0) throw new Error("Ticket constraints must be a non-empty array");
   if (!Array.isArray(ticket.verify) || ticket.verify.length === 0) throw new Error("Ticket verify must be a non-empty array");
+  for (const cmd of ticket.verify) {
+    if (typeof cmd !== "string" || !cmd.trim()) throw new Error("Ticket verify commands must be non-empty strings");
+    if (/(?:^|\s)--(changed|onlyChanged|changedSince|changed-only|since)(?:\s|=|$)/.test(cmd)) {
+      throw new Error("Ticket verify command uses git-diff flag (--changed/--onlyChanged) which silently skips tests in the isolated gate container: " + cmd);
+    }
+  }
   if (typeof ticket.budgetUsd !== "number" || !Number.isFinite(ticket.budgetUsd) || ticket.budgetUsd <= 0) throw new Error("Ticket budgetUsd must be a positive number");
   if (ticket.dependsOn !== undefined && !Array.isArray(ticket.dependsOn)) throw new Error("Ticket dependsOn must be an array of ticket ids");
   if (ticket.forks !== undefined && (!Number.isInteger(ticket.forks) || ticket.forks < 1)) throw new Error("Ticket forks must be a positive integer");
