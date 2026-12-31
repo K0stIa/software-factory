@@ -216,12 +216,12 @@ func (d *PodmanDispatcher) stageAuth(sessionDir, provider string) ([]string, str
 }
 
 // codexModelForRole picks the Codex model when the request names none:
-// gpt-6.2-sol for read-only lead roles, gpt-6-luna for workers.
+// gpt-6.2-sol for read-only lead roles and for workers.
 func codexModelForRole(req DispatchRequest) string {
 	if IsReadOnlyRole(req) {
 		return "gpt-6.2-sol"
 	}
-	return "gpt-6-luna"
+	return "gpt-6.2-sol"
 }
 
 // BuildPodmanArgs builds the exact rootless podman CLI invocation for a session.

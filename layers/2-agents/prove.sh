@@ -671,7 +671,6 @@ for (const text of [rp, buildBlindReviewPrompt({ id: "t-beh", outcome: "Allow ca
 }
 assert.match(runSrc, /GATE \[FAIL\] empty-diff " \+ f\.id/);
 console.log("  PASS behavior-change test contract and ticketOutcome forwarding to blind review");
-assert.match(runSrc, /codex: \{ lead: "gpt-6\.2-sol", worker: "gpt-6\.2-sol"/);
 NODE
 then :
 else
@@ -763,6 +762,52 @@ if (cd noodle && "$GO_BIN" test ./dispatcher -run 'TestBuildPodmanArgsCodex|Test
   echo "  CAUGHT mutant codex-args: codex exec --json with model per role, tokens -> estimated USD, final agent message extracted"
 else
   echo "  SURVIVED mutant codex-args"; fail=1
+fi
+
+echo "--- Check (codex): --provider codex runs the worker on gpt-6.2-sol (ledger model) ---"
+cm="$tmp/codex-model"
+mkdir -p "$cm/bin" "$cm/repo"
+# podman is faked, no real model call.
+sed 's/const ci = args.indexOf("claude");/const ci = args.includes("codex") ? args.indexOf("codex") : args.indexOf("claude");/' layers/2-agents/prove-forks.mjs > "$cm/bin/podman"
+chmod +x "$cm/bin/podman"
+echo base > "$cm/repo/base.txt"
+git -C "$cm/repo" init -q -b main && git -C "$cm/repo" add -A && git -C "$cm/repo" -c user.name=t -c user.email=t@t commit -q -m base
+echo '{"forks":[{"ok":true,"lines":1}]}' > "$cm/scenario.json"
+: > "$cm/events.jsonl"
+echo '{"id":"codex-model","outcome":"Write result.txt","constraints":["minimal"],"verify":["grep -qx good result.txt"],"budgetUsd":0.5}' > "$cm/ticket.json"
+codex_worker_model() {
+  rm -f "$1/ledger.jsonl"
+  PATH="$1/bin:$PATH" SF_FIXTURE="$1" SF_GATE_CMD='grep -qx good "$SF_WORKTREE_PATH/result.txt"' \
+    node "$2/layers/2-agents/noodle-run.mjs" --mode run --provider codex --repo "$1/repo" --ticket "$1/ticket.json" \
+    --ledger "$1/ledger.jsonl" --budget-usd 5 --out "$1/out" --apply > "$1/run.log" 2>&1
+  node -e 'const fs=require("fs");const rows=fs.readFileSync(process.argv[1],"utf8").trim().split("\n").filter(Boolean).map(JSON.parse);const w=rows.filter(r=>r.role==="execute");console.log(w.map(r=>r.cli+":"+r.model).join(","))' "$1/ledger.jsonl" 2>/dev/null
+}
+# The driver points SF_FACTORY_DIR at its own factory root, so stage a placeholder there
+# only when no codex auth exists, and remove exactly what was staged.
+cm_staged=0
+if [ ! -e secrets/codex/auth.json ]; then
+  mkdir -p secrets/codex && echo '{}' > secrets/codex/auth.json && cm_staged=1
+fi
+got=$(codex_worker_model "$cm" "$PWD")
+if [ "$cm_staged" = 1 ]; then rm -f secrets/codex/auth.json && rmdir secrets/codex secrets 2>/dev/null; fi
+if [ "$got" = "codex:gpt-6.2-sol" ]; then
+  echo "  PASS codex worker model: $got"
+else
+  echo "  FAIL codex worker model: got '$got', expected codex:gpt-6.2-sol"; fail=1
+fi
+mm="$cm/mutant"
+mkdir -p "$mm/layers"
+cp -a layers/2-agents "$mm/layers/2-agents"
+ln -s "$PWD/bin" "$mm/bin"
+ln -s "$PWD/noodle" "$mm/noodle"
+mkdir -p "$mm/secrets/codex"
+echo '{}' > "$mm/secrets/codex/auth.json"
+sed -i 's/codex: { lead: "gpt-6.2-sol", worker: "gpt-6.2-sol"/codex: { lead: "gpt-6.2-sol", worker: "gpt-6-luna"/' "$mm/layers/2-agents/noodle-run.mjs"
+got_m=$(codex_worker_model "$cm" "$mm")
+if [ "$got_m" != "codex:gpt-6.2-sol" ] && [ -n "$got_m" ]; then
+  echo "  CAUGHT mutant codex-worker-model-luna: worker ledger model $got_m"
+else
+  echo "  SURVIVED mutant codex-worker-model-luna: got '$got_m'"; fail=1
 fi
 
 echo "--- Mutant (codex): codex auth not staged still spawns a container ---"

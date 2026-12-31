@@ -18,7 +18,7 @@ func TestBuildPodmanArgsCodex(t *testing.T) {
 	}, 0.5, []string{"-v", "/a/.codex:/home/node/.codex:Z"}, "", "do it"), " ")
 	for _, want := range []string{
 		"codex exec --json --ephemeral --skip-git-repo-check --color never --dangerously-bypass-approvals-and-sandbox",
-		"-m gpt-6-luna -- do it",
+		"-m gpt-6.2-sol -- do it",
 		"/a/.codex:/home/node/.codex:Z",
 	} {
 		if !strings.Contains(worker, want) {
