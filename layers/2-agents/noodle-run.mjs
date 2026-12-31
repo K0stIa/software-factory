@@ -84,6 +84,8 @@ function parseArgs(argv) {
     provider: process.env.SF_PROVIDER || null,
     concurrency: 1,
     concurrencyExplicit: false,
+    gateTimeoutMs: process.env.SF_GATE_TIMEOUT_MS ? Number(process.env.SF_GATE_TIMEOUT_MS) : null,
+    workerTimeoutMs: process.env.SF_WORKER_TIMEOUT_MS ? Number(process.env.SF_WORKER_TIMEOUT_MS) : null,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -105,6 +107,8 @@ function parseArgs(argv) {
     else if (a === "--plan") opts.plan = true;
     else if (a === "--plan-file") opts.planFile = argv[++i];
     else if (a === "--target-branch") opts.targetBranch = argv[++i];
+    else if (a === "--gate-timeout-ms") opts.gateTimeoutMs = Number(argv[++i]);
+    else if (a === "--worker-timeout-ms") opts.workerTimeoutMs = Number(argv[++i]);
     else if (a === "--plan-rounds") opts.planRounds = Math.max(0, Number(argv[++i]) || 0);
     else if (a === "--plan-dir") opts.planDir = argv[++i];
     else if (a === "--resume") opts.resume = true;
@@ -332,7 +336,7 @@ async function runOneTicket(ticket, opts) {
         budgetUsd: ticket.budgetUsd,
         name: ticket.id,
         ledger: opts.ledger,
-        timeoutMs: ticket.timeoutMs || 240000,
+        timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000,
       });
       fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
       if (ar.status !== 0) {
@@ -578,7 +582,7 @@ async function runForkedTicket(ticket, opts, count) {
         const ar = await dispatchAgentAsync({
           role: "worker", cli: ticket.cli || "claude", model: ticket.model || "claude-haiku-5-5", workDir: f.workDir,
           prompt: promptParts.join("\n"), budgetUsd: ticket.budgetUsd, name: ticket.id + "-" + f.id, ledger: ledgerPath,
-          timeoutMs: ticket.timeoutMs || 240000, reservation: f.reservationId,
+          timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000, reservation: f.reservationId,
         });
         fs.writeFileSync(path.join(f.outDir, "worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
         f.exitCode = ar.status;

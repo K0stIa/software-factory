@@ -11,6 +11,12 @@ import { buildBlindReviewPrompt, parseReviewVerdict, runBlindReview } from "./re
 import { checkAcceptance, parseChecklist } from "./acceptance.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+export const DEFAULT_GATE_TIMEOUT_MS = 900000;
+
+export function resolveGateTimeoutMs(explicit) {
+  const n = Number(explicit ?? process.env.SF_GATE_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_GATE_TIMEOUT_MS;
+}
 
 function redactSecrets(text) {
   return String(text || "")
@@ -33,6 +39,7 @@ function parseArgs(argv) {
     ledger: null,
     acceptanceChecklist: null,
     verify: null,
+    gateTimeoutMs: null,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -47,6 +54,7 @@ function parseArgs(argv) {
     else if (a === "--review-model") opts.reviewModel = argv[++i];
     else if (a === "--ledger") opts.ledger = argv[++i];
     else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
+    else if (a === "--gate-timeout-ms") opts.gateTimeoutMs = Number(argv[++i]);
     else if (a === "--verify") {
       opts.verify = opts.verify || [];
       opts.verify.push(argv[++i]);
@@ -177,6 +185,7 @@ export function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId, extra
       mounts.push("-v", nmPath + ":/work/node_modules:ro,Z");
     }
   }
+  const timeoutMs = resolveGateTimeoutMs(extra.timeoutMs);
   const r = spawnSync("podman", [
     "run", "--rm", "--name", name, "--network", "sf",
     "--userns", "keep-id", "--user", "1000:1000",
@@ -186,12 +195,18 @@ export function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId, extra
     "-w", "/work",
     "localhost/sf-factory:local",
     "sh", "-c", cmd,
-  ], { encoding: "utf8", timeout: 240000, maxBuffer: 10 * 1024 * 1024 });
+  ], { encoding: "utf8", timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 });
+  const timedOut = Boolean(r.error && r.error.code === "ETIMEDOUT");
+  if (timedOut) {
+    spawnSync("podman", ["rm", "-f", name], { encoding: "utf8", timeout: 15000 });
+  }
+  const rawOut = redactSecrets(((r.stdout || "") + "\n" + (r.stderr || "")).trim());
   return {
     cmd,
-    ok: r.status === 0,
-    code: r.status ?? 1,
-    output: redactSecrets(((r.stdout || "") + "\n" + (r.stderr || "")).trim()),
+    ok: !timedOut && r.status === 0,
+    code: timedOut ? 124 : (r.status ?? 1),
+    timedOut,
+    output: timedOut ? ("GATE TIMED OUT after " + timeoutMs + "ms" + (rawOut ? "\n" + rawOut : "")) : rawOut,
   };
 }
 
@@ -225,8 +240,9 @@ export async function runGates(opts) {
   ];
 
   const external = isExternalTarget(repoRoot);
+  const gateTimeoutMs = resolveGateTimeoutMs(opts.gateTimeoutMs);
   if (allPass && external) {
-    const depRes = ensureTargetDeps(repoRoot, worktreeRoot, outRoot, opts.ticket);
+    const depRes = ensureTargetDeps(repoRoot, worktreeRoot, outRoot, opts.ticket, { timeoutMs: gateTimeoutMs });
     if (!depRes.skipped) {
       gateResults.push(depRes);
       console.log("GATE [" + (depRes.ok ? "PASS" : "FAIL") + "] target-npm-ci");
@@ -240,7 +256,7 @@ export async function runGates(opts) {
 
   let pwCache = null;
   if (allPass && external) {
-    const pwRes = ensureTargetBrowsers(repoRoot, worktreeRoot, outRoot, opts.ticket);
+    const pwRes = ensureTargetBrowsers(repoRoot, worktreeRoot, outRoot, opts.ticket, { timeoutMs: gateTimeoutMs });
     pwCache = pwRes.playwrightCacheDir || null;
     if (!pwRes.skipped) {
       gateResults.push(pwRes);
@@ -254,7 +270,7 @@ export async function runGates(opts) {
   }
 
   for (let i = 0; allPass && i < cmds.length; i++) {
-    const res = runGateContainer(worktreeRoot, outRoot, cmds[i], i, opts.ticket, { external, playwrightCacheDir: pwCache });
+    const res = runGateContainer(worktreeRoot, outRoot, cmds[i], i, opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs: gateTimeoutMs });
     gateResults.push(res);
     console.log("GATE [" + (res.ok ? "PASS" : "FAIL") + "] " + res.cmd);
     if (!res.ok) {
