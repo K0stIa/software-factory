@@ -70,3 +70,7 @@ A ticket can set `"forks": 3` itself. `ticket.forks` overrides `--forks`, so `"f
 - If no fork wins, the ticket is parked in `<out>/parked/<id>/`.
 - Each fork session claims its own pre-made reservation through `bin/noodle dispatch` (`SF_FORK_RESERVATION`), so the ledger records one row per fork with `fork` and `forkRun`. With `--forks 1` (default) the driver takes exactly the single-worker path.
 - `--retries` applies to the single-worker path; a forked ticket runs each fork once.
+
+## Codex provider
+
+`--provider codex` (or `SF_PROVIDER=codex`) switches the whole run to Codex; see the root README section "Agent provider: Claude or Codex". `--provider claude` (the default) and `--provider grok` select those providers the same way; any other value is an error. `prove-2` checks the Codex arguments, the refusal when Codex auth is not staged, and that `--provider codex` reaches dispatch for one worker and for `--forks 2`.

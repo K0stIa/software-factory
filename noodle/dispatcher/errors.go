@@ -1,6 +1,9 @@
 package dispatcher
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
 
 // ProcessStartError marks a failure to launch a local process runtime session.
 type ProcessStartError struct {
@@ -17,3 +20,6 @@ func (e ProcessStartError) Error() string {
 func (e ProcessStartError) Unwrap() error {
 	return e.Cause
 }
+
+// ErrProviderAuthMissing is returned before spawn when a provider's staged auth copy is absent.
+var ErrProviderAuthMissing = errors.New("provider auth missing")

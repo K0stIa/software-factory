@@ -141,7 +141,7 @@ func (d *PodmanDispatcher) reserveBudget(ctx context.Context, req DispatchReques
 	return parsed.ReservationID, nil
 }
 
-func (d *PodmanDispatcher) finalizeBudget(reservationID string, req DispatchRequest, costUSD float64, exitCode int) {
+func (d *PodmanDispatcher) finalizeBudget(reservationID string, req DispatchRequest, cost sessionCost, exitCode int) {
 	if reservationID == "" {
 		return
 	}
@@ -154,12 +154,16 @@ func (d *PodmanDispatcher) finalizeBudget(reservationID string, req DispatchRequ
 		"--ledger", d.cfg.LedgerPath,
 		"--record",
 		"--reservation-id", reservationID,
-		"--est-usd", fmt.Sprintf("%.6f", costUSD),
+		"--est-usd", fmt.Sprintf("%.6f", cost.USD),
+		"--tokens", fmt.Sprintf("%d", cost.Tokens),
 		"--ticket", req.Name,
 		"--cli", stringx.Normalize(req.Provider),
 		"--model", req.Model,
 		"--role", stringx.Normalize(req.TaskKey),
 		"--exit-code", fmt.Sprintf("%d", exitCode),
+	}
+	if cost.Estimated {
+		args = append(args, "--estimated")
 	}
 	_ = exec.Command("node", args...).Run()
 }
@@ -211,6 +215,15 @@ func (d *PodmanDispatcher) stageAuth(sessionDir, provider string) ([]string, str
 	return mounts, authRoot, nil
 }
 
+// codexModelForRole picks the Codex model when the request names none:
+// gpt-6.2-sol for read-only lead roles, gpt-6-luna for workers.
+func codexModelForRole(req DispatchRequest) string {
+	if IsReadOnlyRole(req) {
+		return "gpt-6.2-sol"
+	}
+	return "gpt-6-luna"
+}
+
 // BuildPodmanArgs builds the exact rootless podman CLI invocation for a session.
 func (d *PodmanDispatcher) BuildPodmanArgs(sessionID string, req DispatchRequest, capUSD float64, authMounts []string, systemPrompt, finalPrompt string) []string {
 	containerName := "sf-noodle-" + sanitizePodmanName(sessionID)
@@ -241,11 +254,20 @@ func (d *PodmanDispatcher) BuildPodmanArgs(sessionID string, req DispatchRequest
 	provider := stringx.Normalize(req.Provider)
 	switch provider {
 	case "codex":
-		args = append(args, "codex", "exec", "--full-auto")
-		if strings.TrimSpace(req.Model) != "" {
-			args = append(args, "-m", req.Model)
+		// codex-cli 0.179 rejects --full-auto. The container is the sandbox, and the
+		// lead's /work mount is read-only, so bypass the inner sandbox (its read-only
+		// mode also blocks plain reads such as ls).
+		args = append(args, "codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--color", "never",
+			"--dangerously-bypass-approvals-and-sandbox")
+		model := strings.TrimSpace(req.Model)
+		if model == "" {
+			model = codexModelForRole(req)
 		}
-		args = append(args, finalPrompt)
+		args = append(args, "-m", model)
+		if strings.TrimSpace(systemPrompt) != "" {
+			finalPrompt = systemPrompt + "\n\n" + finalPrompt
+		}
+		args = append(args, "--", finalPrompt)
 	case "grok":
 		args = append(args, "grok", "-p", finalPrompt)
 	default: // claude
@@ -309,14 +331,20 @@ func (d *PodmanDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (S
 	sessionID := fmt.Sprintf("%s-%d", sanitizePodmanName(req.Name), time.Now().UnixNano())
 	sessionDir := filepath.Join(d.cfg.RuntimeDir, "sessions", sessionID)
 	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
-		d.finalizeBudget(reservationID, req, 0, 1)
+		d.finalizeBudget(reservationID, req, sessionCost{}, 1)
 		return nil, fmt.Errorf("create session dir: %w", err)
 	}
 
 	authMounts, authRoot, err := d.stageAuth(sessionDir, req.Provider)
 	if err != nil {
-		d.finalizeBudget(reservationID, req, 0, 1)
+		d.finalizeBudget(reservationID, req, sessionCost{}, 1)
 		return nil, fmt.Errorf("stage auth: %w", err)
+	}
+	// Codex cannot log in without its staged auth copy; refuse before a container starts.
+	if stringx.Normalize(req.Provider) == "codex" && len(authMounts) == 0 {
+		_ = os.RemoveAll(authRoot)
+		d.finalizeBudget(reservationID, req, sessionCost{}, 1)
+		return nil, fmt.Errorf("%w: codex auth not staged (missing %s)", ErrProviderAuthMissing, filepath.Join(d.cfg.SecretsDir, "codex", "auth.json"))
 	}
 
 	systemPrompt := req.SystemPrompt
@@ -332,7 +360,7 @@ func (d *PodmanDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (S
 	rawFile, err := os.Create(filepath.Join(sessionDir, "raw.ndjson"))
 	if err != nil {
 		_ = os.RemoveAll(authRoot)
-		d.finalizeBudget(reservationID, req, 0, 1)
+		d.finalizeBudget(reservationID, req, sessionCost{}, 1)
 		return nil, err
 	}
 
@@ -344,7 +372,7 @@ func (d *PodmanDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (S
 	if err := cmd.Start(); err != nil {
 		_ = rawFile.Close()
 		_ = os.RemoveAll(authRoot)
-		d.finalizeBudget(reservationID, req, 0, 1)
+		d.finalizeBudget(reservationID, req, sessionCost{}, 1)
 		return nil, fmt.Errorf("start podman session: %w", err)
 	}
 
@@ -375,7 +403,7 @@ func (d *PodmanDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (S
 				exitCode = ee.ExitCode()
 			}
 		}
-		costUSD := extractCostUSD(stdoutBuf.Bytes())
+		cost := extractCost(stdoutBuf.Bytes(), req.Provider, capUSD)
 		if ctx.Err() != nil {
 			container := "sf-noodle-" + sanitizePodmanName(sessionID)
 			_ = exec.Command("podman", "rm", "-f", "-t", "0", container).Run()
@@ -383,13 +411,13 @@ func (d *PodmanDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (S
 			reason = "agent session canceled: " + ctx.Err().Error()
 			exitCode = 1
 			// An interrupted agent has no final cost report; charge its reserved cap.
-			if costUSD == 0 {
-				costUSD = capUSD
+			if cost.USD == 0 {
+				cost.USD = capUSD
 			}
 		}
-		d.finalizeBudget(reservationID, req, costUSD, exitCode)
+		d.finalizeBudget(reservationID, req, cost, exitCode)
 		sess.mu.Lock()
-		sess.totalCost = costUSD
+		sess.totalCost = cost.USD
 		sess.outcome = SessionOutcome{
 			Status:         status,
 			Reason:         reason,
@@ -400,6 +428,60 @@ func (d *PodmanDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (S
 	}()
 
 	return sess, nil
+}
+
+// sessionCost is what one agent session adds to the ledger.
+// Estimated is true when the provider reported tokens only and USD was derived from them.
+type sessionCost struct {
+	USD       float64
+	Tokens    int
+	Estimated bool
+}
+
+// Codex reports tokens, not USD. Conservative API-equivalent estimate, same rate as
+// ledger.mjs estimateUsd: $0.015 per 1k tokens, $0.05 floor. Cached input is billed as input.
+const (
+	codexUSDPer1KTokens = 0.015
+	codexMinUSD         = 0.05
+)
+
+func extractCost(raw []byte, provider string, capUSD float64) sessionCost {
+	if stringx.Normalize(provider) == "codex" {
+		return extractCodexCost(raw, capUSD)
+	}
+	return sessionCost{USD: extractCostUSD(raw)}
+}
+
+func extractCodexCost(raw []byte, capUSD float64) sessionCost {
+	tokens := 0
+	sawUsage := false
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var obj struct {
+			Type  string `json:"type"`
+			Usage *struct {
+				InputTokens  int `json:"input_tokens"`
+				OutputTokens int `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal(line, &obj) != nil || obj.Type != "turn.completed" || obj.Usage == nil {
+			continue
+		}
+		sawUsage = true
+		tokens += obj.Usage.InputTokens + obj.Usage.OutputTokens
+	}
+	if !sawUsage {
+		// No usage report: charge the reserved cap rather than undercount.
+		return sessionCost{USD: capUSD, Estimated: true}
+	}
+	usd := float64(tokens) / 1000 * codexUSDPer1KTokens
+	if usd < codexMinUSD {
+		usd = codexMinUSD
+	}
+	return sessionCost{USD: usd, Tokens: tokens, Estimated: true}
 }
 
 func extractCostUSD(raw []byte) float64 {

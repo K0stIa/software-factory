@@ -81,6 +81,7 @@ function parseArgs(argv) {
     targetBranch: null,
     keepGoing: true,
     forks: 1,
+    provider: process.env.SF_PROVIDER || null,
     concurrency: 1,
     concurrencyExplicit: false,
   };
@@ -117,9 +118,42 @@ function parseArgs(argv) {
     }
     else if (a === "--concurrency") { opts.concurrency = Math.max(1, Number(argv[++i]) || 1); opts.concurrencyExplicit = true; }
     else if (a === "--retries") opts.retries = Math.max(0, Number(argv[++i]) || 0);
+    else if (a === "--provider") opts.provider = argv[++i];
     else throw new Error("Unknown argument: " + a + " (refusing to ignore it)");
   }
+  if (opts.provider !== null && !PROVIDERS.has(opts.provider)) {
+    throw new Error("Unknown --provider: " + opts.provider + " (allowed: " + Array.from(PROVIDERS).join(", ") + ")");
+  }
+  if (opts.provider !== null && opts.provider !== "claude") {
+    const m = PROVIDER_MODELS[opts.provider];
+    opts.acceptCli = opts.provider;
+    opts.acceptModel = m.lead;
+    opts.reviewCli = opts.provider;
+    opts.reviewModel = m.lead;
+  }
   return opts;
+}
+
+const PROVIDERS = new Set(["claude", "codex", "grok"]);
+const PROVIDER_MODELS = {
+  codex: { lead: "gpt-6.2-sol", worker: "gpt-6-luna", owns: (m) => m.startsWith("gpt-") },
+  grok: { lead: "grok-4.7", worker: "grok-4.7", owns: (m) => m.startsWith("grok-") },
+};
+
+// --provider (or SF_PROVIDER) overrides the provider of every agent in the run:
+// lead brief, worker, forks, blind review, planning and acceptance leads.
+// A model that belongs to another provider is replaced by the chosen provider's model for that role.
+function applyProvider(ticket, opts) {
+  const m = PROVIDER_MODELS[opts.provider];
+  if (!m) return ticket;
+  const pick = (model, fallback) => (typeof model === "string" && m.owns(model) ? model : fallback);
+  return {
+    ...ticket,
+    cli: opts.provider,
+    model: pick(ticket.model, m.worker),
+    leadCli: opts.provider,
+    leadModel: pick(ticket.leadModel, m.lead),
+  };
 }
 
 // Single agent dispatch path: bin/noodle dispatch -> PodmanDispatcher, which owns
@@ -197,6 +231,7 @@ function copyRepoIsolated(repoRoot) {
 }
 
 async function runSingleTicket(ticket, opts) {
+  ticket = applyProvider(ticket, opts);
   const count = forkCount(ticket, opts);
   if (count > 1) return runForkedTicket(ticket, opts, count);
   return runOneTicket(ticket, opts);
@@ -321,6 +356,9 @@ async function runOneTicket(ticket, opts) {
       maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
       review: opts.review,
       reviewFile: opts.reviewFile,
+      reviewCli: opts.reviewCli || "claude",
+      reviewModel: opts.reviewModel || null,
+      ledger: opts.ledger,
       verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
     });
     if (gateCode === 0) break;

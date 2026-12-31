@@ -3,10 +3,11 @@
 // Enforces diff-budget, Layers 4/5/6 inside sf-factory container, optional blind review,
 // and optional SPEC acceptance coverage. Parks NOTES.md on any failure and exits non-zero.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { countDiffStats, parkTicket } from "./caps.mjs";
-import { runBlindReview } from "./review.mjs";
+import { buildBlindReviewPrompt, parseReviewVerdict, runBlindReview } from "./review.mjs";
 import { checkAcceptance, parseChecklist } from "./acceptance.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
@@ -28,7 +29,8 @@ function parseArgs(argv) {
     review: false,
     reviewFile: null,
     reviewCli: "claude",
-    reviewModel: "claude-sonnet-5-5",
+    reviewModel: null,
+    ledger: null,
     acceptanceChecklist: null,
     verify: null,
   };
@@ -43,6 +45,7 @@ function parseArgs(argv) {
     else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
     else if (a === "--review-cli") opts.reviewCli = argv[++i];
     else if (a === "--review-model") opts.reviewModel = argv[++i];
+    else if (a === "--ledger") opts.ledger = argv[++i];
     else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
     else if (a === "--verify") {
       opts.verify = opts.verify || [];
@@ -50,6 +53,29 @@ function parseArgs(argv) {
     }
   }
   return opts;
+}
+
+const REVIEW_LEAD_MODELS = { claude: "claude-sonnet-5-5", codex: "gpt-6.2-sol", grok: "grok-4.7" };
+
+// Live blind review goes through bin/noodle dispatch (role lead = read-only /work),
+// the same PodmanDispatcher path as every other agent: staged auth, ledger reservation,
+// provider-specific CLI. The reviewer never starts its own container.
+function dispatchBlindReview({ worktree, prompt, cli, model, ledger, name }) {
+  const bin = path.join(FACTORY_DIR, "bin", "noodle");
+  if (!fs.existsSync(bin)) return { status: 1, stdout: "", stderr: "bin/noodle missing at " + bin };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-review-prompt-"));
+  const promptFile = path.join(dir, "prompt.txt");
+  fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
+  try {
+    const env = { ...process.env, SF_FACTORY_DIR: FACTORY_DIR };
+    if (ledger) env.SF_LEDGER = path.resolve(ledger);
+    return spawnSync(bin, [
+      "dispatch", "--role", "lead", "--provider", cli, "--model", model,
+      "--worktree", worktree, "--prompt-file", promptFile, "--budget-usd", "0.5", "--name", name,
+    ], { encoding: "utf8", timeout: 180000, maxBuffer: 10 * 1024 * 1024, env });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function computeDiff(repoRoot, worktreeRoot) {
@@ -131,17 +157,30 @@ export async function runGates(opts) {
   }
 
   if (allPass && (opts.review || opts.reviewFile)) {
-    const rev = await runBlindReview({
-      ticket: { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] },
-      diffText,
-      workerCopy: worktreeRoot,
-      ticketOutDir: ticketOut,
-      round: 1,
-      cli: opts.reviewCli,
-      model: opts.reviewModel,
-      reviewFile: opts.reviewFile,
-      redactSecrets,
-    });
+    let rev;
+    if (opts.reviewFile) {
+      rev = await runBlindReview({
+        ticket: { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] },
+        diffText,
+        workerCopy: worktreeRoot,
+        ticketOutDir: ticketOut,
+        round: 1,
+        reviewFile: opts.reviewFile,
+        redactSecrets,
+      });
+    } else {
+      const cli = opts.reviewCli || "claude";
+      const model = opts.reviewModel || REVIEW_LEAD_MODELS[cli] || REVIEW_LEAD_MODELS.claude;
+      const rr = dispatchBlindReview({
+        worktree: worktreeRoot,
+        prompt: buildBlindReviewPrompt({ id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText),
+        cli, model, ledger: opts.ledger, name: opts.ticket + "-review",
+      });
+      const raw = redactSecrets((rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : ""));
+      fs.writeFileSync(path.join(ticketOut, "review-round-1.txt"), raw);
+      const parsed = rr.status === 0 ? parseReviewVerdict(raw) : { verdict: "FAIL", findings: ["reviewer dispatch failed (exit " + rr.status + "): " + raw.slice(0, 300)] };
+      rev = { ok: parsed.verdict === "PASS", ...parsed };
+    }
     gateResults.push({ cmd: "blind-review", ok: rev.ok, code: rev.ok ? 0 : 1, output: rev.ok ? "PASS" : rev.findings.join(" | ") });
     console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review: " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
     if (!rev.ok) {

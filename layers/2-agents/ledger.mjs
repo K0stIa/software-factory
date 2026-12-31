@@ -260,6 +260,7 @@ export function recordRun(entry, filePath = DEFAULT_LEDGER, reservationId = null
     estUsd,
     exitCode: entry.exitCode ?? 0,
     ...(entry.timedOut ? { timedOut: true } : {}),
+    ...(entry.estimated ? { estimated: true } : {}),
     ...(entry.fork ? { fork: entry.fork } : {}),
     ...(entry.forkRun ? { forkRun: entry.forkRun } : {}),
   };
@@ -291,6 +292,8 @@ if (import.meta.url === "file://" + process.argv[1]) {
   let model = "default";
   let role = "worker";
   let exitCode = 0;
+  let tokens = 0;
+  let estimated = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--ledger") ledgerPath = args[++i];
     else if (args[i] === "--budget-usd") budgetOverride = Number(args[++i]);
@@ -305,9 +308,11 @@ if (import.meta.url === "file://" + process.argv[1]) {
     else if (args[i] === "--model") model = args[++i];
     else if (args[i] === "--role") role = args[++i];
     else if (args[i] === "--exit-code") exitCode = Number(args[++i]) || 0;
+    else if (args[i] === "--tokens") tokens = Number(args[++i]) || 0;
+    else if (args[i] === "--estimated") estimated = true;
   }
   if (doRecord) {
-    const row = recordRun({ cli, model, role, ticket, estUsd, exitCode }, ledgerPath, reservationId);
+    const row = recordRun({ cli, model, role, ticket, tokens, estUsd, estimated, exitCode }, ledgerPath, reservationId);
     console.log(JSON.stringify({ ok: true, row }));
     process.exit(0);
   }
