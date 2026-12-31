@@ -62,3 +62,15 @@ make down         # stop and remove the sf stack
 By default the factory runs one worker per ticket. Add `--forks 3` to `layers/2-agents/noodle-run.mjs`, or set `"forks": 3` in a ticket, to run three isolated workers in parallel and keep the best one that passes the gates. See [Layer 2](layers/2-agents/README.md#optional-best-of-n-forks) for the budget rules and winner selection.
 
 Each `layers/<n>-<name>/` folder holds that layer's config, `check.sh`, `prove.sh`, and README.
+
+## Agent provider: Claude or Codex
+
+Claude is the default provider. To run every agent of a run on Codex (ChatGPT subscription) instead, add `--provider codex`, or set `SF_PROVIDER=codex`:
+
+```sh
+make sync-auth
+node layers/2-agents/noodle-run.mjs --mode demo --ticket layers/2-agents/tickets/001-counter-reset.json --provider codex
+node layers/2-agents/noodle-run.mjs --mode run --ticket path/to/ticket.json --provider codex --forks 3 --apply
+```
+
+`--provider codex` overrides the ticket's `cli`, `leadCli` and models for the lead brief, the worker, every fork, the blind reviewer, and the planning and acceptance leads. A ticket model that is not a `gpt-*` model is replaced by `gpt-6.2-sol` for lead roles and `gpt-6-luna` for workers. Without the flag, a ticket can still pick Codex with `"cli": "codex"`. Codex runs as `codex exec --json` inside the agent container. It reports tokens, not dollars, so the ledger records the tokens and an `estimated: true` cost ($0.015 per 1k tokens, $0.05 minimum). If `secrets/codex/auth.json` is missing, dispatch refuses before starting a container.

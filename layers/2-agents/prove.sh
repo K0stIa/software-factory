@@ -647,6 +647,38 @@ if [ "$code" -ne 0 ] && [ ! -f "$af/ro/out/followup-acceptance-1.json" ]; then
 else
   echo "  FAIL follow-up ran without --apply exit=$code"; fail=1
 fi
+echo "--- Mutant (codex): codex args use --full-auto or lose --json / model; codex usage not estimated ---"
+if (cd noodle && "$GO_BIN" test ./dispatcher -run 'TestBuildPodmanArgsCodex|TestCodexCostFromTokensIsEstimated' -count=1 >/dev/null 2>&1) && (cd noodle && "$GO_BIN" test . -run TestExtractAgentTextCodex -count=1 >/dev/null 2>&1); then
+  echo "  CAUGHT mutant codex-args: codex exec --json with model per role, tokens -> estimated USD, final agent message extracted"
+else
+  echo "  SURVIVED mutant codex-args"; fail=1
+fi
+
+echo "--- Mutant (codex): codex auth not staged still spawns a container ---"
+if (cd noodle && "$GO_BIN" test ./dispatcher -run 'TestCodexWithoutStagedAuthRefusesSpawn|TestCodexDispatchRecordsEstimatedLedgerRow' -count=1 >/dev/null 2>&1); then
+  echo "  CAUGHT mutant codex-auth-missing: dispatch refused before spawn, reservation released; codex run records tokens + estimated"
+else
+  echo "  SURVIVED mutant codex-auth-missing"; fail=1
+fi
+
+echo "--- Mutant (codex): --provider codex ignored by the driver (single worker and --forks 2) ---"
+cx="$tmp/codex-provider"
+mkdir -p "$cx"
+for forks in 1 2; do
+  out=$(node layers/2-agents/noodle-run.mjs --mode demo --provider codex --ticket layers/2-agents/tickets/001-counter-reset.json --forks "$forks" --ledger "$cx/ledger-$forks.jsonl" --out "$cx/out-$forks" 2>&1); code=$?
+  if [ "$code" -ne 0 ] && echo "$out" | grep -qF "provider auth missing: codex auth not staged"; then
+    echo "  CAUGHT mutant provider-override-ignored --forks $forks exit=$code: $(echo "$out" | grep -F 'codex auth not staged' | head -n 1)"
+  else
+    echo "  SURVIVED mutant provider-override-ignored --forks $forks exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+  fi
+done
+out=$(node layers/2-agents/noodle-run.mjs --mode check --provider bogus --out "$cx/bogus" 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "Unknown --provider: bogus"; then
+  echo "  CAUGHT mutant unknown-provider exit=$code"
+else
+  echo "  SURVIVED mutant unknown-provider exit=$code"; fail=1
+fi
+
 echo "--- Check: optional parallel worker forks (deterministic fixtures) ---"
 node layers/2-agents/prove-forks.mjs || fail=1
 
