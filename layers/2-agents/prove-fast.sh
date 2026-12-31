@@ -42,6 +42,8 @@ fi
 SH
 cat > "$root/bin/node" <<'SH'
 #!/bin/sh
+echo "$TMPDIR" > "$TEST_ROOT/child-tmpdir"
+echo "${GOCACHE-<unset>}" > "$TEST_ROOT/child-gocache"
 case " $* " in
   *" --no-such-flag "*) echo 'no such flag'; exit 2 ;;
 esac
@@ -183,16 +185,62 @@ reset
 
 # 4. Insufficient or unknown tmpfs space falls back to disk.
 if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  shm_probe=$("$TEST_MKTEMP" -d /dev/shm/sf-prove-2.XXXXXX)
+  echo "$shm_probe" >> "$root/outside"
+  shm_exec=0
+  if (printf '#!/bin/sh\nexit 0\n' > "$shm_probe/probe" && chmod +x "$shm_probe/probe" && "$shm_probe/probe") >/dev/null 2>&1; then shm_exec=1; fi
+  rm -rf "$shm_probe"
   for free in 1024 unavailable 614400; do
     reset
     echo docs >> README.md
     (unset SF_PROVE_TMPDIR; TEST_DF=$free; export TEST_DF; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
     d=$(cat "$root/scratch")
-    if [ "$free" = 614400 ]; then want=/dev/shm/; else want=/tmp/; fi
+    if [ "$free" = 614400 ] && [ "$shm_exec" = 1 ]; then want=/dev/shm/; else want=/tmp/; fi
     case "$d" in "$want"sf-prove-2.*) ;; *) bad "free space $free: unexpected scratch directory $d" ;; esac
     [ ! -e "$d" ] || bad "scratch directory left: $d"
   done
 fi
+
+# 4a. /dev/shm must allow executing scripts, otherwise use disk scratch space.
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  TEST_REAL_CHMOD=$(command -v chmod)
+  export TEST_REAL_CHMOD
+  cat > "$root/bin/chmod" <<'SH'
+#!/bin/sh
+if [ -n "${TEST_NOEXEC:-}" ]; then
+  for a do
+    case "$a" in
+      /dev/shm/sf-prove-2.*/exec-probe)
+        : > "$TEST_ROOT/noexec-hit"
+        exec "$TEST_REAL_CHMOD" a-x "$a" ;;
+    esac
+  done
+fi
+exec "$TEST_REAL_CHMOD" "$@"
+SH
+  "$TEST_REAL_CHMOD" +x "$root/bin/chmod"
+  reset
+  echo docs >> README.md
+  (unset SF_PROVE_TMPDIR; TEST_DF=614400 TEST_NOEXEC=1; export TEST_DF TEST_NOEXEC; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
+  [ -f "$root/noexec-hit" ] || bad 'noexec simulation did not intercept the execution probe'
+  d=$(cat "$root/scratch")
+  case "$d" in /tmp/sf-prove-2.*) ;; *) bad "noexec /dev/shm: unexpected scratch directory $d" ;; esac
+  [ "$(cat "$root/child-tmpdir")" = "$d" ] || bad "noexec fallback: child TMPDIR is not $d"
+  grep -q '^/dev/shm/sf-prove-2\.' "$root/outside" || bad 'noexec simulation did not start on /dev/shm'
+  while IFS= read -r d; do
+    [ ! -e "$d" ] || bad "noexec fallback left scratch directory: $d"
+  done < "$root/outside"
+  rm -f "$root/bin/chmod"
+fi
+
+# 4b. Children receive TMPDIR; the persistent Go build cache setting is preserved.
+(TEST_HEAD_FAIL=; GOCACHE="$root/go-cache"; export GOCACHE; runp 0 'prove-2 fast: PASS head' --fast)
+d=$(cat "$root/scratch")
+[ "$(cat "$root/child-tmpdir")" = "$d" ] || bad "child TMPDIR $(cat "$root/child-tmpdir"), expected $d"
+[ "$(cat "$root/child-gocache")" = "$root/go-cache" ] || bad 'GOCACHE was changed'
+[ ! -e "$d" ] || bad "scratch directory left: $d"
+(unset GOCACHE; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
+[ "$(cat "$root/child-gocache")" = '<unset>' ] || bad 'default GOCACHE was overridden'
 
 # 5. Signals remove the scratch directory. Signal only the exact child process group.
 REAL_NODE=$(PATH="$TEST_ORIGINAL_PATH" command -v node)
