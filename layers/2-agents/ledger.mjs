@@ -103,7 +103,7 @@ export function readReservations(filePath = DEFAULT_LEDGER) {
 }
 
 export function summarizeLedger(filePath = DEFAULT_LEDGER, budgetUsdOverride = null) {
-  const rows = readLedger(filePath);
+  const rows = readLedger(filePath).filter((r) => r.kind !== "run-start");
   const reservations = readReservations(filePath);
   let committedMicro = 0;
   let totalTokens = 0;
@@ -332,7 +332,7 @@ export function markLedgerRun(filePath, resume = false) {
   if (resume) return;
   const full = path.resolve(filePath);
   fs.mkdirSync(path.dirname(full), { recursive: true });
-  fs.appendFileSync(full, JSON.stringify({ kind: "run-start", ts: new Date().toISOString() }) + "\n");
+  withLedgerLock(full, () => { fs.appendFileSync(full, JSON.stringify({ kind: "run-start", ts: new Date().toISOString() }) + "\n"); });
 }
 
 export function spendForTicket(filePath, ticketId) {

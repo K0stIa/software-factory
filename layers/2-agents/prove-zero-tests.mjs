@@ -39,6 +39,7 @@ try {
   assert.equal(reportsZeroTests("running 12 tests\ntest result: ok. 12 passed; 0 failed\n\nDoc-tests app\nrunning 0 tests\n"), false);
   assert.equal(reportsZeroTests("?   \tx/cmd\t[no test files]\n"), true);
   assert.equal(reportsZeroTests("running 0 tests\n"), true);
+  assert.equal(reportsZeroTests("Tests  129 passed (129)\nNo stories changed, so no tests ran.\n"), true);
 
   const r1 = gate(GATE, repo, "sb", storybookSkip);
   assert.notEqual(r1.code, 0, "storybook zero-test output must fail the gate: " + r1.text);

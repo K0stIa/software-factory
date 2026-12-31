@@ -302,6 +302,12 @@ function copyRepoIsolated(repoRoot) {
 }
 
 
+
+function isBudgetRefusal(run) {
+  const text = String((run && run.stdout) || "") + "\n" + String((run && run.stderr) || "");
+  return (run && run.status === 2) || /budget cap exceeded/i.test(text) || /budget cap would be exceeded/i.test(text) || /run-count cap/i.test(text);
+}
+
 function allowDispatch(ticket, opts, requestedUsd, ignoreReservations = false, forks = 1, shareCount = 1) {
   const b = budgetBeforeDispatch(opts.ledger, {
     runBudgetUsd: opts.budgetUsd,
@@ -389,7 +395,7 @@ async function runOneTicket(ticket, opts) {
       });
       if (leadRun.status !== 0) {
         console.error("FAIL lead LLM split:", redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")).slice(0, 1200));
-        return { status: leadRun.status === 2 ? "budget_stop" : "error", exitCode: leadRun.status === 2 ? 2 : 1 };
+        return { status: isBudgetRefusal(leadRun) ? "budget_stop" : "error", exitCode: isBudgetRefusal(leadRun) ? 2 : 1 };
       }
       leadBrief = redactSecrets((leadRun.stdout || "").trim());
     }
@@ -667,7 +673,7 @@ async function runForkedTicket(ticket, opts, count) {
       });
       if (leadRun.status !== 0) {
         console.error("FAIL lead LLM split:", redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")).slice(0, 1200));
-        return { status: leadRun.status === 2 ? "budget_stop" : "error", exitCode: leadRun.status === 2 ? 2 : 1 };
+        return { status: isBudgetRefusal(leadRun) ? "budget_stop" : "error", exitCode: isBudgetRefusal(leadRun) ? 2 : 1 };
       }
       leadBrief = redactSecrets((leadRun.stdout || "").trim());
       console.log("LEAD SPLIT:\n" + leadBrief);

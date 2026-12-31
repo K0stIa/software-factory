@@ -42,6 +42,14 @@ function reportsPositiveTests(text) {
 
 export function reportsZeroTests(output) {
   const text = String(output || "").replace(/\x1b\[[0-9;]*m/g, "");
+  const strongZero = [
+    /\bno tests ran\b/i,
+    /\bno test files found\b/i,
+    /\bno tests found\b/i,
+    /^\s*(?:\u2139|#)\s*tests\s+0\s*$/m,
+    /\b0 passing\b/i,
+  ];
+  if (strongZero.some((re) => re.test(text))) return true;
   if (!ZERO_TESTS_PATTERNS.some((re) => re.test(text))) return false;
   return !reportsPositiveTests(text);
 }
