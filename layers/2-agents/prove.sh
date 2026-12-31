@@ -619,6 +619,26 @@ assert.equal(tailCode, 1);
 const tailResult = JSON.parse(fs.readFileSync(path.join(tailDir, "out", "tail", "result.json"), "utf8"));
 assert.match(tailResult.failure, /FAIL real assertion error at tail/);
 console.log("  PASS failed gate preserves tail error beyond 1200 chars: FAIL real assertion error at tail");
+const diffDir = path.join(process.argv[2], "base-sha-diff");
+fs.mkdirSync(path.join(diffDir, "repo", "dist"), { recursive: true });
+fs.writeFileSync(path.join(diffDir, "repo", "dist", "bundle.js"), "untracked build artifact");
+fs.writeFileSync(path.join(diffDir, "repo", "a.txt"), "hello");
+const { spawnSync } = await import("node:child_process");
+spawnSync("git", ["init", "-q"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["config", "user.name", "t"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["config", "user.email", "t@t"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["add", "a.txt"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: path.join(diffDir, "repo") });
+const baseSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: path.join(diffDir, "repo"), encoding: "utf8" }).stdout.trim();
+fs.writeFileSync(path.join(diffDir, "repo", "a.txt"), "hello world");
+spawnSync("git", ["add", "a.txt"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["commit", "-q", "-m", "change"], { cwd: path.join(diffDir, "repo") });
+const dCode = await runGates({ repo: path.join(diffDir, "repo"), worktree: path.join(diffDir, "repo"), baseSha, ticket: "diffcheck", outDir: path.join(diffDir, "out"), verify: ["true"] });
+assert.equal(dCode, 0);
+const wDiff = fs.readFileSync(path.join(diffDir, "out", "diffcheck", "worker.diff"), "utf8");
+assert.ok(wDiff.includes("+hello world"));
+assert.doesNotMatch(wDiff, /bundle.js/);
+console.log("  PASS baseSha git diff excludes untracked dist/ and captures commit diff");
 NODE
 then :
 else

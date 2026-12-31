@@ -324,6 +324,7 @@ async function runOneTicket(ticket, opts) {
   const isLive = opts.mode === "demo" || opts.mode === "run";
   let workDir = null;
   let wtName = null;
+  let wtBaseSha = null;
   let leadBrief = "Split: 1 worker ticket (" + ticket.id + ") -> " + ticket.outcome;
   let lastGateFailure = "";
   try {
@@ -337,6 +338,7 @@ async function runOneTicket(ticket, opts) {
       }
       workDir = path.join(repoRoot, ".worktrees", wtName);
       console.log("NOODLE WORKTREE CREATED: " + wtName + " (" + workDir + ")");
+      wtBaseSha = spawnSync("git", ["-C", workDir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim() || null;
     } else {
       workDir = copyRepoIsolated(repoRoot);
     }
@@ -388,6 +390,7 @@ async function runOneTicket(ticket, opts) {
       ];
       if (Array.isArray(ticket.files) && ticket.files.length > 0) promptParts.push("Target files: " + ticket.files.join(", "));
       if (lastGateFailure) promptParts.push("Previous attempt failed verification. Fix the root cause:\n" + lastGateFailure);
+      promptParts.push("Your isolated worktree is mounted at /work (parent .git metadata is intentionally outside the container, so do not run git commands — edit files directly in /work and exit).");
       promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
       const ar = dispatchAgent({
         role: "worker",
@@ -410,6 +413,12 @@ async function runOneTicket(ticket, opts) {
       const st = spawnSync("git", ["-C", workDir, "status", "--porcelain"], { encoding: "utf8" });
       if ((st.stdout || "").trim()) {
         spawnSync("git", ["-C", workDir, "commit", "-m", "feat(noodle): apply ticket " + ticket.id], { encoding: "utf8" });
+      } else if (wtBaseSha && spawnSync("git", ["-C", workDir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim() === wtBaseSha) {
+        gateCode = 1;
+        lastGateFailure = "Worker made no file changes in /work. Edit the target files directly without running git commands.";
+        console.log("GATE [FAIL] empty-diff: " + lastGateFailure);
+        if (attempt < maxAttempts) console.log("RETRY: attempt " + attempt + "/" + maxAttempts + " produced no diff");
+        continue;
       }
     }
 
@@ -417,6 +426,7 @@ async function runOneTicket(ticket, opts) {
     gateCode = await runGates({
       repo: repoRoot,
       worktree: workDir,
+      baseSha: wtBaseSha,
       ticket: ticket.id,
       outDir: outRoot,
       maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,

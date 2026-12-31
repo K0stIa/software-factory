@@ -93,9 +93,13 @@ function dispatchBlindReview({ worktree, prompt, cli, model, ledger, name }) {
   }
 }
 
-function computeDiff(repoRoot, worktreeRoot) {
+function computeDiff(repoRoot, worktreeRoot, baseSha = null) {
+  if (baseSha) {
+    const gr = spawnSync("git", ["-C", worktreeRoot, "diff", baseSha, "HEAD"], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+    if (gr.status === 0) return gr.stdout || "";
+  }
   const r = spawnSync("diff", [
-    "-ru", "-x", ".git", "-x", "node_modules", "-x", "secrets", "-x", "evidence", "-x", "bin", "-x", ".noodle", "-x", ".worktrees",
+    "-ru", "-x", ".git", "-x", "node_modules", "-x", "secrets", "-x", "evidence", "-x", "bin", "-x", ".noodle", "-x", ".worktrees", "-x", "dist", "-x", "storybook-static", "-x", ".verify",
     repoRoot, worktreeRoot,
   ], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
   return r.stdout || "";
@@ -224,7 +228,7 @@ export async function runGates(opts) {
   const ticketOut = path.join(outRoot, opts.ticket);
   fs.mkdirSync(ticketOut, { recursive: true });
 
-  const diffText = computeDiff(repoRoot, worktreeRoot);
+  const diffText = computeDiff(repoRoot, worktreeRoot, opts.baseSha || null);
   const diffStats = countDiffStats(diffText);
   fs.writeFileSync(path.join(ticketOut, "worker.diff"), redactSecrets(diffText));
 
