@@ -4,7 +4,14 @@
 set -u
 here=layers/4-codebase
 tmp=$(mktemp -d /tmp/sf-prove-4.XXXXXX)
-trap 'rm -rf "$tmp"' EXIT
+hidden=
+restore_binding() {
+  if [ -n "$hidden" ]; then
+    mv "$hidden.hidden" "$hidden" && hidden=
+  fi
+}
+trap 'restore_binding; rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 fail=0
 
 echo "== head =="
@@ -77,5 +84,32 @@ export function Greeting(props: { name: string }) {
   props.name = capitalize(props.name);
   return <h1>Hello, {props.name}</h1>;
 }'
+
+# Each missing native binding is hidden in a separate copy.
+d="$tmp/missing-bindings"
+mkdir -p "$d"
+tar -C /work --exclude=./node_modules --exclude=./.git --exclude=./secrets -cf - . | tar -C "$d" -xf -
+mkdir -p "$d/node_modules/@oxlint" "$d/node_modules/@rolldown"
+for pkg in @oxlint/binding-linux-x64-gnu @rolldown/binding-linux-x64-gnu; do
+  ln -s "/work/node_modules/$pkg" "$d/node_modules/$pkg"
+done
+for pkg in @oxlint/binding-linux-x64-gnu @rolldown/binding-linux-x64-gnu; do
+  binding="$d/node_modules/$pkg"
+  expect="FAIL native binding missing: $pkg"
+  mv "$binding" "$binding.hidden" || exit 1
+  hidden=$binding
+  out=$(cd "$d" && env -u SF_FACTORY_DIR sh "$here/check.sh" 2>&1); code=$?
+  restore_binding
+  [ -z "$hidden" ] || exit 1
+  echo "== mutant missing-binding $pkg =="
+  if [ "$code" -ne 0 ] && echo "$out" | grep -qF -- "$expect"; then
+    echo "  CAUGHT exit=$code"
+    echo "$out" | grep -F -- "$expect" | sed 's/^/  /'
+  else
+    echo "  SURVIVED exit=$code (expected failure containing: $expect)"
+    echo "$out" | sed 's/^/    /'
+    fail=1
+  fi
+done
 
 [ "$fail" -eq 0 ] && echo "prove-4: ALL MUTANTS CAUGHT" || { echo "prove-4: FAIL"; exit 1; }

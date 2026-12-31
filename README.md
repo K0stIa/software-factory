@@ -57,6 +57,8 @@ make break-6      # fresh agent tries to break the demo app with video in eviden
 make down         # stop and remove the sf stack
 ```
 
+If `check-4` or `check-5` prints `FAIL native binding missing: <package>`, `npm ci` exited 0 but left out a glibc native binding (seen intermittently, the missing glibc package was not reproduced in 17 successful npm ci runs, 12 with a warm cache and 5 with a cold cache; one further warm run failed with npm ETIMEDOUT and an empty node_modules). Rerun `npm ci`. This check only names the missing package; it does not fix the install.
+
 ## Optional parallel forks
 
 By default the factory runs one worker per ticket. Add `--forks 3` to `layers/2-agents/noodle-run.mjs`, or set `"forks": 3` in a ticket, to run three isolated workers in parallel and keep the best one that passes the gates. See [Layer 2](layers/2-agents/README.md#optional-best-of-n-forks) for the budget rules and winner selection.

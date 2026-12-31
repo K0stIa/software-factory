@@ -28,6 +28,16 @@ dist=$(mktemp -d /tmp/sf-dist.XXXXXX)
 trap 'rm -rf "$dist"' EXIT
 
 fail=0
+# Mitigation, not a root-cause fix: npm ci has occasionally exited 0 without the glibc
+# native bindings. Name the missing package instead of a generic native-binding error.
+for pkg in @oxlint/binding-linux-x64-gnu @rolldown/binding-linux-x64-gnu; do
+  if [ -d "$FACTORY_DIR/node_modules/$pkg" ] || [ -d "node_modules/$pkg" ]; then
+    echo "PASS native binding $pkg"
+  else
+    echo "FAIL native binding missing: $pkg (rerun npm ci in the factory container)"
+    exit 1
+  fi
+done
 step() {
   name=$1; shift
   out=$("$@" 2>&1); code=$?

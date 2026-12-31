@@ -4,7 +4,14 @@
 set -u
 here=layers/5-cleanup
 tmp=$(mktemp -d /tmp/sf-prove-5.XXXXXX)
-trap 'rm -rf "$tmp"' EXIT
+hidden=
+restore_binding() {
+  if [ -n "$hidden" ]; then
+    mv "$hidden.hidden" "$hidden" && hidden=
+  fi
+}
+trap 'restore_binding; rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 fail=0
 
 echo "== head =="
@@ -69,5 +76,24 @@ d="$tmp/knip-unused-dependency"; fresh_copy "$d"
 (cd "$d" && node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package.json","utf8"));p.devDependencies["left-pad"]="1.3.0";fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")')
 out=$(cd "$d" && sh "$here/check.sh" 2>&1); code=$?
 judge "knip-unused-dependency" "left-pad" "$code" "$out"
+
+# Each missing native binding is hidden in a separate copy.
+d="$tmp/missing-bindings"
+mkdir -p "$d"
+tar -C /work --exclude=./node_modules --exclude=./.git --exclude=./secrets -cf - . | tar -C "$d" -xf -
+mkdir -p "$d/node_modules/@ast-grep"
+for pkg in @ast-grep/cli-linux-x64-gnu; do
+  ln -s "/work/node_modules/$pkg" "$d/node_modules/$pkg"
+done
+for pkg in @ast-grep/cli-linux-x64-gnu; do
+  binding="$d/node_modules/$pkg"
+  expect="FAIL native binding missing: $pkg"
+  mv "$binding" "$binding.hidden" || exit 1
+  hidden=$binding
+  out=$(cd "$d" && env -u SF_FACTORY_DIR sh "$here/check.sh" 2>&1); code=$?
+  restore_binding
+  [ -z "$hidden" ] || exit 1
+  judge "missing-binding $pkg" "$expect" "$code" "$out"
+done
 
 [ "$fail" -eq 0 ] && echo "prove-5: ALL MUTANTS CAUGHT" || { echo "prove-5: FAIL"; exit 1; }

@@ -16,6 +16,14 @@ else
 fi
 
 fail=0
+# Mitigation, not a root-cause fix: see layers/4-codebase/check.sh.
+pkg=@ast-grep/cli-linux-x64-gnu
+if [ -d "$FACTORY_DIR/node_modules/$pkg" ] || [ -d "node_modules/$pkg" ]; then
+  echo "PASS native binding $pkg"
+else
+  echo "FAIL native binding missing: $pkg (rerun npm ci in the factory container)"
+  exit 1
+fi
 step() {
   name=$1; shift
   out=$("$@" 2>&1); code=$?
