@@ -949,6 +949,8 @@ echo "--- Check: optional parallel worker forks (deterministic fixtures) ---"
 node layers/2-agents/prove-forks.mjs || fail=1
 echo "--- Check: structured review findings, policy thresholds & calibration fixtures ---"
 node layers/2-agents/prove-review-calibration.mjs || fail=1
+echo "--- Check: call-site context extraction & SCOPE_ESCALATION owner round-trip ---"
+node layers/2-agents/prove-callsites-escalation.mjs || fail=1
 
 echo "--- Check: merge --into target branch leaves the main clone untouched (other branch, detached HEAD, dirty; single and forks paths) ---"
 node layers/2-agents/prove-merge-target.mjs || fail=1

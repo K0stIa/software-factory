@@ -26,7 +26,8 @@
     "go",
     "diff",
     "bombadil",
-    "lean"
+    "lean",
+    "rg"
   ],
   "ignore": [
     "noodle/**"
