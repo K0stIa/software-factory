@@ -59,6 +59,6 @@ make down         # stop and remove the sf stack
 
 ## Optional parallel forks
 
-By default the factory runs one worker per ticket. Add `--forks 3` to `layers/2-agents/orchestrate.mjs`, or set `"forks": 3` in a ticket, to run three isolated workers in parallel and keep the best one that passes the gates. See [Layer 2](layers/2-agents/README.md#optional-best-of-n-forks) for the budget rules and winner selection.
+By default the factory runs one worker per ticket. Add `--forks 3` to `layers/2-agents/noodle-run.mjs`, or set `"forks": 3` in a ticket, to run three isolated workers in parallel and keep the best one that passes the gates. See [Layer 2](layers/2-agents/README.md#optional-best-of-n-forks) for the budget rules and winner selection.
 
 Each `layers/<n>-<name>/` folder holds that layer's config, `check.sh`, `prove.sh`, and README.

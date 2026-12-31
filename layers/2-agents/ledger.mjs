@@ -264,6 +264,11 @@ export function recordRun(entry, filePath = DEFAULT_LEDGER, reservationId = null
     ...(entry.forkRun ? { forkRun: entry.forkRun } : {}),
   };
   return withLedgerLock(full, () => {
+    // A fork reservation carries its fork labels; copy them onto the recorded run.
+    if (reservationId && !row.fork) {
+      const held = readReservations(full).find((r) => r.id === reservationId && r.fork);
+      if (held) { row.fork = held.fork; row.forkRun = held.forkRun; }
+    }
     fs.appendFileSync(full, JSON.stringify(row) + "\n");
     if (reservationId) releaseReservation(full, reservationId);
     return row;
@@ -279,6 +284,7 @@ if (import.meta.url === "file://" + process.argv[1]) {
   let doCheck = false;
   let doReserve = false;
   let doRecord = false;
+  let claimId = null;
   let reservationId = null;
   let ticket = null;
   let cli = "unknown";
@@ -292,6 +298,7 @@ if (import.meta.url === "file://" + process.argv[1]) {
     else if (args[i] === "--check" || args[i] === "check") doCheck = true;
     else if (args[i] === "--reserve") doReserve = true;
     else if (args[i] === "--record") doRecord = true;
+    else if (args[i] === "--claim") claimId = args[++i];
     else if (args[i] === "--reservation-id") reservationId = args[++i];
     else if (args[i] === "--ticket") ticket = args[++i];
     else if (args[i] === "--cli") cli = args[++i];
@@ -303,6 +310,11 @@ if (import.meta.url === "file://" + process.argv[1]) {
     const row = recordRun({ cli, model, role, ticket, estUsd, exitCode }, ledgerPath, reservationId);
     console.log(JSON.stringify({ ok: true, row }));
     process.exit(0);
+  }
+  if (claimId) {
+    const claimed = claimForkReservation(ledgerPath, claimId, budgetOverride);
+    console.log(JSON.stringify(claimed));
+    process.exit(claimed.ok ? 0 : 2);
   }
   const res = doReserve
     ? reserveBudget(ledgerPath, { estUsd: estUsd > 0 ? estUsd : 0.05, budgetUsd: budgetOverride, ticket, cli, model })
