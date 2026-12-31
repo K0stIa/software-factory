@@ -134,6 +134,8 @@ try {
   fs.writeFileSync(dropVerify, JSON.stringify({ id: "001-esc", outcome: "Weakened", constraints: ["x"], verify: ["test -f replanned-marker.ok"], budgetUsd: 1 }));
   const cycleReplan = path.join(tmp, "replan-cycle.json");
   fs.writeFileSync(cycleReplan, JSON.stringify({ id: "001-esc", outcome: "Cycle", constraints: ["x"], dependsOn: ["002-dep"], verify: ["true"], budgetUsd: 1 }));
+  const changedFlag = path.join(tmp, "replan-changed-flag.json");
+  fs.writeFileSync(changedFlag, JSON.stringify({ id: "001-esc", outcome: "Stories", constraints: ["x"], verify: ["true", "npx storybook tools test run --changed"], budgetUsd: 1 }));
   const overBudget = path.join(tmp, "replan-over-budget.json");
   fs.writeFileSync(overBudget, JSON.stringify({ id: "001-esc", outcome: "Too pricey", constraints: ["x"], verify: ["true"], budgetUsd: 25 }));
 
@@ -141,6 +143,7 @@ try {
     ["empty-verify", badSchema, /REPLAN REFUSED: 001-esc/],
     ["drop-original-verify", dropVerify, /REPLAN REFUSED: 001-esc.*dropped original verify/],
     ["cycle", cycleReplan, /REPLAN REFUSED: 001-esc.*dependency cycle/],
+    ["git-diff-verify-flag", changedFlag, /REPLAN REFUSED: 001-esc.*git-diff flag/],
     ["over-budget", overBudget, /REPLAN REFUSED: 001-esc.*exceeds remaining cap/],
   ]) {
     const od = path.join(tmp, "out-" + label);
@@ -171,7 +174,7 @@ try {
   ], { encoding: "utf8" });
   assert.match(rMut2.stdout, /REPLAN APPLIED: 001-esc/, "mutant disabling validateReplannedTicket must accept over-budget replan");
   assert.ok(fs.existsSync(path.join(outMut2, "replanned", "001-esc.json")), "mutant must write over-budget replanned ticket");
-  console.log("  CAUGHT mutant accept-invalid-or-overbudget-replan: real validator refused empty-verify, dropped-verify, cycle & $25>$10");
+  console.log("  CAUGHT mutant accept-invalid-or-overbudget-replan: real validator refused empty-verify, dropped-verify, cycle, --changed & $25>$10");
 
   // 4. Idempotent --resume: already-applied answer is NOT re-planned again + behavioral mutant
   const outIdem = path.join(tmp, "out-idem");
@@ -213,6 +216,51 @@ try {
   ], { encoding: "utf8" });
   assert.match(rMut3.stderr, /ENOENT/, "mutant skipping answer-hash check must attempt re-plan again and hit ENOENT");
   console.log("  CAUGHT mutant replan-already-applied-answer: second --resume reused saved replan without re-dispatching lead");
+  // 5. A saved re-plan that no longer passes validation (written before the --changed rule) is NOT reused on --resume
+  const outStale = path.join(tmp, "out-stale");
+  const staleSrc = path.join(tmp, "replan-stale-src.json");
+  fs.writeFileSync(staleSrc, JSON.stringify({ id: "001-esc", outcome: "Updated scope", constraints: ["server and web"], verify: ["true", "false"], budgetUsd: 2 }));
+  spawnSync("node", [QUESTIONS_BIN, "answer", "--out", outStale, "--ticket", "001-esc", "--text", "Include web client"], { encoding: "utf8" });
+  const rStale1 = spawnSync("node", [
+    RUN_SCRIPT, "--mode", "check", "--resume", "--repo", repo, "--queue", qDir, "--out", outStale,
+    "--ledger", ledger, "--budget-usd", "10", "--replan-file", staleSrc, "--review-file", passReview,
+  ], { encoding: "utf8" });
+  assert.match(rStale1.stdout, /REPLAN APPLIED: 001-esc/);
+  const savedPath = path.join(outStale, "replanned", "001-esc.json");
+  const savedStale = JSON.parse(fs.readFileSync(savedPath, "utf8"));
+  savedStale.verify = ["true", "npx storybook tools test run --changed"];
+  fs.writeFileSync(savedPath, JSON.stringify(savedStale, null, 2));
+  const freshSrc = path.join(tmp, "replan-fresh-src.json");
+  fs.writeFileSync(freshSrc, JSON.stringify({ id: "001-esc", outcome: "Updated scope", constraints: ["server and web"], verify: ["true", "test -f replanned-marker.ok"], budgetUsd: 2 }));
+  const rStale2 = spawnSync("node", [
+    RUN_SCRIPT, "--mode", "check", "--resume", "--repo", repo, "--queue", qDir, "--out", outStale,
+    "--ledger", ledger, "--budget-usd", "10", "--replan-file", freshSrc, "--review-file", passReview,
+  ], { encoding: "utf8" });
+  assert.doesNotMatch(rStale2.stdout, /REPLAN SKIP: 001-esc/, "stale saved re-plan with --changed must not be reused: " + rStale2.stdout);
+  assert.match(rStale2.stdout, /REPLAN APPLIED: 001-esc/, "stale saved re-plan must be re-planned: " + rStale2.stdout + rStale2.stderr);
+  const afterStale = JSON.parse(fs.readFileSync(savedPath, "utf8"));
+  assert.ok(!afterStale.verify.some((v) => /--changed/.test(v)), "re-planned ticket must not keep --changed");
+  assert.equal(rStale2.status, 0, "re-planned ticket must run and pass: " + rStale2.stdout + rStale2.stderr);
+
+  // Mutant: reuse the saved re-plan without validating it
+  fs.writeFileSync(savedPath, JSON.stringify(savedStale, null, 2));
+  const stState = JSON.parse(fs.readFileSync(path.join(outStale, "queue-state.json"), "utf8"));
+  stState.completed = stState.completed.filter((id) => id !== "001-esc" && id !== "002-dep");
+  fs.writeFileSync(path.join(outStale, "queue-state.json"), JSON.stringify(stState));
+  const mut4Dir = path.join(tmp, "mut-reuse-unvalidated");
+  copyAgentsDir(mut4Dir);
+  const mut4Src = origRunSrc.replace(
+    "const check = validateReplannedTicket(saved, ticket, { remainingUsd: curRemaining, forks: saved.forks || opts.forks, knownIds, queueTickets });",
+    "const check = { ok: true, errors: [] };"
+  );
+  assert.notEqual(mut4Src, origRunSrc, "mut4 replacement must apply");
+  fs.writeFileSync(path.join(mut4Dir, "noodle-run.mjs"), mut4Src);
+  const rMut4 = spawnSync("node", [
+    path.join(mut4Dir, "noodle-run.mjs"), "--mode", "check", "--resume", "--repo", repo, "--queue", qDir, "--out", outStale,
+    "--ledger", ledger, "--budget-usd", "10", "--replan-file", freshSrc, "--review-file", passReview,
+  ], { encoding: "utf8" });
+  assert.match(rMut4.stdout, /REPLAN SKIP: 001-esc/, "mutant skipping reuse validation must reuse the stale --changed re-plan: " + rMut4.stdout + rMut4.stderr);
+  console.log("  CAUGHT mutant reuse-unvalidated-replan: saved re-plan with --changed was re-validated, refused, and re-planned; mutant reused it");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

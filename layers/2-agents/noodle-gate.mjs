@@ -19,6 +19,20 @@ export function resolveGateTimeoutMs(explicit) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_GATE_TIMEOUT_MS;
 }
 
+// A verify command that exits 0 after running zero tests proved nothing: storybook
+// --changed prints this when git cannot see the change (no .git in the gate container,
+// or the driver already committed it), and node --test prints "tests 0" with no files.
+const ZERO_TESTS_PATTERNS = [
+  /\bno tests ran\b/i,
+  /\bno test files found\b/i,
+  /\bno tests found\b/i,
+  /^\s*(?:\u2139|#)\s*tests\s+0\s*$/m,
+];
+export function reportsZeroTests(output) {
+  const text = String(output || "");
+  return ZERO_TESTS_PATTERNS.some((re) => re.test(text));
+}
+
 function tailOutput(text, maxChars = 2400) {
   const s = String(text || "");
   return s.length <= maxChars ? s : "...[truncated]...\n" + s.slice(-maxChars);
@@ -295,11 +309,15 @@ export async function runGates(opts) {
 
   for (let i = 0; allPass && i < cmds.length; i++) {
     const res = runGateContainer(worktreeRoot, outRoot, cmds[i], i, opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs: gateTimeoutMs });
+    if (res.ok && reportsZeroTests(res.output)) {
+      res.ok = false;
+      res.zeroTests = true;
+    }
     gateResults.push(res);
-    console.log("GATE [" + (res.ok ? "PASS" : "FAIL") + "] " + res.cmd);
+    console.log("GATE [" + (res.ok ? "PASS" : "FAIL") + "] " + res.cmd + (res.zeroTests ? " (zero tests ran)" : ""));
     if (!res.ok) {
       allPass = false;
-      lastFailure = res.cmd + " (exit " + res.code + "):\n" + tailOutput(res.output, 2400);
+      lastFailure = res.cmd + (res.zeroTests ? " (zero tests ran; exit " : " (exit ") + res.code + "):\n" + tailOutput(res.output, 2400);
       console.log(tailOutput(res.output, 1200));
       break;
     }
