@@ -139,6 +139,16 @@ function runDeterministic() {
     fs.writeFileSync(badPolicyPath, JSON.stringify({ blockCategories: { bogus: "low" } }));
     assert.throws(() => loadReviewPolicy({ policyPath: badPolicyPath }), /unknown category/);
     console.log("  CAUGHT mutant fail-closed-review-parser: all 10 invalid/ambiguous outputs and bad policy rejected");
+    const badLine = parseReviewVerdict('{"findings":[{"category":"style","severity":"low","file":"a.js","line":"abc","message":"x"}]}', DEFAULT_REVIEW_POLICY);
+    assert.equal(badLine.verdict, "FAIL", "non-integer line must fail closed");
+    const weakenRepo = path.join(tmp, "weaken-repo");
+    fs.mkdirSync(weakenRepo, { recursive: true });
+    fs.writeFileSync(path.join(weakenRepo, ".sf-review.json"), JSON.stringify({ blockCategories: { security: "high" } }));
+    assert.throws(() => loadReviewPolicy({ repoRoot: weakenRepo }), /cannot weaken/);
+    const neverBugPolicy = path.join(tmp, "never-bug.json");
+    fs.writeFileSync(neverBugPolicy, JSON.stringify({ blockCategories: { correctness: "never" } }));
+    assert.throws(() => loadReviewPolicy({ policyPath: neverBugPolicy }), /cannot be set to never/);
+    console.log("  CAUGHT mutant repo-policy-weakening: .sf-review.json weakening and bug-never policy rejected");
 
     // 4. Behavioral code-mutation checks against temp copies of review.mjs
     const origReviewSrc = fs.readFileSync(path.join(SELF_DIR, "review.mjs"), "utf8");

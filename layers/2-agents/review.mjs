@@ -12,7 +12,9 @@ export const REVIEW_CATEGORIES = [...BUG_CATEGORIES, ...COMMENT_CATEGORIES, SCOP
 export const REVIEW_SEVERITIES = ["info", "low", "medium", "high", "critical"];
 
 const CATEGORY_SET = new Set(REVIEW_CATEGORIES);
+const BUG_CATEGORY_SET = new Set(BUG_CATEGORIES);
 const SEVERITY_RANK = Object.fromEntries(REVIEW_SEVERITIES.map((s, i) => [s, i]));
+const THRESHOLD_RANK = { ...SEVERITY_RANK, never: REVIEW_SEVERITIES.length };
 
 export const REVIEW_PASS_PRESETS = {
   handoff: ["bugs-privacy", "structure", "comments", "adversary"],
@@ -61,6 +63,9 @@ export function validateReviewPolicy(policy, source = "review-policy") {
     if (threshold !== "never" && !(threshold in SEVERITY_RANK)) {
       throw new Error("Invalid review policy (" + source + "): invalid threshold " + JSON.stringify(threshold) + " for " + cat);
     }
+    if (threshold === "never" && BUG_CATEGORY_SET.has(cat)) {
+      throw new Error("Invalid review policy (" + source + "): bug category " + cat + " cannot be set to never");
+    }
     normalized[cat] = threshold;
   }
   const scopeEscalation = policy.scopeEscalation || "escalate";
@@ -70,25 +75,38 @@ export function validateReviewPolicy(policy, source = "review-policy") {
   return { blockCategories: normalized, scopeEscalation };
 }
 
-function mergePolicy(base, override, source) {
-  if (!override || typeof override !== "object" || Array.isArray(override)) {
-    throw new Error("Invalid review policy (" + source + "): expected JSON object");
-  }
-  return validateReviewPolicy({
-    blockCategories: { ...base.blockCategories, ...(override.blockCategories || {}) },
-    scopeEscalation: override.scopeEscalation ?? base.scopeEscalation,
-  }, source);
-}
-
-export function loadReviewPolicy({ repoRoot = null, policyPath = null } = {}) {
-  let policy = validateReviewPolicy(
+function loadDefaultReviewPolicy() {
+  return validateReviewPolicy(
     JSON.parse(fs.readFileSync(DEFAULT_POLICY_PATH, "utf8")),
     DEFAULT_POLICY_PATH,
   );
+}
+
+function mergePolicy(base, override, source, { tightenOnly = false } = {}) {
+  if (!override || typeof override !== "object" || Array.isArray(override)) {
+    throw new Error("Invalid review policy (" + source + "): expected JSON object");
+  }
+  const merged = validateReviewPolicy({
+    blockCategories: { ...base.blockCategories, ...(override.blockCategories || {}) },
+    scopeEscalation: override.scopeEscalation ?? base.scopeEscalation,
+  }, source);
+  if (tightenOnly) {
+    for (const [cat, nextThreshold] of Object.entries(merged.blockCategories)) {
+      const baseThreshold = base.blockCategories[cat];
+      if (baseThreshold !== undefined && THRESHOLD_RANK[nextThreshold] > THRESHOLD_RANK[baseThreshold]) {
+        throw new Error("Invalid review policy (" + source + "): repo override cannot weaken " + cat + " from " + baseThreshold + " to " + nextThreshold);
+      }
+    }
+  }
+  return merged;
+}
+
+export function loadReviewPolicy({ repoRoot = null, policyPath = null } = {}) {
+  let policy = loadDefaultReviewPolicy();
   if (repoRoot) {
     const repoOverride = path.join(path.resolve(repoRoot), ".sf-review.json");
     if (fs.existsSync(repoOverride)) {
-      policy = mergePolicy(policy, JSON.parse(fs.readFileSync(repoOverride, "utf8")), repoOverride);
+      policy = mergePolicy(policy, JSON.parse(fs.readFileSync(repoOverride, "utf8")), repoOverride, { tightenOnly: true });
     }
   }
   const explicitPath = policyPath || process.env.SF_REVIEW_POLICY || null;
@@ -102,7 +120,7 @@ export function loadReviewPolicy({ repoRoot = null, policyPath = null } = {}) {
   return policy;
 }
 
-export const DEFAULT_REVIEW_POLICY = loadReviewPolicy();
+export const DEFAULT_REVIEW_POLICY = loadDefaultReviewPolicy();
 
 /**
  * Build a blind diff review prompt.
@@ -197,6 +215,9 @@ export function parseReviewOutput(rawText) {
     }
     const normalized = { category, severity, file, message };
     if (raw.line !== undefined && raw.line !== null && raw.line !== "") {
+      if (!Number.isInteger(raw.line) || raw.line < 1) {
+        return { ok: false, error: "ambiguous reviewer output (finding[" + i + "] invalid line " + JSON.stringify(raw.line) + ")", findings: [] };
+      }
       normalized.line = raw.line;
     }
     if (typeof raw.hunk === "string" && raw.hunk.trim()) {
@@ -313,21 +334,21 @@ export async function runBlindReview({
       if (process.env[k]) envFlags.push("-e", k + "=" + process.env[k]);
     }
     const cmd = cli === "codex"
-      ? ["codex", "exec", "--model", model, "--sandbox", "read-only", prompt]
+      ? ["codex", "exec", "--sandbox", "read-only", "-m", model, prompt]
       : ["claude", "-p", "--model", model, "--permission-mode", "plan", prompt];
     const r = await runPodmanAsync([
-      "run", "--rm", "--name", safeContainerName(ticket.id + "-review-r" + round),
-      "--cap-drop=ALL", "--security-opt", "no-new-privileges",
-      "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
+      "run", "--rm", "--name", safeContainerName("sf-review-r" + round, ticket.id),
+      "--network", "sf",
+      "--userns", "keep-id", "--user", "1000:1000",
       ...envFlags,
       "-v", workerCopy + ":/work:ro,Z",
-      "-v", path.join(home, ".claude") + ":/root/.claude:Z",
-      "-v", path.join(home, ".codex") + ":/root/.codex:Z",
+      ...(fs.existsSync(path.join(home, ".claude")) ? ["-v", path.join(home, ".claude") + ":/home/kos/.claude:ro,Z"] : []),
+      ...(fs.existsSync(path.join(home, ".codex")) ? ["-v", path.join(home, ".codex") + ":/home/kos/.codex:ro,Z"] : []),
       "-w", "/work",
       "localhost/sf-agent:local",
       ...cmd,
-    ], 180000);
-    raw = (r.stdout || "") + (r.code !== 0 ? "\n" + (r.stderr || "") : "");
+    ], { timeout: 180000 });
+    raw = redactSecrets((r.stdout || "") + (r.code !== 0 ? "\n" + (r.stderr || "") : ""));
   }
   const cleanRaw = redactSecrets(raw);
   fs.mkdirSync(ticketOutDir, { recursive: true });
