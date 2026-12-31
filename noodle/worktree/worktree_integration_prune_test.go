@@ -142,12 +142,15 @@ func TestMergeRejectsWrongBranch(t *testing.T) {
 		t.Fatalf("Create failed: %v", err)
 	}
 
-	err := app.Merge("wrong-branch")
-	if err == nil {
-		t.Fatal("expected error when not on integration branch")
+	commitFileIn(t, WorktreePath(dir, "wrong-branch"), "wrong-branch.txt", "landed")
+	if err := app.Merge("wrong-branch"); err != nil {
+		t.Fatalf("merge into develop while on main must succeed: %v", err)
 	}
-	if !strings.Contains(err.Error(), "not on develop branch") {
-		t.Errorf("error should mention 'not on develop branch', got: %s", err)
+	if got := gitOutputIn(t, dir, "branch", "--show-current"); got != "main" {
+		t.Errorf("root checkout moved to %q, expected main", got)
+	}
+	if !branchHasFile(t, dir, "develop", "wrong-branch.txt") {
+		t.Error("wrong-branch.txt not landed on develop")
 	}
 }
 
@@ -209,13 +212,87 @@ func TestMergeIntoRejectsWrongCurrentBranch(t *testing.T) {
 		t.Fatalf("Create failed: %v", err)
 	}
 
-	// Try to merge into lead-work while on main — should fail.
-	err := app.Merge("sub-work-2", MergeOpts{Into: "lead-work"})
-	if err == nil {
-		t.Fatal("expected error when not on target branch")
+	// Merge into lead-work while on main: lands on lead-work, main checkout untouched.
+	commitFileIn(t, WorktreePath(dir, "sub-work-2"), "sub-2.txt", "landed")
+	if err := app.Merge("sub-work-2", MergeOpts{Into: "lead-work"}); err != nil {
+		t.Fatalf("merge --into lead-work while on main must succeed: %v", err)
 	}
-	if !strings.Contains(err.Error(), "not on lead-work branch") {
-		t.Errorf("error should mention 'not on lead-work branch', got: %s", err)
+	if got := gitOutputIn(t, dir, "branch", "--show-current"); got != "main" {
+		t.Errorf("root checkout moved to %q, expected main", got)
+	}
+	if !branchHasFile(t, dir, "lead-work", "sub-2.txt") {
+		t.Error("sub-2.txt not landed on lead-work")
+	}
+	if branchHasFile(t, dir, "main", "sub-2.txt") {
+		t.Error("sub-2.txt leaked into main")
+	}
+}
+
+func commitFileIn(t *testing.T, dir, name, content string) {
+	t.Helper()
+	writeFile(t, filepath.Join(dir, name), content)
+	runGitIn(t, dir, "add", name)
+	runGitIn(t, dir, "commit", "-m", "add "+name)
+}
+
+func branchHasFile(t *testing.T, dir, branch, name string) bool {
+	t.Helper()
+	cmd := exec.Command("git", "cat-file", "-e", branch+":"+name)
+	cmd.Dir = dir
+	return cmd.Run() == nil
+}
+
+// TestMergeIntoTargetLeavesRootUntouched: the root checkout is on another branch, on a
+// detached HEAD, or dirty; merge --into must land on the target and leave the root
+// HEAD, branch, and working tree exactly as they were.
+func TestMergeIntoTargetLeavesRootUntouched(t *testing.T) {
+	for _, start := range []string{"other-branch", "detached", "dirty"} {
+		t.Run(start, func(t *testing.T) {
+			t.Parallel()
+			skipWorktreeIntegrationShort(t)
+			dir := setupTestRepo(t)
+			app := &App{Root: dir, Quiet: true}
+			runGitIn(t, dir, "branch", "sf-target")
+			switch start {
+			case "other-branch":
+				runGitIn(t, dir, "checkout", "-b", "other")
+			case "detached":
+				runGitIn(t, dir, "checkout", "--detach")
+			case "dirty":
+				runGitIn(t, dir, "checkout", "-b", "other")
+			}
+			if err := app.Create("feature"); err != nil {
+				t.Fatalf("Create failed: %v", err)
+			}
+			commitFileIn(t, WorktreePath(dir, "feature"), "feature.txt", "feature")
+			if start == "dirty" {
+				writeFile(t, filepath.Join(dir, "local-edit.txt"), "uncommitted")
+				runGitIn(t, dir, "add", "local-edit.txt")
+				writeFile(t, filepath.Join(dir, "README.md"), "dirty edit\n")
+			}
+			headBefore := gitOutputIn(t, dir, "rev-parse", "HEAD")
+			branchBefore := gitOutputIn(t, dir, "branch", "--show-current")
+			statusBefore := gitOutputIn(t, dir, "status", "--porcelain")
+
+			if err := app.Merge("feature", MergeOpts{Into: "sf-target"}); err != nil {
+				t.Fatalf("merge --into sf-target (%s) failed: %v", start, err)
+			}
+			if !branchHasFile(t, dir, "sf-target", "feature.txt") {
+				t.Error("feature.txt not landed on sf-target")
+			}
+			if got := gitOutputIn(t, dir, "rev-parse", "HEAD"); got != headBefore {
+				t.Errorf("root HEAD changed: %s -> %s", headBefore, got)
+			}
+			if got := gitOutputIn(t, dir, "branch", "--show-current"); got != branchBefore {
+				t.Errorf("root branch changed: %q -> %q", branchBefore, got)
+			}
+			if got := gitOutputIn(t, dir, "status", "--porcelain"); got != statusBefore {
+				t.Errorf("root working tree changed:\n%s\nwas:\n%s", got, statusBefore)
+			}
+			if fileExists(WorktreePath(dir, "feature")) {
+				t.Error("feature worktree not cleaned up")
+			}
+		})
 	}
 }
 
@@ -360,5 +437,79 @@ func TestPruneSkipsUnmergedNestedWorktrees(t *testing.T) {
 	branches := gitOutputIn(t, dir, "branch", "--list", name)
 	if strings.TrimSpace(branches) == "" {
 		t.Fatalf("unmerged nested branch %s should remain after prune", name)
+	}
+}
+
+// TestMergeRefusesDirtyRootOnTarget: the root has the target checked out and is dirty;
+// the merge must refuse instead of moving the checked-out branch under the edits.
+func TestMergeRefusesDirtyRootOnTarget(t *testing.T) {
+	t.Parallel()
+	skipWorktreeIntegrationShort(t)
+	dir := setupTestRepo(t)
+	app := &App{Root: dir, Quiet: true}
+	runGitIn(t, dir, "checkout", "-b", "sf-target")
+	if err := app.Create("feature"); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	commitFileIn(t, WorktreePath(dir, "feature"), "feature.txt", "feature")
+	commitFileIn(t, dir, "tracked.txt", "committed")
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "uncommitted edit")
+	headBefore := gitOutputIn(t, dir, "rev-parse", "sf-target")
+	statusBefore := gitOutputIn(t, dir, "status", "--porcelain")
+	err := app.Merge("feature", MergeOpts{Into: "sf-target"})
+	if err == nil || !strings.Contains(err.Error(), "uncommitted changes on sf-target") {
+		t.Fatalf("dirty root on target must be refused, got: %v", err)
+	}
+	if got := gitOutputIn(t, dir, "rev-parse", "sf-target"); got != headBefore {
+		t.Errorf("sf-target moved: %s -> %s", headBefore, got)
+	}
+	if got := gitOutputIn(t, dir, "status", "--porcelain"); got != statusBefore {
+		t.Errorf("root working tree changed:\n%s\nwas:\n%s", got, statusBefore)
+	}
+}
+
+// TestMergeIntoBranchCheckedOutInLinkedWorktree: the target is checked out in another
+// linked worktree; the merge must advance that worktree together with its branch.
+func TestMergeIntoBranchCheckedOutInLinkedWorktree(t *testing.T) {
+	t.Parallel()
+	skipWorktreeIntegrationShort(t)
+	dir := setupTestRepo(t)
+	app := &App{Root: dir, Quiet: true}
+	runGitIn(t, dir, "checkout", "-b", "other")
+	lead := filepath.Join(t.TempDir(), "lead")
+	runGitIn(t, dir, "worktree", "add", "-b", "lead-work", lead)
+	if err := app.Create("feature"); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	commitFileIn(t, WorktreePath(dir, "feature"), "feature.txt", "feature")
+	rootBefore := gitOutputIn(t, dir, "rev-parse", "HEAD")
+
+	if err := app.Merge("feature", MergeOpts{Into: "lead-work"}); err != nil {
+		t.Fatalf("merge --into lead-work failed: %v", err)
+	}
+	if !fileExists(filepath.Join(lead, "feature.txt")) {
+		t.Error("feature.txt missing from the lead-work worktree")
+	}
+	if got := gitOutputIn(t, lead, "status", "--porcelain"); got != "" {
+		t.Errorf("lead-work worktree out of sync with its branch:\n%s", got)
+	}
+	if got := gitOutputIn(t, dir, "rev-parse", "HEAD"); got != rootBefore {
+		t.Errorf("root HEAD moved: %s -> %s", rootBefore, got)
+	}
+
+	// A dirty linked target worktree is refused.
+	if err := app.Create("feature-2"); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	commitFileIn(t, WorktreePath(dir, "feature-2"), "feature-2.txt", "feature 2")
+	commitFileIn(t, lead, "lead-tracked.txt", "committed")
+	writeFile(t, filepath.Join(lead, "lead-tracked.txt"), "uncommitted edit")
+	tipBefore := gitOutputIn(t, dir, "rev-parse", "lead-work")
+	err := app.Merge("feature-2", MergeOpts{Into: "lead-work"})
+	if err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("dirty linked target worktree must be refused, got: %v", err)
+	}
+	if got := gitOutputIn(t, dir, "rev-parse", "lead-work"); got != tipBefore {
+		t.Errorf("lead-work moved: %s -> %s", tipBefore, got)
 	}
 }

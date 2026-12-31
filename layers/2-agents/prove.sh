@@ -950,6 +950,9 @@ node layers/2-agents/prove-forks.mjs || fail=1
 echo "--- Check: structured review findings, policy thresholds & calibration fixtures ---"
 node layers/2-agents/prove-review-calibration.mjs || fail=1
 
+echo "--- Check: merge --into target branch leaves the main clone untouched (other branch, detached HEAD, dirty; single and forks paths) ---"
+node layers/2-agents/prove-merge-target.mjs || fail=1
+
 # Isolated regression checks for fast mode; silent on success to preserve full-mode output.
 if ! sh "$prove_root/layers/2-agents/prove-fast.sh" "$tmp" > "$tmp/prove-fast.log" 2>&1; then
   cat "$tmp/prove-fast.log"
