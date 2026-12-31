@@ -1,0 +1,20 @@
+# Noodle-core configuration for Software Factory.
+# Agents run ONLY inside rootless Podman containers (localhost/sf-agent:local on network sf).
+# Host "process" runtime is fail-closed in noodle/dispatcher/host_forbidden.go.
+mode = "supervised"
+
+[routing.defaults]
+provider = "claude"
+model = "claude-haiku-5-5"
+
+[skills]
+paths = [".agents/skills"]
+
+[concurrency]
+max_concurrency = 2
+
+[runtime]
+default = "podman"
+
+[runtime.process]
+max_concurrent = 2

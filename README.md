@@ -25,7 +25,7 @@ flowchart TD
 |---|---|---|---|---|
 | 0 | Base | Isolated rootless Podman container, network `sf` | Podman, `node:22-slim` | built |
 | 1 | Intent | Restate goal + smallest change before code; pstack skills in `sf-agent` | `AGENTS.md`, `pstack` (MIT), Mermaid | built |
-| 2 | Agents | Read-only lead splits/gates; fresh `sf-worker-*` container per ticket; $100 ledger cap | `claude`, `codex`, `grok`, `orchestrate.mjs`, `ledger.mjs` | built |
+| 2 | Agents | Read-only lead splits/gates; fresh `sf-worker-*` container per ticket; $100 ledger cap | `claude`, `codex`, `grok`, `noodle` (`noodle-run.mjs`, `noodle-gate.mjs`), `ledger.mjs` | built |
 | 3 | Signals | Local file inbox + HTTP webhook wake-up; groups events; decision-only digest | `watcher.mjs` (container-only) | built |
 | 4 | Codebase | Fix the repo, not the agent: the wrong way does not build | oxlint, dependency-cruiser, TypeScript strict, React Compiler | built |
 | 5 | Cleanup | Remove the bad examples agents copy | ast-grep, knip | built |

@@ -7,14 +7,14 @@ trap 'rm -rf "$tmp"' EXIT
 fail=0
 
 echo "== head =="
-if node layers/2-agents/orchestrate.mjs --mode check --out "$tmp/head" > "$tmp/head.log" 2>&1; then
+if node layers/2-agents/noodle-run.mjs --mode check --out "$tmp/head" > "$tmp/head.log" 2>&1; then
   sed 's/^/  /' "$tmp/head.log"
 else
   echo "PROVE FAIL: clean head does not pass"; sed 's/^/  /' "$tmp/head.log"; exit 1
 fi
 
 echo "== mutant bad-worker-gate-fail =="
-out=$(node layers/2-agents/orchestrate.mjs --mode reject-mutant --out "$tmp/bad-worker" 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --mode reject-mutant --out "$tmp/bad-worker" 2>&1); code=$?
 if [ "$code" -ne 0 ] && echo "$out" | grep -qF "LEAD STATUS: REJECTED"; then
   echo "  CAUGHT exit=$code"
   echo "$out" | grep -E "(GATE \[FAIL\]|LEAD STATUS: REJECTED|useEffect)" | head -4 | sed 's/^/  /'
@@ -28,7 +28,7 @@ echo "== mutant over-budget-cap =="
 cat > "$tmp/full-ledger.jsonl" <<'JSONL'
 {"ts":"2026-12-30T00:00:00.000Z","cli":"claude","model":"claude-haiku-5-5","role":"worker","ticket":"t0","tokens":1000,"estUsd":100,"exitCode":0}
 JSONL
-out=$(node layers/2-agents/orchestrate.mjs --mode check --ledger "$tmp/full-ledger.jsonl" --out "$tmp/over-budget" 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --mode check --ledger "$tmp/full-ledger.jsonl" --out "$tmp/over-budget" 2>&1); code=$?
 if [ "$code" -eq 2 ] && echo "$out" | grep -qF "LEAD REFUSED (BUDGET BLOCKED)"; then
   echo "  CAUGHT exit=$code"
   echo "$out" | head -2 | sed 's/^/  /'
@@ -42,7 +42,7 @@ echo "== mutant ticket-exceeds-remaining-budget =="
 cat > "$tmp/near-cap.jsonl" <<'JSONL'
 {"ts":"2026-12-30T00:00:00.000Z","cli":"claude","model":"claude-haiku-5-5","role":"worker","ticket":"t0","tokens":1000,"estUsd":99.6,"exitCode":0}
 JSONL
-out=$(node layers/2-agents/orchestrate.mjs --mode check --ledger "$tmp/near-cap.jsonl" --out "$tmp/ticket-cap" 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --mode check --ledger "$tmp/near-cap.jsonl" --out "$tmp/ticket-cap" 2>&1); code=$?
 if [ "$code" -eq 2 ] && echo "$out" | grep -qF "LEAD REFUSED (BUDGET BLOCKED)"; then
   echo "  CAUGHT exit=$code (ticket \$0.50 blocked with \$0.40 remaining)"
 else
@@ -80,7 +80,7 @@ JSON
 cat > "$tmp/queue/01-first.json" <<'JSON'
 {"id":"t1-first","outcome":"First step","constraints":["minimal"],"verify":["sh layers/4-codebase/check.sh"],"budgetUsd":0.2}
 JSON
-out=$(node layers/2-agents/orchestrate.mjs --mode check --queue "$tmp/queue" --out "$tmp/queue-out" 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --mode check --queue "$tmp/queue" --out "$tmp/queue-out" 2>&1); code=$?
 if [ "$code" -eq 0 ] && echo "$out" | grep -qF "QUEUE SUMMARY: done=t1-first,t2-second"; then
   echo "  PASS queue DAG order: t1-first -> t2-second"
 else
@@ -90,7 +90,7 @@ else
 fi
 
 node -e '
-import("./layers/2-agents/orchestrate.mjs").then(({ redactSecrets }) => {
+import("./layers/2-agents/noodle-run.mjs").then(({ redactSecrets }) => {
   const sample = "bot=123456789:AAFakeSecretTokenValue123456789012345 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig";
   const clean = redactSecrets(sample);
   if (clean.includes("AAFakeSecret") || clean.includes("eyJhbGci")) {
@@ -123,7 +123,7 @@ cat > "$acc/checklist.json" <<'JSON'
 {"items":[{"id":"compose-web","kind":"compose-service","service":"web"},{"id":"compose-bot","kind":"compose-service","service":"bot","commandIncludes":"bot/"},{"id":"bot-start","kind":"source-includes","path":"bot","text":"/start"}]}
 JSON
 echo '{"id":"noop","outcome":"x","constraints":["c"],"verify":["true"],"budgetUsd":0.1}' > "$acc/q/001.json"
-out=$(node layers/2-agents/orchestrate.mjs --queue "$acc/q" --repo "$acc/repo" --out "$acc/out-missing" --acceptance --acceptance-checklist "$acc/checklist.json" --acceptance-rounds 0 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --queue "$acc/q" --repo "$acc/repo" --out "$acc/out-missing" --acceptance --acceptance-checklist "$acc/checklist.json" --acceptance-rounds 0 2>&1); code=$?
 if [ "$code" -ne 0 ] && echo "$out" | grep -qF "ACCEPTANCE: FAIL 1/3 missing: compose-bot" && echo "$out" | grep -qF "RUN STATUS: NOT DONE"; then
   echo "  CAUGHT exit=$code"
   echo "$out" | grep -E "FAIL compose-bot|ACCEPTANCE: FAIL|RUN STATUS" | sed 's/^/  /'
@@ -162,7 +162,7 @@ cat > "$pl/over.json" <<'JSON'
 {"tickets":[{"id":"001-web","outcome":"Build web app and compose web service","constraints":["minimal"],"verify":["true"],"budgetUsd":40,"covers":["compose-web"]},{"id":"002-bot","outcome":"Add Telegram bot with /start and compose bot service","constraints":["minimal"],"verify":["true"],"budgetUsd":40,"dependsOn":["001-web"],"covers":["compose-bot","bot-start"]}]}
 JSON
 plan_run() {
-  node layers/2-agents/orchestrate.mjs --repo "$PWD" --out "$pl/out-$1" --acceptance-checklist "$pl/checklist.json" --plan-file "$pl/$1.json" --budget-usd 60 2>&1
+  node layers/2-agents/noodle-run.mjs --repo "$PWD" --out "$pl/out-$1" --acceptance-checklist "$pl/checklist.json" --plan-file "$pl/$1.json" --budget-usd 60 2>&1
 }
 out=$(plan_run good); code=$?
 if [ "$code" -eq 0 ] && echo "$out" | grep -qF "PLAN: VALID tickets=2" && [ -f "$pl/out-good/plan/001-web.json" ]; then
@@ -188,7 +188,7 @@ done
 echo "--- Mutant: diff-budget cap rejects oversized diff and parks NOTES.md ---"
 db="$tmp/diff-budget"
 mkdir -p "$db"
-out=$(node layers/2-agents/orchestrate.mjs --mode reject-mutant --repo "$PWD" --out "$db/out" --max-diff-lines 1 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --mode reject-mutant --repo "$PWD" --out "$db/out" --max-diff-lines 1 2>&1); code=$?
 if [ "$code" -ne 0 ] && echo "$out" | grep -qF "diff-budget:" && [ -f "$db/out/parked/001-counter-reset/NOTES.md" ] && [ -f "$db/out/questions.md" ]; then
   echo "  CAUGHT mutant diff-budget exit=$code: $(echo "$out" | grep -F 'diff-budget:' | head -n 1)"
 else
@@ -204,7 +204,7 @@ JSON
 cat > "$st/q/002-b.json" <<'JSON'
 {"id":"002-b","outcome":"Second ticket","constraints":["minimal"],"verify":["true"],"budgetUsd":1}
 JSON
-out=$(node layers/2-agents/orchestrate.mjs --mode check --repo "$PWD" --queue "$st/q" --out "$st/out" --max-minutes 0 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --mode check --repo "$PWD" --queue "$st/q" --out "$st/out" --max-minutes 0 2>&1); code=$?
 if [ "$code" -eq 0 ] && echo "$out" | grep -qF "SHIFT STOP: deadline reached, parked=001-a,002-b" && [ -f "$st/out/parked/001-a/NOTES.md" ] && [ -f "$st/out/parked/002-b/NOTES.md" ] && [ ! -d "$st/out/001-a" ]; then
   echo "  CAUGHT mutant shift-stop: $(echo "$out" | grep -F 'SHIFT STOP:')"
 else
@@ -218,19 +218,19 @@ mkdir -p "$rv"
 printf 'FAIL\n- Counter.tsx:5 weakened assertion in test\n' > "$rv/fail.txt"
 printf 'Looks mostly good to me, probably ship it\n' > "$rv/ambig.txt"
 printf 'PASS\n' > "$rv/pass.txt"
-out=$(node layers/2-agents/orchestrate.mjs --mode check --repo "$PWD" --out "$rv/out-fail" --review-file "$rv/fail.txt" 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --mode check --repo "$PWD" --out "$rv/out-fail" --review-file "$rv/fail.txt" 2>&1); code=$?
 if [ "$code" -ne 0 ] && echo "$out" | grep -qF "GATE [FAIL] blind-review:" && [ -f "$rv/out-fail/parked/001-counter-reset/NOTES.md" ]; then
   echo "  CAUGHT mutant blind-review-fail exit=$code: $(echo "$out" | grep -F 'GATE [FAIL] blind-review:')"
 else
   echo "  SURVIVED mutant blind-review-fail exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
 fi
-out=$(node layers/2-agents/orchestrate.mjs --mode check --repo "$PWD" --out "$rv/out-ambig" --review-file "$rv/ambig.txt" 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --mode check --repo "$PWD" --out "$rv/out-ambig" --review-file "$rv/ambig.txt" 2>&1); code=$?
 if [ "$code" -ne 0 ] && echo "$out" | grep -qF "ambiguous reviewer output"; then
   echo "  CAUGHT mutant blind-review-ambiguous exit=$code: $(echo "$out" | grep -F 'ambiguous reviewer output')"
 else
   echo "  SURVIVED mutant blind-review-ambiguous exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
 fi
-out=$(node layers/2-agents/orchestrate.mjs --mode check --repo "$PWD" --out "$rv/out-pass" --review-file "$rv/pass.txt" 2>&1); code=$?
+out=$(node layers/2-agents/noodle-run.mjs --mode check --repo "$PWD" --out "$rv/out-pass" --review-file "$rv/pass.txt" 2>&1); code=$?
 if [ "$code" -eq 0 ] && echo "$out" | grep -qF "GATE [PASS] blind-review: PASS"; then
   echo "  PASS blind-review PASS accepted"
 else
@@ -341,5 +341,29 @@ node --input-type=module -e '
   }
   console.log("  CAUGHT mutant lander-bisect: landed=" + r.landed.join(",") + " rejected=" + r.rejected.join(",") + " calls=" + r.testCalls);
 ' "$lr" || { echo "  SURVIVED mutant lander-bisect"; fail=1; }
+
+
+echo "--- Mutant (noodle-core): host process runtime refused (fail-closed) ---"
+GO_BIN="${HOME}/.local/go/bin/go"
+[ -x "$GO_BIN" ] || GO_BIN="go"
+if (cd noodle && "$GO_BIN" test ./dispatcher -run TestHostProcessForbidden -count=1 >/dev/null 2>&1); then
+  echo "  CAUGHT mutant host-process-forbidden (ErrHostProcessForbidden)"
+else
+  echo "  SURVIVED mutant host-process-forbidden"; fail=1
+fi
+
+echo "--- Mutant (noodle-core): over-budget ledger refuses Podman container spawn ---"
+if (cd noodle && "$GO_BIN" test ./dispatcher -run TestPodmanDispatcherBudgetExceededRefusesSpawn -count=1 >/dev/null 2>&1); then
+  echo "  CAUGHT mutant podman-budget-exceeded (container not spawned)"
+else
+  echo "  SURVIVED mutant podman-budget-exceeded"; fail=1
+fi
+
+echo "--- Mutant (noodle-core): deterministic gate failure blocks noodle worktree merge ---"
+if (cd noodle && "$GO_BIN" test ./loop -run TestMergeGateBlocksMergeOnFailure -count=1 >/dev/null 2>&1); then
+  echo "  CAUGHT mutant merge-gate-blocks-merge (Worktree.Merge calls=0)"
+else
+  echo "  SURVIVED mutant merge-gate-blocks-merge"; fail=1
+fi
 
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }

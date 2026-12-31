@@ -32,14 +32,19 @@ check-1:
 prove-1:
 	$(RUN_AGENT) sh layers/1-intent/prove.sh
 
-check-2:
+GO_BIN := $(shell if [ -x "$HOME/.local/go/bin/go" ]; then echo "$HOME/.local/go/bin/go"; else echo go; fi)
+
+build-noodle:
+	mkdir -p bin && (cd noodle && $(GO_BIN) build -o ../bin/noodle .)
+
+check-2: build-noodle
 	sh layers/2-agents/check.sh
 
 prove-2:
 	sh layers/2-agents/prove.sh
 
 demo-2:
-	node layers/2-agents/orchestrate.mjs --mode demo --out evidence/layer2-demo
+	node layers/2-agents/noodle-run.mjs --mode demo --out evidence/layer2-demo
 
 check-3:
 	$(RUN) sh layers/3-signals/check.sh

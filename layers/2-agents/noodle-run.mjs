@@ -1,0 +1,364 @@
+#!/usr/bin/env node
+// Layer 2 Noodle-Core Factory Driver.
+// Replaces legacy orchestrate.mjs: builds/invokes vendored poteto/noodle (bin/noodle)
+// with rootless Podman isolation, atomic ledger budget gating, deterministic pre-merge
+// gates (noodle-gate.mjs), shift stop-time, structured parking, plan/acceptance validation,
+// and morning digest generation.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { checkBudget, summarizeLedger, DEFAULT_LEDGER } from "./ledger.mjs";
+import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
+import { parsePlan, validatePlan } from "./plan.mjs";
+import { parseStopDeadline, isPastDeadline, parkTicket } from "./caps.mjs";
+import { buildDigest } from "./digest.mjs";
+import { runGates } from "./noodle-gate.mjs";
+
+const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+const NOODLE_BIN = path.join(FACTORY_DIR, "bin", "noodle");
+
+export function redactSecrets(text) {
+  return String(text || "")
+    .replace(/\b\d{8,11}:[A-Za-z0-9_-]{30,50}\b/g, "[REDACTED]")
+    .replace(/\b(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9_-]{20,})\b/g, "[REDACTED]")
+    .replace(/(Authorization:\s*Bearer\s+)[^\s"']+/gi, "$1[REDACTED]");
+}
+
+function goBinary() {
+  const homeGo = path.join(os.homedir(), ".local", "go", "bin", "go");
+  if (fs.existsSync(homeGo)) return homeGo;
+  return "go";
+}
+
+function ensureNoodleBinary() {
+  if (fs.existsSync(NOODLE_BIN)) return NOODLE_BIN;
+  fs.mkdirSync(path.dirname(NOODLE_BIN), { recursive: true });
+  const r = spawnSync(goBinary(), ["build", "-o", NOODLE_BIN, "."], {
+    cwd: path.join(FACTORY_DIR, "noodle"),
+    encoding: "utf8",
+    timeout: 180000,
+  });
+  if (r.status !== 0) {
+    throw new Error("Failed to build bin/noodle: " + (r.stderr || r.stdout));
+  }
+  return NOODLE_BIN;
+}
+
+function parseArgs(argv) {
+  const opts = {
+    ticket: "layers/2-agents/tickets/001-counter-reset.json",
+    queue: null,
+    repo: process.cwd(),
+    mode: "check",
+    ledger: process.env.SF_LEDGER || DEFAULT_LEDGER,
+    budgetUsd: process.env.SF_BUDGET_USD ? Number(process.env.SF_BUDGET_USD) : null,
+    outDir: "evidence/layer2",
+    maxDiffLines: null,
+    stopAt: null,
+    maxMinutes: null,
+    review: false,
+    reviewFile: null,
+    acceptance: false,
+    acceptanceChecklist: null,
+    acceptanceRounds: 0,
+    plan: false,
+    planFile: null,
+    targetBranch: null,
+    keepGoing: true,
+  };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--ticket") opts.ticket = argv[++i];
+    else if (a === "--queue") opts.queue = argv[++i];
+    else if (a === "--repo") opts.repo = argv[++i];
+    else if (a === "--mode") opts.mode = argv[++i];
+    else if (a === "--ledger") opts.ledger = argv[++i];
+    else if (a === "--budget-usd") opts.budgetUsd = Number(argv[++i]);
+    else if (a === "--out") opts.outDir = argv[++i];
+    else if (a === "--max-diff-lines") opts.maxDiffLines = Number(argv[++i]);
+    else if (a === "--stop-at") opts.stopAt = argv[++i];
+    else if (a === "--max-minutes") opts.maxMinutes = Number(argv[++i]);
+    else if (a === "--review") opts.review = true;
+    else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
+    else if (a === "--acceptance") opts.acceptance = true;
+    else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
+    else if (a === "--acceptance-rounds") opts.acceptanceRounds = Number(argv[++i]) || 0;
+    else if (a === "--plan") opts.plan = true;
+    else if (a === "--plan-file") opts.planFile = argv[++i];
+    else if (a === "--target-branch") opts.targetBranch = argv[++i];
+  }
+  return opts;
+}
+
+function validateTicket(t) {
+  if (!t || typeof t !== "object") throw new Error("Ticket must be a JSON object");
+  for (const k of ["id", "outcome", "constraints", "verify", "budgetUsd"]) {
+    if (t[k] === undefined || t[k] === null) throw new Error("Ticket missing required field: " + k);
+  }
+  return t;
+}
+
+function verifyReadOnlyLead(repoRoot) {
+  const name = ("sf-noodle-lead-" + process.pid + "-" + Math.random().toString(36).slice(2, 6)).slice(0, 56);
+  const r = spawnSync("podman", [
+    "run", "--rm", "--name", name, "--network", "sf",
+    "--userns", "keep-id", "--user", "1000:1000",
+    "-v", repoRoot + ":/work:ro,Z",
+    "-w", "/work",
+    "localhost/sf-agent:local",
+    "sh", "-c", "touch /work/.lead-write-test 2>&1 && exit 1 || echo PASS lead-readonly write-blocked",
+  ], { encoding: "utf8", timeout: 60000 });
+  if (r.status !== 0 || !(r.stdout || "").includes("PASS lead-readonly")) {
+    throw new Error("Lead read-only check failed: " + (r.stdout || "") + (r.stderr || ""));
+  }
+  console.log("PASS lead-readonly write-blocked");
+}
+
+function copyRepoIsolated(repoRoot) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sf-noodle-wt-"));
+  const skip = new Set(["node_modules", "evidence", "secrets", ".git", "bin", ".noodle", ".worktrees"]);
+  for (const entry of fs.readdirSync(repoRoot)) {
+    if (skip.has(entry)) continue;
+    fs.cpSync(path.join(repoRoot, entry), path.join(tmp, entry), { recursive: true });
+  }
+  return tmp;
+}
+
+async function runSingleTicket(ticket, opts) {
+  const repoRoot = path.resolve(opts.repo);
+  const outRoot = path.resolve(opts.outDir);
+  fs.mkdirSync(outRoot, { recursive: true });
+
+  // 1. Atomic budget admission check
+  const budget = checkBudget(opts.ledger, opts.budgetUsd, ticket.budgetUsd);
+  if (!budget.ok) {
+    console.error("LEAD REFUSED (BUDGET BLOCKED): budget cap would be exceeded ($" + budget.summary.totalUsd + " + $" + ticket.budgetUsd + " > $" + budget.summary.budgetUsd + ")");
+    return { status: "budget_blocked", exitCode: 2 };
+  }
+  console.log("LEAD BUDGET OK: $" + budget.summary.totalUsd + "/$" + budget.summary.budgetUsd + " (ticket cap $" + ticket.budgetUsd + ")");
+
+  // 2. Verify bin/noodle is built and read-only lead isolation holds
+  const noodleBin = ensureNoodleBinary();
+  const ver = spawnSync(noodleBin, ["--version"], { encoding: "utf8" });
+  console.log("NOODLE CORE: " + (ver.stdout || "").trim());
+  verifyReadOnlyLead(repoRoot);
+
+  // 3. Create isolated worker copy or real git worktree via bin/noodle
+  const isLive = opts.mode === "demo" || opts.mode === "run";
+  let workDir = null;
+  let wtName = null;
+  try {
+    if (isLive && fs.existsSync(path.join(repoRoot, ".git"))) {
+      wtName = "sf-" + ticket.id.replace(/[^a-zA-Z0-9_-]/g, "-") + "-" + process.pid;
+      const cr = spawnSync(noodleBin, ["worktree", "create", wtName], { cwd: repoRoot, encoding: "utf8" });
+      if (cr.status !== 0) {
+        throw new Error("noodle worktree create failed: " + (cr.stderr || cr.stdout));
+      }
+      workDir = path.join(repoRoot, ".worktrees", wtName);
+      console.log("NOODLE WORKTREE CREATED: " + wtName + " (" + workDir + ")");
+    } else {
+      workDir = copyRepoIsolated(repoRoot);
+    }
+
+    if (opts.mode === "reject-mutant") {
+      const target = path.join(workDir, "app/src/features/counter/Counter.tsx");
+      const orig = fs.readFileSync(target, "utf8");
+      const broken = orig
+        .replace('import { useState } from "react";', 'import { useState, useEffect } from "react";')
+        .replace("const [count, setCount] = useState(0);", "const [count, setCount] = useState(0);\n  useEffect(() => {}, [count]);");
+      fs.writeFileSync(target, broken);
+      console.log("MUTANT worker planted forbidden useEffect");
+    } else if (isLive) {
+      // Execute worker inside rootless Podman sf-agent:local via run-agent.mjs (access tokens only, --max-budget-usd via ledger)
+      const prompt = [
+        "Ticket " + ticket.id + ": " + ticket.outcome,
+        "Constraints: " + (ticket.constraints || []).join("; "),
+        "Make the smallest clean change in the current repo and ensure all verification checks pass.",
+      ].join("\n");
+      const cli = ticket.cli || "claude";
+      const model = ticket.model || "claude-haiku-5-5";
+      const ar = spawnSync("podman", [
+        "run", "--rm", "--name", ("sf-noodle-w-" + ticket.id + "-" + process.pid).slice(0, 56),
+        "--network", "sf", "--userns", "keep-id", "--user", "1000:1000",
+        "-v", workDir + ":/work:Z",
+        "-v", path.join(FACTORY_DIR, "secrets") + ":/sf-secrets:ro,Z",
+        "-v", FACTORY_DIR + ":/sf-factory:ro,Z",
+        "-v", path.dirname(path.resolve(opts.ledger)) + ":/sf-ledger:Z",
+        "-w", "/work",
+        "localhost/sf-agent:local",
+        "node", "/sf-factory/layers/2-agents/run-agent.mjs",
+        "--cli", cli,
+        "--model", model,
+        "--role", "worker",
+        "--ticket", ticket.id,
+        "--secrets-dir", "/sf-secrets",
+        "--ledger", "/sf-ledger/" + path.basename(opts.ledger),
+        "--budget-usd", String(opts.budgetUsd ?? budget.summary.budgetUsd),
+        "--est-usd", String(ticket.budgetUsd),
+        "--prompt", prompt,
+      ], { encoding: "utf8", timeout: ticket.timeoutMs || 240000, maxBuffer: 10 * 1024 * 1024 });
+      fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
+      if (ar.status !== 0) {
+        console.error("WORKER FAILED exit=" + ar.status);
+        return { status: "rejected", exitCode: 1 };
+      }
+      // Commit worker edits in the noodle worktree so noodle worktree merge can land them
+      spawnSync("git", ["-C", workDir, "add", "-A"], { encoding: "utf8" });
+      const st = spawnSync("git", ["-C", workDir, "status", "--porcelain"], { encoding: "utf8" });
+      if ((st.stdout || "").trim()) {
+        spawnSync("git", ["-C", workDir, "commit", "-m", "feat(noodle): apply ticket " + ticket.id], { encoding: "utf8" });
+      }
+    }
+
+    // 4. Deterministic pre-merge gates (diff-cap, Layers 4/5/6, optional blind review)
+    const gateCode = await runGates({
+      repo: repoRoot,
+      worktree: workDir,
+      ticket: ticket.id,
+      outDir: outRoot,
+      maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
+      review: opts.review,
+      reviewFile: opts.reviewFile,
+      verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
+    });
+    if (gateCode !== 0) {
+      console.error("LEAD STATUS: REJECTED ticket " + ticket.id + " (deterministic gate blocked merge)");
+      return { status: "rejected", exitCode: 1 };
+    }
+
+    // 5. Merge verified worktree via bin/noodle worktree merge (into target branch if specified)
+    if (isLive && wtName) {
+      const mergeArgs = ["worktree", "merge", wtName];
+      if (opts.targetBranch) mergeArgs.push("--into", opts.targetBranch);
+      const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8" });
+      if (mr.status !== 0) {
+        throw new Error("noodle worktree merge failed: " + (mr.stderr || mr.stdout));
+      }
+      console.log("NOODLE WORKTREE MERGED: " + wtName + (opts.targetBranch ? " -> " + opts.targetBranch : ""));
+      wtName = null; // already cleaned up by merge
+    }
+
+    console.log("LEAD STATUS: DONE ticket " + ticket.id + " (all gates passed)");
+    return { status: "done", exitCode: 0 };
+  } finally {
+    if (wtName) {
+      spawnSync(noodleBin, ["worktree", "cleanup", wtName, "--force"], { cwd: repoRoot, encoding: "utf8" });
+    } else if (workDir && !isLive) {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+}
+
+async function runQueue(opts) {
+  const queueDir = path.resolve(opts.queue);
+  const files = fs.readdirSync(queueDir).filter((f) => f.endsWith(".json")).sort();
+  if (files.length === 0) throw new Error("No ticket JSON files found in " + queueDir);
+  const tickets = files.map((f) => validateTicket(JSON.parse(fs.readFileSync(path.join(queueDir, f), "utf8"))));
+
+  const done = new Set();
+  const failed = new Set();
+  const parked = new Set();
+  const blockedSet = new Set();
+  const order = [];
+  const deadlineMs = parseStopDeadline({ stopAt: opts.stopAt, maxMinutes: opts.maxMinutes });
+
+  while (done.size + failed.size + parked.size + blockedSet.size < tickets.length) {
+    if (isPastDeadline(deadlineMs)) {
+      const remaining = tickets.filter((t) => !done.has(t.id) && !failed.has(t.id) && !parked.has(t.id) && !blockedSet.has(t.id));
+      for (const t of remaining) {
+        parkTicket(path.resolve(opts.outDir), t, { reason: "stop_at", failedGate: "shift cutoff reached before dispatch" });
+        parked.add(t.id);
+      }
+      console.log("SHIFT STOP: deadline reached, parked=" + Array.from(parked).join(","));
+      break;
+    }
+    const ready = tickets.filter((t) =>
+      !done.has(t.id) && !failed.has(t.id) && !parked.has(t.id) && !blockedSet.has(t.id) &&
+      (t.dependsOn || []).every((dep) => done.has(dep)),
+    );
+    if (ready.length === 0) {
+      const blocked = tickets.filter((t) => !done.has(t.id) && !failed.has(t.id) && !parked.has(t.id));
+      if (failed.size === 0) throw new Error("Queue deadlock: " + blocked.map((t) => t.id).join(", "));
+      for (const t of blocked) {
+        parkTicket(path.resolve(opts.outDir), t, { reason: "dependency_failed", failedGate: "blocked by failed dependency" });
+        blockedSet.add(t.id);
+      }
+      break;
+    }
+    const t = ready[0];
+    const res = await runSingleTicket(t, opts);
+    if (res.status === "done") { done.add(t.id); order.push(t.id); }
+    else { failed.add(t.id); }
+  }
+
+  const outRoot = path.resolve(opts.outDir);
+  fs.mkdirSync(outRoot, { recursive: true });
+  const summary = { total: tickets.length, done: order, failed: Array.from(failed), parked: Array.from(parked), blocked: Array.from(blockedSet) };
+  fs.writeFileSync(path.join(outRoot, "queue-summary.json"), JSON.stringify(summary, null, 2) + "\n");
+  buildDigest({ outDir: outRoot, ledgerPath: opts.ledger });
+  console.log("QUEUE SUMMARY: done=" + order.join(",") + " failed=" + Array.from(failed).join(",") + " parked=" + Array.from(parked).join(","));
+  return failed.size === 0 ? 0 : 1;
+}
+
+function runPlanFile(opts) {
+  const outRoot = path.resolve(opts.outDir);
+  fs.mkdirSync(outRoot, { recursive: true });
+  const raw = fs.readFileSync(path.resolve(opts.planFile), "utf8");
+  const checklist = opts.acceptanceChecklist
+    ? parseChecklist(fs.readFileSync(path.resolve(opts.acceptanceChecklist), "utf8"))
+    : [];
+  const summary = summarizeLedger(opts.ledger, opts.budgetUsd);
+  const remainingUsd = Math.max(0, summary.budgetUsd - summary.totalUsd);
+  const parsed = parsePlan(raw);
+  const check = validatePlan(parsed, { remainingUsd, checklist });
+  if (!check.ok) {
+    console.error("PLAN REFUSED: no valid plan (" + check.errors.join("; ") + ")");
+    return 1;
+  }
+  const planDir = path.join(outRoot, "plan");
+  fs.mkdirSync(planDir, { recursive: true });
+  for (const t of parsed) {
+    fs.writeFileSync(path.join(planDir, t.id + ".json"), JSON.stringify(t, null, 2) + "\n");
+  }
+  console.log("PLAN: VALID tickets=" + parsed.length + " budget=$" + (check.budgetUsd ?? check.totalBudgetUsd ?? 0) + " coverage=" + (Array.isArray(checklist) ? checklist.length : (checklist.items || []).length) + "/" + (Array.isArray(checklist) ? checklist.length : (checklist.items || []).length));
+  return 0;
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  if (opts.planFile) {
+    process.exit(runPlanFile(opts));
+  }
+  let code = 0;
+  if (opts.queue) {
+    code = await runQueue(opts);
+  } else {
+    const ticket = validateTicket(JSON.parse(fs.readFileSync(path.resolve(opts.ticket), "utf8")));
+    const res = await runSingleTicket(ticket, opts);
+    code = res.exitCode;
+  }
+  if (code === 0 && opts.acceptance && opts.acceptanceChecklist) {
+    const items = parseChecklist(fs.readFileSync(path.resolve(opts.acceptanceChecklist), "utf8"));
+    const acc = checkAcceptance(path.resolve(opts.repo), items);
+    const accItems = Array.isArray(acc) ? acc : [];
+    const accMissing = accItems.filter((r) => !r.ok);
+    for (const r of accItems) {
+      console.log("  " + (r.ok ? "PASS" : "FAIL") + " " + r.id + " [" + r.kind + "]" + (r.ok ? "" : ": " + r.reason));
+    }
+    if (accMissing.length > 0) {
+      console.log("ACCEPTANCE: FAIL " + accMissing.length + "/" + accItems.length + " missing: " + accMissing.map((m) => m.id).join(", "));
+      console.log("RUN STATUS: NOT DONE (spec acceptance or queue failed)");
+      process.exit(1);
+    }
+    console.log("ACCEPTANCE: PASS " + accItems.length + "/" + accItems.length);
+  }
+  process.exit(code);
+}
+
+if (import.meta.url === "file://" + process.argv[1]) {
+  main().catch((err) => {
+    console.error("NOODLE-RUN ERROR:", err.message || err);
+    process.exit(1);
+  });
+}

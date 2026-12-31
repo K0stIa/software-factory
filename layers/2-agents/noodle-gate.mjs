@@ -68,13 +68,14 @@ function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId) {
     "-v", outDir + ":/sf-evidence:Z",
   ];
   const nmPath = path.join(FACTORY_DIR, "node_modules");
-  if (!fs.existsSync(path.join(worktreeRoot, "node_modules")) && fs.existsSync(nmPath)) {
+  if (!fs.existsSync(path.join(worktreeRoot, "node_modules", ".bin")) && fs.existsSync(nmPath)) {
+    fs.mkdirSync(path.join(worktreeRoot, "node_modules"), { recursive: true });
     mounts.push("-v", nmPath + ":/work/node_modules:ro,Z");
   }
   const r = spawnSync("podman", [
     "run", "--rm", "--name", name, "--network", "sf",
     "--userns", "keep-id", "--user", "1000:1000",
-    "-e", "SF_FACTORY_DIR=/sf-factory",
+    "-e", "SF_FACTORY_DIR=/sf-factory", "-e", "NODE_PATH=/sf-factory/node_modules",
     ...mounts,
     "-w", "/work",
     "localhost/sf-factory:local",
@@ -152,12 +153,14 @@ export async function runGates(opts) {
   if (allPass && opts.acceptanceChecklist) {
     const items = parseChecklist(fs.readFileSync(path.resolve(opts.acceptanceChecklist), "utf8"));
     const acc = checkAcceptance(worktreeRoot, items);
-    const ok = acc.passed;
-    gateResults.push({ cmd: "spec-acceptance", ok, code: ok ? 0 : 1, output: ok ? "PASS" : acc.missing.map((m) => m.id + ": " + m.detail).join(" | ") });
-    console.log("ACCEPTANCE: " + (ok ? "PASS " + acc.results.length + "/" + acc.results.length : "FAIL " + acc.missing.length + "/" + acc.results.length + " missing: " + acc.missing.map((m) => m.id).join(",")));
+    const accItems = Array.isArray(acc) ? acc : [];
+    const accMissing = accItems.filter((r) => !r.ok);
+    const ok = accMissing.length === 0;
+    gateResults.push({ cmd: "spec-acceptance", ok, code: ok ? 0 : 1, output: ok ? "PASS" : accMissing.map((m) => m.id + ": " + m.reason).join(" | ") });
+    console.log("ACCEPTANCE: " + (ok ? "PASS " + accItems.length + "/" + accItems.length : "FAIL " + accMissing.length + "/" + accItems.length + " missing: " + accMissing.map((m) => m.id).join(", ")));
     if (!ok) {
       allPass = false;
-      lastFailure = "spec-acceptance missing: " + acc.missing.map((m) => m.id).join(", ");
+      lastFailure = "spec-acceptance missing: " + accMissing.map((m) => m.id).join(", ");
     }
   }
 
