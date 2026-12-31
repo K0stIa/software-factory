@@ -67,12 +67,19 @@ function parseArgs(argv) {
     acceptanceRounds: 0,
     plan: false,
     planFile: null,
+    planRounds: 2,
+    planDir: null,
+    resume: false,
+    commit: false,
+    ticketExplicit: false,
+    acceptCli: "claude",
+    acceptModel: "claude-sonnet-5-5",
     targetBranch: null,
     keepGoing: true,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--ticket") opts.ticket = argv[++i];
+    if (a === "--ticket") { opts.ticket = argv[++i]; opts.ticketExplicit = true; }
     else if (a === "--queue") opts.queue = argv[++i];
     else if (a === "--repo") opts.repo = argv[++i];
     else if (a === "--mode") opts.mode = argv[++i];
@@ -90,6 +97,10 @@ function parseArgs(argv) {
     else if (a === "--plan") opts.plan = true;
     else if (a === "--plan-file") opts.planFile = argv[++i];
     else if (a === "--target-branch") opts.targetBranch = argv[++i];
+    else if (a === "--plan-rounds") opts.planRounds = Math.max(0, Number(argv[++i]) || 0);
+    else if (a === "--plan-dir") opts.planDir = argv[++i];
+    else if (a === "--resume") opts.resume = true;
+    else if (a === "--commit") opts.commit = true;
     else throw new Error("Unknown argument: " + a + " (refusing to ignore it)");
   }
   return opts;
@@ -376,6 +387,157 @@ function acquireOutLock(outDir) {
   throw new Error("Could not acquire orchestrator lock: " + lockPath);
 }
 
+// ---- Lead planning phase (restored from orchestrate.mjs): the read-only lead
+// writes the ticket DAG from SPEC, the validator checks it, invalid plans go
+// back to the lead (at most planRounds replans), then PLAN REFUSED. ----
+
+function acceptanceLeadPrompt(specName) {
+  return [
+    "You are the Lead agent. You NEVER write code.",
+    "Read " + specName + " in the repository root and derive a machine-checkable acceptance checklist of the deliverables it requires.",
+    "Cover every required deliverable: files (Containerfile, compose, README), every service that must exist in compose.yaml (for example a bot service), required screens or routes, bot commands, and required runtime features.",
+    "Output ONLY one JSON object, no prose, no code fence:",
+    '{"items":[{"id":"short-id","kind":"file","path":"Containerfile"},{"id":"compose-bot","kind":"compose-service","service":"bot","commandIncludes":"bot/"},{"id":"bot-start","kind":"source-includes","path":"bot","text":"/start"}]}',
+    "kinds: file {path}; compose-service {service, optional file, optional commandIncludes: text that must appear in that service block}; source-includes {path: file or directory, text}.",
+    "Use 5 to 60 items. Each id unique. Only list deliverables the spec actually requires.",
+  ].join("\n");
+}
+
+function planLeadPrompt(checklist, errors, previous) {
+  const lines = [
+    "You are the Lead agent. You NEVER write code and you cannot write files.",
+    "Read SPEC.md (if present), AGENTS.md, and list the design assets under spec/ in this repository.",
+    "Split the whole spec into a DAG of worker tickets. Output ONLY one JSON object, no prose, no code fence:",
+    '{"tickets":[{"id":"001-scaffold","outcome":"...","constraints":["..."],"verify":["sh /sf-factory/layers/4-codebase/check.sh"],"budgetUsd":2,"dependsOn":[],"covers":["compose-bot"],"cli":"claude","model":"claude-sonnet-5-5","leadCli":"claude","leadModel":"claude-sonnet-5-5"}]}',
+    "Rules: ids are unique slugs like 001-name; dependsOn lists ticket ids that must finish first; the DAG must be acyclic.",
+    "Each ticket needs a non-empty constraints array, a non-empty verify array of shell commands run inside the gate container (the factory is mounted at /sf-factory, the repo at /work), and a positive budgetUsd.",
+    "covers lists the ids of acceptance checklist items that the ticket delivers. EVERY checklist item below must be covered by at least one ticket (in covers, outcome, constraints or verify).",
+    "The last ticket must verify the whole product end to end. Keep the total budgetUsd small and realistic.",
+    "Acceptance checklist:",
+    JSON.stringify(checklist.items),
+  ];
+  if (errors && errors.length > 0) {
+    lines.push("Your previous plan was rejected by the deterministic validator. Fix every error and output the full corrected plan:");
+    lines.push(...errors.map((e) => "- " + e));
+    lines.push("Previous plan:", JSON.stringify({ tickets: previous }));
+  }
+  return lines.join("\n");
+}
+
+async function deriveChecklist(opts, repoRoot, outDir) {
+  const checklistPath = path.join(outDir, "acceptance.json");
+  if (opts.acceptanceChecklist) {
+    fs.copyFileSync(path.resolve(opts.acceptanceChecklist), checklistPath);
+    parseChecklist(fs.readFileSync(checklistPath, "utf8"));
+    console.log("ACCEPTANCE CHECKLIST: reused " + opts.acceptanceChecklist);
+    return checklistPath;
+  }
+  if (opts.resume && fs.existsSync(checklistPath)) {
+    parseChecklist(fs.readFileSync(checklistPath, "utf8"));
+    console.log("ACCEPTANCE CHECKLIST: reused " + checklistPath);
+    return checklistPath;
+  }
+  const specName = fs.existsSync(path.join(repoRoot, "SPEC.md")) ? "SPEC.md" : (fs.existsSync(path.join(repoRoot, "AGENTS.md")) ? "AGENTS.md" : null);
+  if (!specName) throw new Error("acceptance: no SPEC.md or AGENTS.md in " + repoRoot + " and no --acceptance-checklist");
+  const leadRun = dispatchAgent({
+    role: "lead", cli: opts.acceptCli, model: opts.acceptModel, workDir: repoRoot,
+    prompt: acceptanceLeadPrompt(specName), budgetUsd: 0.5, name: "accept-lead", ledger: opts.ledger, timeoutMs: 300000,
+  });
+  fs.writeFileSync(path.join(outDir, "acceptance-lead.log"), redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")));
+  if (leadRun.status !== 0) throw new Error("acceptance: lead failed to derive checklist (exit " + leadRun.status + ")");
+  const checklist = parseChecklist(leadRun.stdout);
+  fs.writeFileSync(checklistPath, JSON.stringify(checklist, null, 2) + "\n");
+  console.log("ACCEPTANCE CHECKLIST: lead derived " + checklist.items.length + " items from " + specName);
+  return checklistPath;
+}
+
+function writePlanTickets(dir, tickets) {
+  fs.mkdirSync(dir, { recursive: true });
+  for (const f of fs.readdirSync(dir)) if (f.endsWith(".json")) fs.rmSync(path.join(dir, f));
+  tickets.forEach((t, i) => {
+    const name = String(i + 1).padStart(3, "0") + "-" + t.id.replace(/^[0-9]+-/, "") + ".json";
+    fs.writeFileSync(path.join(dir, name), JSON.stringify(t, null, 2) + "\n");
+  });
+}
+
+async function runPlanPhase(opts) {
+  const repoRoot = path.resolve(opts.repo);
+  const outDir = path.resolve(opts.outDir);
+  fs.mkdirSync(outDir, { recursive: true });
+  const checklistPath = await deriveChecklist({ ...opts, resume: true }, repoRoot, outDir);
+  const checklist = parseChecklist(fs.readFileSync(checklistPath, "utf8"));
+  const summary = summarizeLedger(path.resolve(opts.ledger), opts.budgetUsd);
+  const remainingUsd = Math.max(0, summary.budgetUsd - summary.totalUsd);
+  console.log("PLAN BUDGET: remaining $" + remainingUsd.toFixed(2) + " of $" + summary.budgetUsd);
+
+  const planPath = path.join(outDir, "plan.json");
+  let tickets = null;
+  let verdict = null;
+  if (opts.planFile) {
+    tickets = parsePlan(fs.readFileSync(path.resolve(opts.planFile), "utf8"));
+    verdict = validatePlan(tickets, { checklist, remainingUsd });
+    console.log("PLAN SOURCE: file " + opts.planFile);
+  } else if (opts.resume && fs.existsSync(planPath)) {
+    tickets = parsePlan(fs.readFileSync(planPath, "utf8"));
+    verdict = validatePlan(tickets, { checklist, remainingUsd });
+    console.log("PLAN SOURCE: resumed " + planPath);
+  } else {
+    let errors = [];
+    let previous = null;
+    const maxRounds = 1 + opts.planRounds;
+    for (let round = 1; round <= maxRounds; round++) {
+      const leadRun = dispatchAgent({
+        role: "lead", cli: opts.acceptCli, model: opts.acceptModel, workDir: repoRoot,
+        prompt: planLeadPrompt(checklist, errors, previous), budgetUsd: 1.5, name: "plan-lead", ledger: opts.ledger, timeoutMs: 660000,
+      });
+      fs.writeFileSync(path.join(outDir, "plan-lead-r" + round + ".log"), redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")));
+      if (leadRun.status !== 0) {
+        errors = ["lead exited " + leadRun.status];
+        console.log("PLAN ROUND " + round + ": lead failed (exit " + leadRun.status + ")");
+        if (leadRun.status === 2) break;
+        continue;
+      }
+      try {
+        tickets = parsePlan(leadRun.stdout);
+        verdict = validatePlan(tickets, { checklist, remainingUsd });
+      } catch (err) {
+        tickets = null;
+        verdict = { ok: false, errors: ["plan is not valid JSON: " + err.message], coverage: {}, budgetSum: 0 };
+      }
+      console.log("PLAN ROUND " + round + ": " + (verdict.ok ? "VALID" : "INVALID errors=" + verdict.errors.length));
+      for (const e of verdict.errors) console.log("  ERROR " + e);
+      if (verdict.ok) break;
+      errors = verdict.errors;
+      previous = tickets;
+    }
+  }
+  if (!verdict || !verdict.ok) {
+    console.error("PLAN REFUSED: no valid plan" + (verdict ? " (" + verdict.errors.join("; ") + ")" : ""));
+    return { code: 1, queueDir: null };
+  }
+  fs.writeFileSync(planPath, JSON.stringify({ tickets }, null, 2) + "\n");
+  const queueDir = path.join(outDir, "plan");
+  writePlanTickets(queueDir, tickets);
+  if (opts.planDir) {
+    const target = path.resolve(repoRoot, opts.planDir);
+    writePlanTickets(target, tickets);
+    if (opts.commit && fs.existsSync(path.join(repoRoot, ".git"))) {
+      spawnSync("git", ["-C", repoRoot, "add", "-A", opts.planDir], { encoding: "utf8" });
+      const st = spawnSync("git", ["-C", repoRoot, "status", "--porcelain", "--", opts.planDir], { encoding: "utf8" });
+      if (st.stdout && st.stdout.trim()) {
+        spawnSync("git", ["-C", repoRoot, "commit", "-m", "chore(factory): lead plan tickets"], { encoding: "utf8" });
+        console.log("COMMITTED lead plan to " + opts.planDir);
+      }
+    }
+  }
+  for (const t of tickets) console.log("  TICKET " + t.id + " dependsOn=[" + (t.dependsOn || []).join(",") + "] budget=$" + t.budgetUsd);
+  const covered = Object.values(verdict.coverage || {}).filter((h) => h.length > 0).length;
+  for (const [id, hit] of Object.entries(verdict.coverage || {})) console.log("  COVER " + id + " <- " + hit.join(","));
+  console.log("PLAN: VALID tickets=" + tickets.length + " budget=$" + verdict.budgetSum + " coverage=" + covered + "/" + checklist.items.length);
+  console.log("PLAN WRITTEN: " + queueDir);
+  return { code: 0, queueDir };
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   const releaseLock = acquireOutLock(opts.outDir);
@@ -387,9 +549,20 @@ async function main() {
 }
 
 async function runMain(opts) {
-  if (opts.planFile) {
-    process.exitCode = runPlanFile(opts);
-    return;
+  const autoPlan = !opts.queue && !opts.ticketExplicit && (opts.mode === "run" || opts.mode === "demo");
+  if (opts.plan || opts.planFile || autoPlan) {
+    let planned;
+    try {
+      planned = await runPlanPhase(opts);
+    } catch (err) {
+      console.error("PLAN REFUSED: " + (err.message || err));
+      process.exitCode = 1;
+      return;
+    }
+    if (planned.code !== 0) { process.exitCode = planned.code; return; }
+    if (opts.plan || opts.planFile) { process.exitCode = 0; return; }
+    opts.queue = planned.queueDir;
+    opts.acceptance = true;
   }
   let code = 0;
   if (opts.queue) {
