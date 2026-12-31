@@ -221,7 +221,7 @@ async function runSingleTicket(ticket, opts) {
     if (isLive) {
       // Lead brief: the read-only lead restates the goal and writes a 3-bullet worker brief.
       const leadPrompt = [
-        "You are the Lead agent. You NEVER write code. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
+        "You are the Lead agent. You NEVER write code. Describe only the implementation; the factory runs verification gates and records video proof after the worker exits. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
         JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
       ].join("\n");
       const leadRun = dispatchAgent({
@@ -265,7 +265,7 @@ async function runSingleTicket(ticket, opts) {
       ];
       if (Array.isArray(ticket.files) && ticket.files.length > 0) promptParts.push("Target files: " + ticket.files.join(", "));
       if (lastGateFailure) promptParts.push("Previous attempt failed verification. Fix the root cause:\n" + lastGateFailure);
-      promptParts.push("Implement the minimal clean change now.");
+      promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
       const ar = dispatchAgent({
         role: "worker",
         cli: ticket.cli || "claude",
