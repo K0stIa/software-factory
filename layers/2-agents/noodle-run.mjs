@@ -1025,7 +1025,7 @@ async function runPlanPhase(opts) {
 
 function runAcceptanceCheck(repo, checklistPath) {
   const checklist = parseChecklist(fs.readFileSync(checklistPath, "utf8"));
-  const results = checkAcceptance(repo, checklist);
+  const results = checkAcceptance(repo, checklist, { timeoutMs: Number(process.env.SF_GATE_TIMEOUT_MS) || 900000 });
   for (const r of results) {
     console.log("  " + (r.ok ? "PASS " : "FAIL ") + r.id + " [" + r.kind + "]" + (r.ok ? "" : ": " + r.reason));
   }

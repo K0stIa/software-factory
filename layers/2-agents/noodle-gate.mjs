@@ -323,7 +323,11 @@ export async function runGates(opts) {
 
   if (allPass && opts.acceptanceChecklist) {
     const items = parseChecklist(fs.readFileSync(path.resolve(opts.acceptanceChecklist), "utf8"));
-    const acc = checkAcceptance(worktreeRoot, items);
+    let accIdx = 0;
+    const acc = checkAcceptance(worktreeRoot, items, {
+      timeoutMs: gateTimeoutMs,
+      runCommand: (cmd, timeoutMs) => runGateContainer(worktreeRoot, outRoot, cmd, "acc" + (++accIdx), opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs }),
+    });
     const accItems = Array.isArray(acc) ? acc : [];
     const accMissing = accItems.filter((r) => !r.ok);
     const ok = accMissing.length === 0;

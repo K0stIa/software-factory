@@ -8,8 +8,9 @@
 //   source-includes { path, text }                   text occurs in a file or anywhere under a directory
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 
-const KINDS = new Set(["file", "compose-service", "source-includes"]);
+const KINDS = new Set(["file", "compose-service", "source-includes", "command"]);
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "evidence", "spec"]);
 
 export function parseChecklist(text) {
@@ -26,13 +27,19 @@ export function parseChecklist(text) {
     if (!it || typeof it.id !== "string" || !it.id) throw new Error("checklist: item without id");
     if (ids.has(it.id)) throw new Error("checklist: duplicate id " + it.id);
     ids.add(it.id);
-    if (!KINDS.has(it.kind)) throw new Error("checklist: " + it.id + " has unknown kind " + JSON.stringify(it.kind));
-    if (it.kind === "compose-service") {
+    const kind = it.kind || it.type;
+    it.kind = kind;
+    if (!KINDS.has(kind)) throw new Error("checklist: " + it.id + " has unknown kind " + JSON.stringify(kind));
+    if (kind === "compose-service") {
       if (typeof it.service !== "string" || !it.service) throw new Error("checklist: " + it.id + " needs service");
+    } else if (kind === "command") {
+      if (typeof it.run !== "string" || !it.run.trim()) throw new Error("checklist: " + it.id + " needs run command");
+      const exp = it.expect == null ? "exit 0" : String(it.expect);
+      if (!/^exit\s+\d+$/i.test(exp.trim())) throw new Error("checklist: " + it.id + " invalid expect " + JSON.stringify(exp));
     } else if (typeof it.path !== "string" || !it.path) {
       throw new Error("checklist: " + it.id + " needs path");
     }
-    if (it.kind === "source-includes" && (typeof it.text !== "string" || !it.text)) {
+    if (kind === "source-includes" && (typeof it.text !== "string" || !it.text)) {
       throw new Error("checklist: " + it.id + " needs text");
     }
   }
@@ -86,7 +93,33 @@ function dirContains(dir, text) {
   return false;
 }
 
-export function checkItem(repo, it) {
+function runCommandInContainer(repo, cmd, timeoutMs) {
+  const name = ("sf-acc-" + process.pid + "-" + Date.now()).slice(0, 56);
+  const r = spawnSync("podman", [
+    "run", "--rm", "--name", name, "--network", "sf",
+    "--userns", "keep-id", "--user", "1000:1000",
+    "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
+    "-v", path.resolve(repo) + ":/work:Z",
+    "-w", "/work",
+    "localhost/sf-factory:local",
+    "sh", "-c", cmd,
+  ], { encoding: "utf8", timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 });
+  const timedOut = Boolean(r.error && r.error.code === "ETIMEDOUT");
+  if (timedOut) spawnSync("podman", ["rm", "-f", name], { encoding: "utf8", timeout: 15000 });
+  return { code: timedOut ? 124 : (r.status ?? 1), timedOut, output: ((r.stdout || "") + "\n" + (r.stderr || "")).trim() };
+}
+export function checkItem(repo, it, options = {}) {
+  if (it.kind === "command") {
+    const exp = String(it.expect || "exit 0").trim();
+    const expectedCode = Number(exp.match(/^exit\s+(\d+)$/i)[1]);
+    const timeoutMs = Number(it.timeoutMs) > 0 ? Math.floor(Number(it.timeoutMs)) : (Number(options.timeoutMs) > 0 ? Math.floor(Number(options.timeoutMs)) : 900000);
+    const res = typeof options.runCommand === "function" ? options.runCommand(it.run, timeoutMs) : runCommandInContainer(repo, it.run, timeoutMs);
+    if (res.timedOut) return "command timed out after " + timeoutMs + "ms: " + it.run;
+    if (res.code !== expectedCode) {
+      return "command exited " + res.code + " (expected " + expectedCode + "): " + it.run + (res.output ? " — " + res.output.slice(0, 200) : "");
+    }
+    return null;
+  }
   if (it.kind === "file") {
     return fs.existsSync(safeJoin(repo, it.path)) ? null : "missing file " + it.path;
   }
@@ -109,10 +142,10 @@ export function checkItem(repo, it) {
   return found ? null : JSON.stringify(it.text) + " not found in " + it.path;
 }
 
-export function checkAcceptance(repo, checklist) {
+export function checkAcceptance(repo, checklist, options = {}) {
   return checklist.items.map((it) => {
     let reason;
-    try { reason = checkItem(repo, it); } catch (err) { reason = err.message; }
+    try { reason = checkItem(repo, it, options); } catch (err) { reason = err.message; }
     return { id: it.id, kind: it.kind, ok: reason === null, reason };
   });
 }
