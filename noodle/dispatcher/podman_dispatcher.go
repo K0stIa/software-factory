@@ -87,7 +87,7 @@ func IsReadOnlyRole(req DispatchRequest) bool {
 
 type ledgerReserveResponse struct {
 	OK            bool    `json:"ok"`
-	ReservationID string  `json:"reservationId"`
+	ReservationID string  `json:"id"`
 	SpentUsd      float64 `json:"spentUsd"`
 	BudgetUsd     float64 `json:"budgetUsd"`
 	Reason        string  `json:"reason"`
