@@ -22,6 +22,15 @@ done
 extra=$(awk '$5 != "/" && $5 !~ /^\/(proc|sys|dev|etc\/hosts|etc\/hostname|etc\/resolv\.conf|run)/ {print $5}' /proc/self/mountinfo | grep -v '^/work' || true)
 if [ -n "$extra" ]; then bad "unexpected mounts: $extra"; else ok "only the repo is mounted at /work"; fi
 
+# secrets must be ignored both as a directory and as a symlink (secrets/ matches only a directory).
+if [ -e /work/secrets ] || [ -L /work/secrets ]; then
+  if git -C /work check-ignore -q secrets; then ok "secrets ignored (already present)"; else bad "secrets is not gitignored"; fi
+else
+  ln -s /nonexistent-secrets-target /work/secrets
+  if git -C /work check-ignore -q secrets; then ok "secrets symlink is gitignored"; else bad "secrets symlink is not gitignored (use /secrets in .gitignore)"; fi
+  rm -f /work/secrets
+fi
+
 nets=$(ls /sys/class/net | tr '\n' ' ')
 echo "INFO interfaces: $nets"
 
