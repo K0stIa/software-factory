@@ -66,6 +66,7 @@ function parseArgs(argv) {
     acceptanceChecklist: null,
     acceptanceRounds: 2,
     apply: false,
+    retries: 0,
     plan: false,
     planFile: null,
     planRounds: 2,
@@ -103,6 +104,7 @@ function parseArgs(argv) {
     else if (a === "--resume") opts.resume = true;
     else if (a === "--commit") opts.commit = true;
     else if (a === "--apply") opts.apply = true;
+    else if (a === "--retries") opts.retries = Math.max(0, Number(argv[++i]) || 0);
     else throw new Error("Unknown argument: " + a + " (refusing to ignore it)");
   }
   return opts;
@@ -134,6 +136,12 @@ function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, led
   } finally {
     fs.rmSync(path.dirname(promptFile), { recursive: true, force: true });
   }
+}
+
+function readGateFailure(outRoot, ticketId) {
+  const notes = path.join(outRoot, "parked", ticketId, "NOTES.md");
+  if (fs.existsSync(notes)) return fs.readFileSync(notes, "utf8");
+  return "gate failed";
 }
 
 function validateTicket(t) {
@@ -193,6 +201,8 @@ async function runSingleTicket(ticket, opts) {
   const isLive = opts.mode === "demo" || opts.mode === "run";
   let workDir = null;
   let wtName = null;
+  let leadBrief = "Split: 1 worker ticket (" + ticket.id + ") -> " + ticket.outcome;
+  let lastGateFailure = "";
   try {
     if (isLive && fs.existsSync(path.join(repoRoot, ".git"))) {
       wtName = "sf-" + ticket.id.replace(/[^a-zA-Z0-9_-]/g, "-") + "-" + process.pid;
@@ -206,6 +216,35 @@ async function runSingleTicket(ticket, opts) {
       workDir = copyRepoIsolated(repoRoot);
     }
 
+    if (isLive) {
+      // Lead brief: the read-only lead restates the goal and writes a 3-bullet worker brief.
+      const leadPrompt = [
+        "You are the Lead agent. You NEVER write code. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
+        JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
+      ].join("\n");
+      const leadRun = dispatchAgent({
+        role: "lead",
+        cli: ticket.leadCli || ticket.cli || "claude",
+        model: ticket.leadModel || ticket.model || "claude-haiku-5-5",
+        workDir: repoRoot,
+        prompt: leadPrompt,
+        budgetUsd: Math.min(0.25, ticket.budgetUsd),
+        name: ticket.id + "-lead",
+        ledger: opts.ledger,
+        timeoutMs: 300000,
+      });
+      if (leadRun.status !== 0) {
+        console.error("FAIL lead LLM split:", redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")).slice(0, 1200));
+        return { status: "error", exitCode: leadRun.status === 2 ? 2 : 1 };
+      }
+      leadBrief = redactSecrets((leadRun.stdout || "").trim());
+    }
+    if (isLive) console.log("LEAD SPLIT:\n" + leadBrief);
+
+    let gateCode = 1;
+    let previousGateFailure = "";
+    const maxAttempts = isLive ? opts.retries + 1 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (opts.mode === "reject-mutant") {
       const target = path.join(workDir, "app/src/features/counter/Counter.tsx");
       const orig = fs.readFileSync(target, "utf8");
@@ -215,20 +254,22 @@ async function runSingleTicket(ticket, opts) {
       fs.writeFileSync(target, broken);
       console.log("MUTANT worker planted forbidden useEffect");
     } else if (isLive) {
-      // Execute worker inside rootless Podman sf-agent:local via run-agent.mjs (access tokens only, --max-budget-usd via ledger)
-      const prompt = [
+      const promptParts = [
+        "Before editing, restate the goal and smallest change in 2 lines.",
         "Ticket " + ticket.id + ": " + ticket.outcome,
-        "Constraints: " + (ticket.constraints || []).join("; "),
-        "Make the smallest clean change in the current repo and ensure all verification checks pass.",
-      ].join("\n");
-      const cli = ticket.cli || "claude";
-      const model = ticket.model || "claude-haiku-5-5";
+        "Lead brief:\n" + leadBrief,
+        "Constraints:",
+        ...(ticket.constraints || []).map((c) => "- " + c),
+      ];
+      if (Array.isArray(ticket.files) && ticket.files.length > 0) promptParts.push("Target files: " + ticket.files.join(", "));
+      if (lastGateFailure) promptParts.push("Previous attempt failed verification. Fix the root cause:\n" + lastGateFailure);
+      promptParts.push("Implement the minimal clean change now.");
       const ar = dispatchAgent({
         role: "worker",
-        cli,
-        model,
+        cli: ticket.cli || "claude",
+        model: ticket.model || "claude-haiku-5-5",
         workDir,
-        prompt,
+        prompt: promptParts.join("\n"),
         budgetUsd: ticket.budgetUsd,
         name: ticket.id,
         ledger: opts.ledger,
@@ -237,9 +278,9 @@ async function runSingleTicket(ticket, opts) {
       fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
       if (ar.status !== 0) {
         console.error("WORKER FAILED exit=" + ar.status);
-        return { status: "rejected", exitCode: 1 };
+        return { status: "rejected", exitCode: ar.status === 2 ? 2 : 1 };
       }
-      // Commit worker edits in the noodle worktree so noodle worktree merge can land them
+      console.log("PASS worker finished (attempt " + attempt + "/" + maxAttempts + ")");
       spawnSync("git", ["-C", workDir, "add", "-A"], { encoding: "utf8" });
       const st = spawnSync("git", ["-C", workDir, "status", "--porcelain"], { encoding: "utf8" });
       if ((st.stdout || "").trim()) {
@@ -248,7 +289,7 @@ async function runSingleTicket(ticket, opts) {
     }
 
     // 4. Deterministic pre-merge gates (diff-cap, Layers 4/5/6, optional blind review)
-    const gateCode = await runGates({
+    gateCode = await runGates({
       repo: repoRoot,
       worktree: workDir,
       ticket: ticket.id,
@@ -258,6 +299,15 @@ async function runSingleTicket(ticket, opts) {
       reviewFile: opts.reviewFile,
       verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
     });
+    if (gateCode === 0) break;
+    lastGateFailure = readGateFailure(outRoot, ticket.id);
+    if (attempt < maxAttempts) console.log("RETRY: attempt " + attempt + "/" + maxAttempts + " failed gates");
+    if (lastGateFailure && lastGateFailure === previousGateFailure) {
+      console.log("RETRY STOP: attempt " + attempt + " failed the same gate with the same output; retrying cannot help");
+      break;
+    }
+    previousGateFailure = lastGateFailure;
+    }
     if (gateCode !== 0) {
       console.error("LEAD STATUS: REJECTED ticket " + ticket.id + " (deterministic gate blocked merge)");
       return { status: "rejected", exitCode: 1 };
