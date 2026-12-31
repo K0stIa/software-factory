@@ -245,9 +245,37 @@ function verifyReadOnlyLead(repoRoot) {
 function copyRepoIsolated(repoRoot) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sf-noodle-wt-"));
   const skip = new Set(["node_modules", "evidence", "secrets", ".git", "bin", ".noodle", ".worktrees"]);
+  const options = { recursive: true };
+  if (fs.existsSync(path.join(repoRoot, ".git"))) {
+    // Tracked files and untracked files that Git does not ignore; ignored build outputs
+    // can exceed the free space in tmpfs. A linked worktree has a .git file.
+    const listed = spawnSync("git", ["-C", repoRoot, "ls-files", "-co", "--exclude-standard", "-z"], {
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    if (listed.status !== 0) {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      throw new Error("Failed to list repository files: " + (listed.stderr || listed.error?.message || listed.status));
+    }
+    const included = new Set();
+    const nestedRepos = [];
+    for (const file of listed.stdout.split("\0")) {
+      if (!file) continue;
+      if (file.endsWith("/")) nestedRepos.push(file);
+      const name = file.endsWith("/") ? file.slice(0, -1) : file;
+      included.add(name);
+      for (let i = name.indexOf("/"); i !== -1; i = name.indexOf("/", i + 1)) {
+        included.add(name.slice(0, i));
+      }
+    }
+    options.filter = (src) => {
+      const rel = path.relative(repoRoot, src).split(path.sep).join("/");
+      return included.has(rel) || nestedRepos.some((dir) => rel.startsWith(dir));
+    };
+  }
   for (const entry of fs.readdirSync(repoRoot)) {
     if (skip.has(entry)) continue;
-    fs.cpSync(path.join(repoRoot, entry), path.join(tmp, entry), { recursive: true });
+    fs.cpSync(path.join(repoRoot, entry), path.join(tmp, entry), options);
   }
   return tmp;
 }
