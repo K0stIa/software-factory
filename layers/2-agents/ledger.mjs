@@ -344,7 +344,7 @@ export function spendForTicket(filePath, ticketId) {
 // Before a dispatch: stop when the ticket or the run has no budget left.
 // Otherwise cap this call at the remaining ticket and run budget, so one
 // in-flight call is the most either cap can be exceeded by.
-export function budgetBeforeDispatch(filePath, { runBudgetUsd = null, ticketId, ticketBudgetUsd, requestedUsd, ignoreReservations = false }) {
+export function budgetBeforeDispatch(filePath, { runBudgetUsd = null, ticketId, ticketBudgetUsd, requestedUsd, ignoreReservations = false, shareCount = 1 }) {
   const run = summarizeLedger(filePath, runBudgetUsd);
   const runSpent = ignoreReservations ? run.committedUsd : run.totalUsd;
   const runRemaining = run.budgetUsd - runSpent;
@@ -362,6 +362,7 @@ export function budgetBeforeDispatch(filePath, { runBudgetUsd = null, ticketId, 
     };
   }
   const req = Number(requestedUsd);
-  const budgetUsd = Math.min(Number.isFinite(req) && req > 0 ? req : ticketRemaining, ticketRemaining, runRemaining);
+  const shares = Number.isInteger(shareCount) && shareCount > 1 ? shareCount : 1;
+  const budgetUsd = Math.min(Number.isFinite(req) && req > 0 ? req : ticketRemaining, ticketRemaining / shares, runRemaining / shares);
   return { ok: true, budgetUsd, ticketSpent, run };
 }

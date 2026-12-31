@@ -302,13 +302,14 @@ function copyRepoIsolated(repoRoot) {
 }
 
 
-function allowDispatch(ticket, opts, requestedUsd, ignoreReservations = false) {
+function allowDispatch(ticket, opts, requestedUsd, ignoreReservations = false, forks = 1, shareCount = 1) {
   const b = budgetBeforeDispatch(opts.ledger, {
     runBudgetUsd: opts.budgetUsd,
     ticketId: ticket.id,
-    ticketBudgetUsd: ticket.budgetUsd,
+    ticketBudgetUsd: ticket.budgetUsd * forks,
     requestedUsd,
     ignoreReservations,
+    shareCount,
   });
   if (!b.ok) {
     console.error(b.reason);
@@ -603,7 +604,7 @@ async function reviewFork(ticket, f, opts, round, ledger) {
   if (opts.reviewFile) {
     raw = fs.readFileSync(path.resolve(opts.reviewFile), "utf8");
   } else {
-    const reviewBudget = allowDispatch(ticket, opts, Math.min(0.5, ticket.budgetUsd), true);
+    const reviewBudget = allowDispatch(ticket, opts, Math.min(0.5, ticket.budgetUsd), true, count);
     if (reviewBudget == null) return { ok: false, verdict: "BUDGET_STOP", findings: ["BUDGET STOP"], budgetStop: true };
     const rr = await dispatchAgentAsync({
       role: "lead", cli: opts.reviewCli || "claude", model: opts.reviewModel || "claude-sonnet-5-5",
@@ -657,7 +658,7 @@ async function runForkedTicket(ticket, opts, count) {
         "You are the Lead agent. You NEVER write code. Describe only the implementation; the factory runs verification gates and records video proof after the worker exits. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
         JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
       ].join("\n");
-      const leadBudget = allowDispatch(ticket, opts, Math.min(0.25, ticket.budgetUsd), true);
+      const leadBudget = allowDispatch(ticket, opts, Math.min(0.25, ticket.budgetUsd), true, count);
       if (leadBudget == null) return { status: "budget_stop", exitCode: 2 };
       const leadRun = dispatchAgent({
         role: "lead", cli: ticket.leadCli || ticket.cli || "claude", model: ticket.leadModel || ticket.model || "claude-haiku-5-5",
@@ -717,7 +718,7 @@ async function runForkedTicket(ticket, opts, count) {
         promptParts.push("Your isolated worktree is mounted at /work (parent .git metadata is intentionally outside the container, so do not run git commands — edit files directly in /work and exit).");
         promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
         refreshReservations(ledgerPath, group.map((g) => g.reservationId));
-        const forkBudget = allowDispatch(ticket, opts, ticket.budgetUsd, true);
+        const forkBudget = allowDispatch(ticket, opts, ticket.budgetUsd, true, count, count);
         if (forkBudget == null) {
           f.workerOk = false;
           f.failure = "BUDGET STOP";
@@ -970,7 +971,7 @@ function replanTicketWithAnswer(ticket, answer, opts, repoRoot, outRoot, applied
       raw = fs.readFileSync(target, "utf8");
     } else {
       if (remainingUsd <= 0) {
-        verdict = { ok: false, errors: ["no remaining budget for lead replan ($0.00 left)"] };
+        verdict = { ok: false, errors: ["BUDGET STOP: no remaining budget for lead replan ($0.00 left)"] };
         break;
       }
       const replanBudget = allowDispatch(ticket, opts, Math.min(1.5, remainingUsd));

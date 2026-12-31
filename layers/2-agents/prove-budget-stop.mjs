@@ -133,8 +133,8 @@ try {
   const runPath = path.join(mutant, "layers", "2-agents", "noodle-run.mjs");
   const src = fs.readFileSync(runPath, "utf8");
   const mut = src.replace(
-    "function allowDispatch(ticket, opts, requestedUsd, ignoreReservations = false) {",
-    "function allowDispatch(ticket, opts, requestedUsd, ignoreReservations = false) { return requestedUsd;",
+    "function allowDispatch(ticket, opts, requestedUsd, ignoreReservations = false, forks = 1, shareCount = 1) {",
+    "function allowDispatch(ticket, opts, requestedUsd, ignoreReservations = false, forks = 1, shareCount = 1) { return requestedUsd;",
   );
   assert.notEqual(mut, src, "mutant must disable the pre-dispatch budget check");
   fs.writeFileSync(runPath, mut);
