@@ -356,6 +356,9 @@ async function runOneTicket(ticket, opts) {
       maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
       review: opts.review,
       reviewFile: opts.reviewFile,
+      reviewCli: opts.reviewCli || "claude",
+      reviewModel: opts.reviewModel || null,
+      ledger: opts.ledger,
       verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
     });
     if (gateCode === 0) break;
