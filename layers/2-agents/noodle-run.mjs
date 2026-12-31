@@ -141,6 +141,11 @@ function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, led
 }
 
 function readGateFailure(outRoot, ticketId) {
+  const result = path.join(outRoot, ticketId, "result.json");
+  if (fs.existsSync(result)) {
+    const { failure } = JSON.parse(fs.readFileSync(result, "utf8"));
+    if (failure) return failure;
+  }
   const notes = path.join(outRoot, "parked", ticketId, "NOTES.md");
   if (fs.existsSync(notes)) return fs.readFileSync(notes, "utf8");
   return "gate failed";

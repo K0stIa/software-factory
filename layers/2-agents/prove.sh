@@ -449,6 +449,29 @@ else
   echo "  FAIL merge into explicit target branch"; tail -n 15 "$mt/log" | sed 's/^/    /'; fail=1
 fi
 
+echo "--- Check: failed gate preserves detailed output for worker retries ---"
+if node --input-type=module - "$tmp" <<'NODE'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { runGates } from "./layers/2-agents/noodle-gate.mjs";
+const dir = path.join(process.argv[2], "failure-detail");
+fs.mkdirSync(path.join(dir, "repo"), { recursive: true });
+const code = await runGates({
+  repo: path.join(dir, "repo"), worktree: path.join(dir, "repo"),
+  ticket: "detail", outDir: path.join(dir, "out"),
+  verify: ["echo 'specific compiler error on line 42'; exit 1"],
+});
+assert.equal(code, 1);
+const result = JSON.parse(fs.readFileSync(path.join(dir, "out", "detail", "result.json"), "utf8"));
+assert.match(result.failure, /specific compiler error on line 42/);
+console.log("  PASS failed gate preserves detailed output: specific compiler error on line 42");
+NODE
+then :
+else
+  echo "  FAIL gate failure details"; fail=1
+fi
+
 echo "--- Mutant: unknown or dropped flag is refused loudly ---"
 out=$(node layers/2-agents/noodle-run.mjs --mode check --out "$tmp/unknown" --no-such-flag 2>&1); code=$?
 if [ "$code" -ne 0 ] && echo "$out" | grep -qF "Unknown argument: --no-such-flag"; then

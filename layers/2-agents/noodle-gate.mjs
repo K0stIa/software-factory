@@ -169,6 +169,7 @@ export async function runGates(opts) {
     status: allPass ? "done" : "rejected",
     diffStats,
     gates: gateResults.map(({ cmd, ok, code }) => ({ cmd, ok, code })),
+    ...(allPass ? {} : { failure: redactSecrets(lastFailure) }),
     verifiedAt: new Date().toISOString(),
   };
   fs.writeFileSync(path.join(ticketOut, "result.json"), JSON.stringify(result, null, 2) + "\n");
