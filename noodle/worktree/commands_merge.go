@@ -45,7 +45,16 @@ func (a *App) Merge(name string, opts ...MergeOpts) error {
 		return err
 	}
 
-	commits := a.countUnmergedCommits(name)
+	cherry, err := a.gitOutput("cherry", base, mergeBranch)
+	if err != nil {
+		return fmt.Errorf("cannot compare %s with %s: %w", mergeBranch, base, err)
+	}
+	commits := 0
+	for _, line := range strings.Split(cherry, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "+") {
+			commits++
+		}
+	}
 	if commits == 0 {
 		a.info(fmt.Sprintf("No commits on '%s' — nothing to merge", name))
 		a.info(fmt.Sprintf("Use '%s cleanup %s' to remove without merging", a.cmdName(), name))

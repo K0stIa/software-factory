@@ -424,6 +424,31 @@ else
   echo "  FAIL canceled dispatch cleanup"; echo "$out" | sed 's/^/    /'; fail=1
 fi
 
+echo "--- Check (noodle-core): worktree merge lands into an explicit target branch ---"
+mt="$tmp/merge-target"
+mkdir -p "$mt"
+ln -s "$PWD/bin/noodle" "$mt/noodle"
+git clone -q -b "$(git branch --show-current)" "$PWD" "$mt/repo" 2>/dev/null
+(
+  cd "$mt/repo" || exit 1
+  git checkout -q -B feature-target
+  # A fresh GitHub clone defaults to main, which need not exist locally.
+  git update-ref refs/remotes/origin/main HEAD
+  git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  git rm -q --ignore-unmatch package-lock.json
+  git -c user.name=t -c user.email=t@t commit -q -m "remove lockfile for merge test" --allow-empty
+  "$mt/noodle" worktree create target-ok >/dev/null 2>&1 || exit 1
+  echo "landed" > .worktrees/target-ok/landed.txt
+  git -C .worktrees/target-ok add -A
+  git -C .worktrees/target-ok -c user.name=t -c user.email=t@t commit -q -m "target change"
+  SF_GATE_CMD=true "$mt/noodle" worktree merge target-ok --into feature-target
+) > "$mt/log" 2>&1
+if [ -f "$mt/repo/landed.txt" ] && [ ! -e "$mt/repo/.worktrees/target-ok" ]; then
+  echo "  PASS merge into explicit target branch: landed.txt present, worktree removed"
+else
+  echo "  FAIL merge into explicit target branch"; tail -n 15 "$mt/log" | sed 's/^/    /'; fail=1
+fi
+
 echo "--- Mutant: unknown or dropped flag is refused loudly ---"
 out=$(node layers/2-agents/noodle-run.mjs --mode check --out "$tmp/unknown" --no-such-flag 2>&1); code=$?
 if [ "$code" -ne 0 ] && echo "$out" | grep -qF "Unknown argument: --no-such-flag"; then
