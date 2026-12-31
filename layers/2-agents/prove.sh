@@ -608,6 +608,17 @@ assert.equal(code, 1);
 const result = JSON.parse(fs.readFileSync(path.join(dir, "out", "detail", "result.json"), "utf8"));
 assert.match(result.failure, /specific compiler error on line 42/);
 console.log("  PASS failed gate preserves detailed output: specific compiler error on line 42");
+const tailDir = path.join(process.argv[2], "failure-tail");
+fs.mkdirSync(path.join(tailDir, "repo"), { recursive: true });
+const tailCode = await runGates({
+  repo: path.join(tailDir, "repo"), worktree: path.join(tailDir, "repo"),
+  ticket: "tail", outDir: path.join(tailDir, "out"),
+  verify: ["sh -c 'i=0; while [ $i -lt 80 ]; do echo \"PASS dummy test line $i padding\"; i=$((i+1)); done; echo \"FAIL real assertion error at tail\"; exit 1'"],
+});
+assert.equal(tailCode, 1);
+const tailResult = JSON.parse(fs.readFileSync(path.join(tailDir, "out", "tail", "result.json"), "utf8"));
+assert.match(tailResult.failure, /FAIL real assertion error at tail/);
+console.log("  PASS failed gate preserves tail error beyond 1200 chars: FAIL real assertion error at tail");
 NODE
 then :
 else

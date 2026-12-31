@@ -18,6 +18,11 @@ export function resolveGateTimeoutMs(explicit) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_GATE_TIMEOUT_MS;
 }
 
+function tailOutput(text, maxChars = 2400) {
+  const s = String(text || "");
+  return s.length <= maxChars ? s : "...[truncated]...\n" + s.slice(-maxChars);
+}
+
 function redactSecrets(text) {
   return String(text || "")
     .replace(/\b\d{8,11}:[A-Za-z0-9_-]{30,50}\b/g, "[REDACTED]")
@@ -257,8 +262,8 @@ export async function runGates(opts) {
       console.log("GATE [" + (depRes.ok ? "PASS" : "FAIL") + "] target-npm-ci");
       if (!depRes.ok) {
         allPass = false;
-        lastFailure = "target-npm-ci (exit " + depRes.code + "):\n" + depRes.output.slice(0, 1200);
-        console.log(depRes.output.slice(0, 800));
+        lastFailure = "target-npm-ci (exit " + depRes.code + "):\n" + tailOutput(depRes.output, 2400);
+        console.log(tailOutput(depRes.output, 1200));
       }
     }
   }
@@ -272,8 +277,8 @@ export async function runGates(opts) {
       console.log("GATE [" + (pwRes.ok ? "PASS" : "FAIL") + "] target-playwright-install");
       if (!pwRes.ok) {
         allPass = false;
-        lastFailure = "target-playwright-install (exit " + pwRes.code + "):\n" + pwRes.output.slice(0, 1200);
-        console.log(pwRes.output.slice(0, 800));
+        lastFailure = "target-playwright-install (exit " + pwRes.code + "):\n" + tailOutput(pwRes.output, 2400);
+        console.log(tailOutput(pwRes.output, 1200));
       }
     }
   }
@@ -284,8 +289,8 @@ export async function runGates(opts) {
     console.log("GATE [" + (res.ok ? "PASS" : "FAIL") + "] " + res.cmd);
     if (!res.ok) {
       allPass = false;
-      lastFailure = res.cmd + " (exit " + res.code + "):\n" + res.output.slice(0, 1200);
-      console.log(res.output.slice(0, 800));
+      lastFailure = res.cmd + " (exit " + res.code + "):\n" + tailOutput(res.output, 2400);
+      console.log(tailOutput(res.output, 1200));
       break;
     }
   }
