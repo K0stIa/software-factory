@@ -1,6 +1,7 @@
 #!/bin/sh
-# Behavioral proof: every gate step of every gate run is saved, redacted, under
-# <out>/<ticket>/attempt-N/. Mutant: the log write is removed; the check must fail.
+# Behavioral proof: the full stdout+stderr of every gate step of every attempt is
+# saved, redacted, under <out>/<ticket>/attempt-N/. Mutants: log not written, and
+# log written without the step output; both must be CAUGHT.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -19,7 +20,9 @@ make_repo() {
   echo changed >> "$1/a.txt"
 }
 
-# Run the gate twice on the same ticket: attempt-1 fails, attempt-2 passes.
+# Markers are built at runtime, so they never appear in the command text.
+# Run 1 fails: stdout marker, stderr marker, a fake token after an escaped newline
+# inside JSON, >2400 chars of output. Run 2 passes.
 run_case() {
   factory="$1"
   case_dir="$2"
@@ -27,42 +30,98 @@ run_case() {
   out="$case_dir/out"
   make_repo "$repo"
   node "$factory/layers/2-agents/noodle-gate.mjs" --repo "$repo" --worktree "$repo" --ticket t-log --out "$out" \
-    --verify "echo GATE_STEP_ONE_MARKER; echo 123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA; exit 3" > "$case_dir/run1.log" 2>&1
+    --verify 'printf "OUT_%s\n" MARKER_ONE; printf "ERR_%s\n" MARKER_ONE >&2; printf "{\"text\":\"line\\n%s\"}\n" "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; i=0; while [ $i -lt 400 ]; do echo "padding line $i 0123456789 0123456789 0123456789"; i=$((i+1)); done; echo "TAIL_%s" | sed "s/%s/MARKER_END/"; exit 3' > "$case_dir/run1.log" 2>&1
   node "$factory/layers/2-agents/noodle-gate.mjs" --repo "$repo" --worktree "$repo" --ticket t-log --out "$out" \
-    --verify "echo GATE_STEP_TWO_MARKER" > "$case_dir/run2.log" 2>&1
+    --verify 'printf "OUT_%s\n" MARKER_TWO' > "$case_dir/run2.log" 2>&1
 }
 
 check_logs() {
-  out="$1/out/t-log"
-  [ -f "$out/attempt-1/gate-01-echo-GATE_STEP_ONE_MARKER-echo-123456789-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-exit-3.log" ] || ls "$out/attempt-1" >/dev/null 2>&1 || return 1
-  grep -rq "GATE_STEP_ONE_MARKER" "$out/attempt-1/" 2>/dev/null || return 1
-  grep -rq "GATE_STEP_TWO_MARKER" "$out/attempt-2/" 2>/dev/null || return 1
-  if grep -rq "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "$out/attempt-1/" 2>/dev/null; then return 1; fi
+  t="$1/out/t-log"
+  a1=$(ls "$t/attempt-1/"gate-*.log 2>/dev/null | head -n 1)
+  a2=$(ls "$t/attempt-2/"gate-*.log 2>/dev/null | head -n 1)
+  [ -n "$a1" ] && [ -n "$a2" ] || { echo "missing attempt log"; return 1; }
+  [ -z "$(ls "$t/attempt-3" 2>/dev/null)" ] || { echo "unexpected attempt-3"; return 1; }
+  grep -q "exit 3 (FAIL)" "$a1" || { echo "attempt-1 exit not recorded"; return 1; }
+  grep -q "exit 0 (PASS)" "$a2" || { echo "attempt-2 exit not recorded"; return 1; }
+  grep -q "OUT_MARKER_ONE" "$a1" || { echo "stdout marker missing"; return 1; }
+  grep -q "ERR_MARKER_ONE" "$a1" || { echo "stderr marker missing"; return 1; }
+  grep -q "TAIL_MARKER_END" "$a1" || { echo "tail missing"; return 1; }
+  grep -q "padding line 5 " "$a1" || { echo "output beyond tail truncated"; return 1; }
+  grep -q "OUT_MARKER_TWO" "$a2" || { echo "attempt-2 stdout marker missing"; return 1; }
+  if grep -q "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "$a1"; then echo "secret not redacted"; return 1; fi
+  if ls "$t/attempt-1" | grep -q "AAAAAAAA"; then echo "secret in file name"; return 1; fi
   return 0
 }
 
-echo "--- Check: gate step output is kept per attempt ---"
+echo "--- Check: full gate step output is kept per attempt ---"
 run_case "$root" "$tmp/head"
-if check_logs "$tmp/head"; then
-  echo "  PASS head: attempt-1 and attempt-2 gate logs kept, secret redacted"
-  ls "$tmp/head/out/t-log"/attempt-* | sed 's/^/    /'
+if why=$(check_logs "$tmp/head"); then
+  echo "  PASS head: attempt-1 (FAIL, stdout+stderr+tail) and attempt-2 (PASS) logs kept, JSON secret redacted"
 else
-  echo "  FAIL head: gate logs missing or not redacted"; find "$tmp/head/out" -type f | sed 's/^/    /'; fail=1
+  echo "  FAIL head: $why"; find "$tmp/head/out" -type f | sed 's/^/    /'; fail=1
 fi
 
-mkdir -p "$tmp/mutant"
-cp -a "$root/layers" "$tmp/mutant/layers"
-ln -s "$root/node_modules" "$tmp/mutant/node_modules" 2>/dev/null || true
-mp="$tmp/mutant/layers/2-agents/noodle-gate.mjs"
-sed -i 's/^  const attemptDir = writeGateStepLogs(/  const attemptDir = null \&\& writeGateStepLogs(/' "$mp"
-if ! grep -q 'const attemptDir = null && writeGateStepLogs(' "$mp"; then
+make_mutant() {
+  mkdir -p "$tmp/$1"
+  cp -a "$root/layers" "$tmp/$1/layers"
+  ln -s "$root/node_modules" "$tmp/$1/node_modules" 2>/dev/null || true
+}
+
+make_mutant mut-nowrite
+mp="$tmp/mut-nowrite/layers/2-agents/noodle-gate.mjs"
+sed -i 's/^    writeGateStepLog(attemptDir, g, loggedResults.length - 1);$/    void 0;/' "$mp"
+if ! grep -q '^    void 0;$' "$mp"; then
   echo "  SURVIVED mutant gate-log-not-written: mutant replacement did not apply"; fail=1
 else
-  run_case "$tmp/mutant" "$tmp/mut"
-  if check_logs "$tmp/mut"; then
-    echo "  SURVIVED mutant gate-log-not-written: logs exist although the write was removed"; fail=1
+  run_case "$tmp/mut-nowrite" "$tmp/mut1"
+  if check_logs "$tmp/mut1" >/dev/null; then
+    echo "  SURVIVED mutant gate-log-not-written: checks pass although the write was removed"; fail=1
   else
-    echo "  CAUGHT mutant gate-log-not-written: no attempt-N gate log in the out dir"
+    echo "  CAUGHT mutant gate-log-not-written: $(check_logs "$tmp/mut1")"
   fi
+fi
+
+make_mutant mut-nooutput
+mp="$tmp/mut-nooutput/layers/2-agents/noodle-gate.mjs"
+sed -i 's/redactDeep(head + String(g.output ?? ""))/redactDeep(head)/' "$mp"
+if ! grep -q 'redactDeep(head) + String.fromCharCode(10));' "$mp"; then
+  echo "  SURVIVED mutant gate-log-without-output: mutant replacement did not apply"; fail=1
+else
+  run_case "$tmp/mut-nooutput" "$tmp/mut2"
+  if check_logs "$tmp/mut2" >/dev/null; then
+    echo "  SURVIVED mutant gate-log-without-output: checks pass although step output was dropped"; fail=1
+  else
+    echo "  CAUGHT mutant gate-log-without-output: $(check_logs "$tmp/mut2")"
+  fi
+fi
+
+echo "--- Check: kept Codex raw ndjson is redacted, including tokens after an escaped newline ---"
+GO_BIN="${GO_BIN:-$(command -v go || echo "$HOME/.local/go/bin/go")}"
+if (cd noodle && "$GO_BIN" test . -run TestRedactRawSecretsFindsTokenAfterEscapedNewline -count=1) > "$tmp/raw-head.log" 2>&1; then
+  echo "  PASS head: Codex raw redaction test passes"
+else
+  echo "  FAIL head: Codex raw redaction test failed"; sed 's/^/    /' "$tmp/raw-head.log"; fail=1
+fi
+mkdir -p "$tmp/mut-textraw"
+cp -a "$root/noodle" "$tmp/mut-textraw/noodle"
+python3 - "$tmp/mut-textraw/noodle/cmd_dispatch.go" << 'PYEOF'
+import sys
+p = sys.argv[1]
+lines = open(p).read().split("\n")
+hits = [i for i, l in enumerate(lines) if l.strip() == "var v any"]
+assert len(hits) == 1
+i = hits[0]
+indent = lines[i][: len(lines[i]) - len(lines[i].lstrip("\t"))]
+lines.insert(i + 1, indent + "lines[i] = redactRawText(line); continue")
+open(p, "w").write("\n".join(lines))
+PYEOF
+if ! grep -q 'lines\[i\] = redactRawText(line); continue' "$tmp/mut-textraw/noodle/cmd_dispatch.go"; then
+  echo "  SURVIVED mutant codex-raw-text-redaction: mutant replacement did not apply"; fail=1
+elif (cd "$tmp/mut-textraw/noodle" && "$GO_BIN" test . -run TestRedactRawSecretsFindsTokenAfterEscapedNewline -count=1) > "$tmp/raw-mut.log" 2>&1; then
+  echo "  SURVIVED mutant codex-raw-text-redaction: test passed with plain text redaction"; fail=1
+elif grep -q "secret not redacted" "$tmp/raw-mut.log"; then
+  echo "  CAUGHT mutant codex-raw-text-redaction: token after escaped newline survived plain text redaction"
+else
+  echo "  SURVIVED mutant codex-raw-text-redaction: mutant failed without the expected assertion"; sed 's/^/    /' "$tmp/raw-mut.log"; fail=1
 fi
 exit $fail

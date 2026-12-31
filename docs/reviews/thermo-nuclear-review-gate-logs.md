@@ -6,11 +6,14 @@ noodle-gate.mjs printed only a truncated tail of each gate step and never wrote 
 
 ## Fix
 
-- runGates writes every gateResults entry (diff-budget, dependency install, browser install, each verify command, review, acceptance) to <out>/<ticket>/attempt-N/gate-<step>.log, through redactSecrets, including the command in the file name. Review files written during that gate run are copied into the same attempt dir. noodle-run passes the attempt number; standalone gate runs number attempts by existing attempt dirs.
-- noodle dispatch, when SF_AGENT_RAW_LOG is set and the provider is codex, writes the redacted raw ndjson to that path before the temp runtime dir is removed. noodle-run sets it to <out>/<ticket>-worker-attempt-N.codex.ndjson for serial workers and <fork out>/worker.codex.ndjson for forks.
+- runGates creates <out>/<ticket>/attempt-N/ (N = next unused number, so reruns in the same out dir never overwrite earlier attempts) and writes each gate step log as soon as that step finishes: diff-budget, dependency install, browser install, each verify command, the adversary verify run, review summary, acceptance. Logs go through JSON-aware redaction (decoded string values are redacted, so a secret after an escaped newline is found). Review files written during that gate run are copied into the attempt dir.
+- noodle dispatch, when SF_AGENT_RAW_LOG is set and the provider is codex, writes the redacted raw ndjson before the temp runtime dir is removed; read/write errors are reported on stderr. noodle-run sets the path next to the worker log: <out>/<ticket>-worker-attempt-N.codex.ndjson, or <fork out>/worker.codex.ndjson, with a .runN suffix if the name exists. Lead and reviewer sessions are not covered.
+
+## Proof
+
+prove-gate-logs.sh: failing gate then passing gate; checks attempt-1 and attempt-2 logs, exit codes, stdout and stderr markers built at runtime, tail, output beyond the old 2400-char tail, JSON secret redaction. Mutants gate-log-not-written and gate-log-without-output are caught. Go test TestRedactRawSecretsFindsTokenAfterEscapedNewline; mutant codex-raw-text-redaction is caught.
 
 ## Findings
 
 - No gate behavior, retry count, or threshold changes. Logging only.
 - Generic across tickets and repos.
-- Proof: prove-gate-logs.sh runs a failing gate and a passing gate, checks both attempt logs exist and a fake token is redacted; mutant gate-log-not-written is caught.

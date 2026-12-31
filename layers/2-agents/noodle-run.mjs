@@ -202,6 +202,13 @@ function applyProvider(ticket, opts) {
 // Single agent dispatch path: bin/noodle dispatch -> PodmanDispatcher, which owns
 // container isolation, the read-only lead mount and the atomic ledger reservation
 // before spawn. The driver never starts an agent container itself.
+// Never overwrite a Codex raw log from an earlier run in the same out dir.
+function nextRawLogPath(dir, base) {
+  let p = path.join(dir, base + ".codex.ndjson");
+  for (let n = 2; fs.existsSync(p); n++) p = path.join(dir, base + ".run" + n + ".codex.ndjson");
+  return p;
+}
+
 function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, ledger, timeoutMs, runBudgetUsd = null, rawLog = null }) {
   const noodleBin = ensureNoodleBinary();
   const promptFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sf-noodle-prompt-")), "prompt.txt");
@@ -439,7 +446,7 @@ async function runOneTicket(ticket, opts) {
         ledger: opts.ledger,
         timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000,
         runBudgetUsd: opts.budgetUsd,
-        rawLog: path.join(outRoot, ticket.id + "-worker-attempt-" + attempt + ".codex.ndjson"),
+        rawLog: nextRawLogPath(outRoot, ticket.id + "-worker-attempt-" + attempt),
       });
       fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
       if (ar.status !== 0) {
@@ -483,7 +490,6 @@ async function runOneTicket(ticket, opts) {
       ticketBudgetUsd: ticket.budgetUsd,
       runBudgetUsd: opts.budgetUsd,
       verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
-      attempt,
     });
     if (gateCode === 0) break;
     let gateStatus = "rejected";
@@ -739,7 +745,7 @@ async function runForkedTicket(ticket, opts, count) {
           prompt: promptParts.join("\n"), budgetUsd: forkBudget, name: ticket.id + "-" + f.id, ledger: ledgerPath,
           timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000, reservation: f.reservationId,
           runBudgetUsd: opts.budgetUsd,
-          rawLog: path.join(f.outDir, "worker.codex.ndjson"),
+          rawLog: nextRawLogPath(f.outDir, "worker"),
         });
         fs.writeFileSync(path.join(f.outDir, "worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
         f.exitCode = ar.status;

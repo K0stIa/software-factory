@@ -78,10 +78,14 @@ func newDispatchCmd(_ *App) *cobra.Command {
 				return err
 			}
 			<-sess.Done()
-			raw, _ := os.ReadFile(filepath.Join(runtimeDir, "sessions", sess.ID(), "raw.ndjson"))
+			raw, rawErr := os.ReadFile(filepath.Join(runtimeDir, "sessions", sess.ID(), "raw.ndjson"))
 			if keep := strings.TrimSpace(os.Getenv("SF_AGENT_RAW_LOG")); keep != "" && strings.ToLower(strings.TrimSpace(provider)) == "codex" {
-				if err := os.MkdirAll(filepath.Dir(keep), 0o755); err == nil {
-					_ = os.WriteFile(keep, []byte(redactRawSecrets(string(raw))), 0o644)
+				if rawErr != nil {
+					fmt.Fprintf(os.Stderr, "raw log: cannot read Codex output: %v\n", rawErr)
+				} else if err := os.MkdirAll(filepath.Dir(keep), 0o755); err != nil {
+					fmt.Fprintf(os.Stderr, "raw log: cannot create dir: %v\n", err)
+				} else if err := os.WriteFile(keep, []byte(redactRawSecrets(string(raw))), 0o644); err != nil {
+					fmt.Fprintf(os.Stderr, "raw log: cannot write %s: %v\n", keep, err)
 				}
 			}
 			if tmpRuntime {
@@ -172,8 +176,46 @@ func extractAgentText(raw string) string {
 	return result + "\n"
 }
 
-// redactRawSecrets applies the same patterns as redactSecrets in layers/2-agents.
+// redactRawSecrets redacts each NDJSON line. JSON lines are decoded, their
+// string values redacted, and re-encoded, so a secret right after an escaped
+// newline is still found. Other lines use text redaction.
 func redactRawSecrets(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
+			var v any
+			if json.Unmarshal([]byte(t), &v) == nil {
+				if b, err := json.Marshal(redactJSONValue(v)); err == nil {
+					lines[i] = string(b)
+					continue
+				}
+			}
+		}
+		lines[i] = redactRawText(line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func redactJSONValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		return redactRawText(x)
+	case []any:
+		for i := range x {
+			x[i] = redactJSONValue(x[i])
+		}
+		return x
+	case map[string]any:
+		for k, y := range x {
+			x[k] = redactJSONValue(y)
+		}
+		return x
+	}
+	return v
+}
+
+func redactRawText(text string) string {
 	for _, re := range rawSecretPatterns {
 		text = re.re.ReplaceAllString(text, re.repl)
 	}
