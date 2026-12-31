@@ -439,10 +439,14 @@ type sessionCost struct {
 }
 
 // Codex reports tokens, not USD. Conservative API-equivalent estimate, same rate as
-// ledger.mjs estimateUsd: $0.015 per 1k tokens, $0.05 floor. Cached input is billed as input.
+// ledger.mjs estimateUsd: $0.015 per 1k tokens, $0.05 floor. cached_input_tokens is a
+// subset of input_tokens and is billed at a tenth of that rate, below the input rate.
+// ledger.mjs estimateUsd only sees a token total, so it keeps billing every token at
+// the full rate, which never undercounts this estimate.
 const (
-	codexUSDPer1KTokens = 0.015
-	codexMinUSD         = 0.05
+	codexUSDPer1KTokens       = 0.015
+	codexCachedUSDPer1KTokens = 0.0015
+	codexMinUSD               = 0.05
 )
 
 func extractCost(raw []byte, provider string, capUSD float64) sessionCost {
@@ -454,6 +458,7 @@ func extractCost(raw []byte, provider string, capUSD float64) sessionCost {
 
 func extractCodexCost(raw []byte, capUSD float64) sessionCost {
 	tokens := 0
+	cached := 0
 	sawUsage := false
 	for _, line := range bytes.Split(raw, []byte("\n")) {
 		line = bytes.TrimSpace(line)
@@ -463,8 +468,9 @@ func extractCodexCost(raw []byte, capUSD float64) sessionCost {
 		var obj struct {
 			Type  string `json:"type"`
 			Usage *struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
+				InputTokens       int `json:"input_tokens"`
+				CachedInputTokens int `json:"cached_input_tokens"`
+				OutputTokens      int `json:"output_tokens"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal(line, &obj) != nil || obj.Type != "turn.completed" || obj.Usage == nil {
@@ -472,12 +478,20 @@ func extractCodexCost(raw []byte, capUSD float64) sessionCost {
 		}
 		sawUsage = true
 		tokens += obj.Usage.InputTokens + obj.Usage.OutputTokens
+		c := obj.Usage.CachedInputTokens
+		if c < 0 {
+			c = 0
+		}
+		if c > obj.Usage.InputTokens {
+			c = obj.Usage.InputTokens
+		}
+		cached += c
 	}
 	if !sawUsage {
 		// No usage report: charge the reserved cap rather than undercount.
 		return sessionCost{USD: capUSD, Estimated: true}
 	}
-	usd := float64(tokens) / 1000 * codexUSDPer1KTokens
+	usd := float64(tokens-cached)/1000*codexUSDPer1KTokens + float64(cached)/1000*codexCachedUSDPer1KTokens
 	if usd < codexMinUSD {
 		usd = codexMinUSD
 	}

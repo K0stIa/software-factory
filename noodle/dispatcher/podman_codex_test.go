@@ -56,8 +56,9 @@ func TestCodexCostFromTokensIsEstimated(t *testing.T) {
 	if !c.Estimated || c.Tokens != 23416 {
 		t.Fatalf("codex cost must be estimated from tokens, got %+v", c)
 	}
-	if c.USD < 0.3512 || c.USD > 0.3513 {
-		t.Fatalf("codex estimate = %v, want 23416 tokens * $0.015/1k", c.USD)
+	// Uncached input 2120 + output 43 at $0.015/1k, cached input 21253 at $0.0015/1k.
+	if want := 2163.0/1000*0.015 + 21253.0/1000*0.0015; c.USD < want-1e-9 || c.USD > want+1e-9 {
+		t.Fatalf("codex estimate = %v, want %v (cached input at the cached rate)", c.USD, want)
 	}
 	if none := extractCost([]byte("boom\n"), "codex", 0.5); none.USD != 0.5 || !none.Estimated {
 		t.Fatalf("codex without usage must charge the cap as estimated, got %+v", none)
@@ -162,5 +163,25 @@ func TestCodexDispatchRecordsEstimatedLedgerRow(t *testing.T) {
 			t.Fatalf("ledger must record codex tokens and estimated cost; reservations left=%d ledger=%s", len(left), row)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestCodexCachedInputBilledBelowInputRate(t *testing.T) {
+	raw := []byte(`{"type":"turn.completed","usage":{"input_tokens":600000,"cached_input_tokens":560000,"output_tokens":20000}}` + "\n")
+	c := extractCost(raw, "codex", 20)
+	full := 620000.0 / 1000 * 0.015
+	want := 60000.0/1000*0.015 + 560000.0/1000*0.0015
+	if c.USD >= full {
+		t.Fatalf("cached input must be billed below the input rate: got %v, full-rate %v", c.USD, full)
+	}
+	if c.USD < want-1e-9 || c.USD > want+1e-9 {
+		t.Fatalf("codex estimate = %v, want %v", c.USD, want)
+	}
+	if c.Tokens != 620000 {
+		t.Fatalf("ledger tokens must stay input+output, got %d", c.Tokens)
+	}
+	over := extractCost([]byte(`{"type":"turn.completed","usage":{"input_tokens":100000,"cached_input_tokens":500000,"output_tokens":0}}`), "codex", 20)
+	if over.USD < 100000.0/1000*0.0015-1e-9 || over.USD > 100000.0/1000*0.0015+1e-9 {
+		t.Fatalf("cached input must be clamped to input tokens, got %v", over.USD)
 	}
 }
