@@ -3,8 +3,9 @@
 # concurrent budget races, DAG queue ordering, and secret redaction are verified.
 set -u
 # Modes: full (default) runs every check and mutant. Fast (PROVE_MODE=fast or --fast) is for
-# iteration: checks whose inputs did not change since the last passing full run of this tree
-# are skipped. Final verification (Dn) must use full mode. See layers/2-agents/README.md.
+# iteration: returns the cached PASS if inputs did not change since the last passing full run;
+# otherwise checks only the head for docs or unrelated layers, and runs everything for any other
+# change. Final verification (Dn) must use full mode. See layers/2-agents/README.md.
 prove_mode="${PROVE_MODE:-full}"
 for a in "$@"; do
   case "$a" in
@@ -76,8 +77,6 @@ if [ "$prove_mode" = fast ]; then
     prove_changed=$(printf '%s\n%s\n' "$prove_base_changed" "$prove_local_changed" | sed '/^$/d' | sort -u)
     if [ -n "$prove_changed" ] && ! printf '%s\n' "$prove_changed" | grep -qvE '^(docs/|README\.md$|AGENTS\.md$|layers/(0-base|1-intent|3-signals|7-math)/)'; then
       prove_scope=head
-    elif [ -n "$prove_changed" ] && ! printf '%s\n' "$prove_changed" | grep -qE '^(noodle/|bin/)'; then
-      prove_scope=layer2
     fi
   fi
   echo "prove-2 fast: scope=$prove_scope"
@@ -432,10 +431,6 @@ node --input-type=module -e '
 ' "$lr" || { echo "  SURVIVED mutant lander-bisect"; fail=1; }
 
 
-# Fast layer2 scope skips only the noodle-core checks; all layer-2 checks still run.
-if [ "$prove_scope" = layer2 ]; then
-  echo "prove-2 fast: skipping noodle-core checks (noodle/ and bin/ unchanged)"
-else
 echo "--- Mutant (noodle-core): host process runtime refused (fail-closed) ---"
 GO_BIN="${HOME}/.local/go/bin/go"
 [ -x "$GO_BIN" ] || GO_BIN="go"
@@ -540,8 +535,6 @@ if [ -f "$mt/repo/landed.txt" ] && [ ! -e "$mt/repo/.worktrees/target-ok" ]; the
   echo "  PASS merge into explicit target branch: landed.txt present, worktree removed"
 else
   echo "  FAIL merge into explicit target branch"; tail -n 15 "$mt/log" | sed 's/^/    /'; fail=1
-fi
-
 fi
 
 echo "--- Check: failed gate preserves detailed output for worker retries ---"
@@ -691,11 +684,7 @@ fi
 # Final result of prove-2
 if [ "$fail" -eq 0 ]; then
   if [ "$prove_mode" = full ]; then printf '%s\n' "$prove_initial_fingerprint" > "$prove_stamp_file" 2>/dev/null || true; fi
-  if [ "$prove_scope" = layer2 ]; then
-    echo "prove-2 fast: LAYER2 CHECKS PASSED (noodle/ unchanged, noodle-core mutants skipped; use full mode for final verification)"
-  else
-    echo "prove-2: ALL MUTANTS CAUGHT"
-  fi
+  echo "prove-2: ALL MUTANTS CAUGHT"
 else
   rm -f "$prove_stamp_file"
   echo "prove-2: FAIL"; exit 1

@@ -124,13 +124,16 @@ reset
 echo '// change' >> noodle/dispatcher/a.go
 runp 1 'prove-2 fast: scope=all' --fast
 
-# 2. Layer-2 scope skips only noodle-core sections.
+# 2. Layer-2 changes run every check, including both checks from the r2 reproduction.
 reset
-echo '// change' >> layers/2-agents/noodle-run.mjs
+echo '// "podman"' >> layers/2-agents/noodle-run.mjs
+echo 'throw new Error("dispatch canceled");' > layers/2-agents/prove-dispatch-cancel.mjs
 (TEST_HEAD_FAIL=; runp 1 'SURVIVED mutant unknown-flag' --fast)
-grep -qF 'prove-2 fast: scope=layer2' "$root/out" || bad 'expected layer2 scope'
-grep -qF -- '--- Check: optional parallel worker forks' "$root/out" || bad 'forks check skipped'
-if grep -qF -- '--- Mutant (noodle-core)' "$root/out"; then bad 'noodle-core checks were not skipped'; fi
+grep -qF 'prove-2 fast: scope=all' "$root/out" || bad 'expected all checks for a layer-2 change'
+for text in '--- Mutant (noodle-core)' 'SURVIVED mutant parallel-podman-dispatch' 'FAIL canceled dispatch cleanup' '--- Check: optional parallel worker forks'; do
+  grep -qF -- "$text" "$root/out" || bad "layer-2 change skipped check: $text"
+done
+[ ! -e "$stamp" ] || bad 'failed layer-2 run wrote a pass stamp'
 
 # 3. Early full failure invalidates the previous pass.
 reset
@@ -140,14 +143,22 @@ runp 1 'PROVE FAIL: clean head does not pass' --full
 [ ! -e "$stamp" ] || bad 'early full failure left a pass stamp'
 runp 1 'prove-2 fast: scope=all' --fast
 
-# Keep the real entry and final-result logic, omitting the expensive checks between them.
+# Keep the real entry, final checks and final-result logic, omitting the expensive checks between them.
 reset
-awk '/^# Final result of prove-2$/ { tail=1 }
+awk '/^# Isolated regression checks for fast mode/ { tail=1 }
      tail { print > (ENVIRON["TEST_ROOT"] "/tail"); next }
      /^echo "== mutant bad-worker-gate-fail =="$/ { skip=1; next }
      !skip { print }' "$src" > layers/2-agents/prove.sh
 cat "$root/tail" >> layers/2-agents/prove.sh
 sh -n layers/2-agents/prove.sh
+cat > layers/2-agents/prove-fast.sh <<'STUB'
+if [ -n "${TEST_REGRESSION_FAIL:-}" ]; then echo 'stub regression failure'; exit 1; fi
+exit 0
+STUB
+# Make the reduced fixture the comparison base so later changes determine the scope.
+g add -A
+g commit -q -m reduced-fixture
+g update-ref refs/remotes/origin/main HEAD
 before=$(fingerprint)
 (TEST_HEAD_FAIL=; TEST_CHANGE=1; export TEST_CHANGE; runp 0 'prove-2: ALL MUTANTS CAUGHT' --full)
 [ "$(cat "$stamp")" = "$before" ] || bad 'stamp does not record the inputs before the tests'
@@ -156,6 +167,18 @@ g checkout -q -- README.md
 echo '// change' >> noodle/dispatcher/a.go
 (TEST_HEAD_FAIL=; runp 0 'prove-2: ALL MUTANTS CAUGHT' --fast)
 [ ! -e "$stamp" ] || bad 'fast run wrote a full-pass stamp'
+
+# Only a successful full run writes a pass stamp.
+g checkout -q -- noodle/dispatcher/a.go
+(TEST_HEAD_FAIL=1; runp 1 'PROVE FAIL: clean head does not pass' --full)
+[ ! -e "$stamp" ] || bad 'failed full run wrote a pass stamp'
+(TEST_HEAD_FAIL=; TEST_REGRESSION_FAIL=1; export TEST_REGRESSION_FAIL; runp 1 'FAIL fast-mode regression checks' --full)
+grep -qF 'stub regression failure' "$root/out" || bad 'regression failure output missing'
+if grep -qF 'prove-2: ALL MUTANTS CAUGHT' "$root/out"; then bad 'ignored regression failure'; fi
+[ ! -e "$stamp" ] || bad 'failed regression check wrote a pass stamp'
+echo docs >> README.md
+(TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
+[ ! -e "$stamp" ] || bad 'head-scope run wrote a pass stamp'
 reset
 
 # 4. Insufficient or unknown tmpfs space falls back to disk.
