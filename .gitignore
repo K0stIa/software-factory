@@ -6,6 +6,8 @@ secrets/
 *.log
 evidence/
 
-/bin/
+/bin/*
+!/bin/sf-publish
+!/bin/sf-questions
 /.noodle/
 .worktrees/
