@@ -25,13 +25,22 @@ if [ -n "$SF_PROVE_REAL_NPM" ] && [ -z "${SF_PROVE_NO_NPM_CACHE:-}" ]; then
   PATH="$prove_root/layers/2-agents/prove-cache:$PATH"
   export PATH
 fi
-# Scratch on tmpfs when available (override with SF_PROVE_TMPDIR).
+# Scratch on tmpfs when available and sufficiently free (override with SF_PROVE_TMPDIR).
 if [ -z "${SF_PROVE_TMPDIR:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
-  SF_PROVE_TMPDIR=/dev/shm
+  # Peak usage observed was 458 MB; use tmpfs only with at least 600 MiB free.
+  prove_shm_free=$(df -Pk /dev/shm 2>/dev/null | awk 'END { print $4 }')
+  case "$prove_shm_free" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$prove_shm_free" -ge 614400 ]; then SF_PROVE_TMPDIR=/dev/shm; fi ;;
+  esac
 fi
 prove_tmpdir="${SF_PROVE_TMPDIR:-/tmp}"
 tmp=$(mktemp -d "$prove_tmpdir/sf-prove-2.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+# dash does not run the EXIT trap when a fatal signal terminates the shell.
+trap 'rm -rf "$tmp"; exit 130' INT
+trap 'rm -rf "$tmp"; exit 143' TERM
+trap 'rm -rf "$tmp"; exit 129' HUP
 fail=0
 
 # Fast-mode stamp: fingerprint of the inputs of prove-2 (tracked and untracked files, HEAD).
@@ -42,25 +51,34 @@ prove_fingerprint() {
     git ls-files -co --exclude-standard -z 2>/dev/null | sort -z | xargs -0 -r sha256sum 2>/dev/null
   } | sha256sum | cut -d' ' -f1
 }
+# Record the inputs as they are before any test can change them.
+prove_initial_fingerprint=$(prove_fingerprint)
 if [ "$prove_mode" = fast ]; then
-  if [ -f "$prove_stamp_file" ] && [ "$(cat "$prove_stamp_file")" = "$(prove_fingerprint)" ]; then
+  if [ -f "$prove_stamp_file" ] && [ "$(cat "$prove_stamp_file")" = "$prove_initial_fingerprint" ]; then
     echo "prove-2 fast: inputs unchanged since the last passing full run; nothing to re-prove"
     echo "prove-2 fast: PASS cached (not a final verification; run full mode for Dn)"
     exit 0
   fi
   echo "prove-2 fast: inputs changed since the last passing full run"
 fi
+# Any actual run invalidates the previous pass; only a successful full run restores it.
+rm -f "$prove_stamp_file" || { echo "prove-2: FAIL cannot remove previous pass stamp"; exit 1; }
+
 # Fast mode scope: compare against the merge base with origin/main (plus uncommitted files).
 prove_changed=""
 if [ "$prove_mode" = fast ]; then
   mb=$(git merge-base HEAD origin/main 2>/dev/null || true)
-  prove_changed=$( { [ -n "$mb" ] && git diff --name-only "$mb"; git ls-files -mo --exclude-standard; } 2>/dev/null | sort -u)
-  if [ -n "$prove_changed" ] && ! printf '%s\n' "$prove_changed" | grep -qvE '^(docs/|README\.md$|AGENTS\.md$|layers/(0-base|1-intent|3-signals|7-math)/)'; then
-    prove_scope=head
-  elif [ -n "$prove_changed" ] && ! printf '%s\n' "$prove_changed" | grep -qE '^(noodle/|bin/)'; then
-    prove_scope=layer2
-  else
-    prove_scope=all
+  prove_scope=all
+  # Without a merge base, committed changes are unknown: run everything.
+  if [ -n "$mb" ] &&
+     prove_base_changed=$(git diff --no-renames --name-only "$mb" 2>/dev/null) &&
+     prove_local_changed=$(git ls-files -mo --exclude-standard 2>/dev/null); then
+    prove_changed=$(printf '%s\n%s\n' "$prove_base_changed" "$prove_local_changed" | sed '/^$/d' | sort -u)
+    if [ -n "$prove_changed" ] && ! printf '%s\n' "$prove_changed" | grep -qvE '^(docs/|README\.md$|AGENTS\.md$|layers/(0-base|1-intent|3-signals|7-math)/)'; then
+      prove_scope=head
+    elif [ -n "$prove_changed" ] && ! printf '%s\n' "$prove_changed" | grep -qE '^(noodle/|bin/)'; then
+      prove_scope=layer2
+    fi
   fi
   echo "prove-2 fast: scope=$prove_scope"
 else
@@ -414,14 +432,10 @@ node --input-type=module -e '
 ' "$lr" || { echo "  SURVIVED mutant lander-bisect"; fail=1; }
 
 
+# Fast layer2 scope skips only the noodle-core checks; all layer-2 checks still run.
 if [ "$prove_scope" = layer2 ]; then
-  if [ "$fail" -eq 0 ]; then
-    echo "prove-2 fast: LAYER2 CHECKS PASSED (noodle/ unchanged, noodle-core mutants skipped; use full mode for final verification)"
-    exit 0
-  fi
-  echo "prove-2: FAIL"; exit 1
-fi
-
+  echo "prove-2 fast: skipping noodle-core checks (noodle/ and bin/ unchanged)"
+else
 echo "--- Mutant (noodle-core): host process runtime refused (fail-closed) ---"
 GO_BIN="${HOME}/.local/go/bin/go"
 [ -x "$GO_BIN" ] || GO_BIN="go"
@@ -526,6 +540,8 @@ if [ -f "$mt/repo/landed.txt" ] && [ ! -e "$mt/repo/.worktrees/target-ok" ]; the
   echo "  PASS merge into explicit target branch: landed.txt present, worktree removed"
 else
   echo "  FAIL merge into explicit target branch"; tail -n 15 "$mt/log" | sed 's/^/    /'; fail=1
+fi
+
 fi
 
 echo "--- Check: failed gate preserves detailed output for worker retries ---"
@@ -634,11 +650,21 @@ fi
 echo "--- Check: optional parallel worker forks (deterministic fixtures) ---"
 node layers/2-agents/prove-forks.mjs || fail=1
 
+# Isolated regression checks for fast mode; silent on success to preserve full-mode output.
+if ! sh "$prove_root/layers/2-agents/prove-fast.sh" "$tmp" > "$tmp/prove-fast.log" 2>&1; then
+  cat "$tmp/prove-fast.log"
+  echo "  FAIL fast-mode regression checks"; fail=1
+fi
+
+# Final result of prove-2
 if [ "$fail" -eq 0 ]; then
-  if [ "$prove_scope" = all ]; then prove_fingerprint > "$prove_stamp_file" 2>/dev/null || true; fi
-  echo "prove-2: ALL MUTANTS CAUGHT"
+  if [ "$prove_mode" = full ]; then printf '%s\n' "$prove_initial_fingerprint" > "$prove_stamp_file" 2>/dev/null || true; fi
+  if [ "$prove_scope" = layer2 ]; then
+    echo "prove-2 fast: LAYER2 CHECKS PASSED (noodle/ unchanged, noodle-core mutants skipped; use full mode for final verification)"
+  else
+    echo "prove-2: ALL MUTANTS CAUGHT"
+  fi
 else
   rm -f "$prove_stamp_file"
   echo "prove-2: FAIL"; exit 1
 fi
-
