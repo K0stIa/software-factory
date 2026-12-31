@@ -180,6 +180,7 @@ export function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId, extra
   const r = spawnSync("podman", [
     "run", "--rm", "--name", name, "--network", "sf",
     "--userns", "keep-id", "--user", "1000:1000",
+    "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
     ...envFlags,
     ...mounts,
     "-w", "/work",
