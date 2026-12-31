@@ -21,7 +21,7 @@ make_repo() {
 }
 
 # Markers are built at runtime, so they never appear in the command text.
-# Run 1 fails: stdout marker, stderr marker, a fake token after an escaped newline
+# Run 1 fails: stdout marker, stderr marker, a fake token after a unicode-escaped newline
 # inside JSON, >2400 chars of output. Run 2 passes.
 run_case() {
   factory="$1"
@@ -30,7 +30,7 @@ run_case() {
   out="$case_dir/out"
   make_repo "$repo"
   node "$factory/layers/2-agents/noodle-gate.mjs" --repo "$repo" --worktree "$repo" --ticket t-log --out "$out" \
-    --verify 'printf "OUT_%s\n" MARKER_ONE; printf "ERR_%s\n" MARKER_ONE >&2; printf "{\"text\":\"line\\n%s\"}\n" "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; i=0; while [ $i -lt 400 ]; do echo "padding line $i 0123456789 0123456789 0123456789"; i=$((i+1)); done; echo "TAIL_%s" | sed "s/%s/MARKER_END/"; exit 3' > "$case_dir/run1.log" 2>&1
+    --verify 'printf "OUT_%s\n" MARKER_ONE; printf "ERR_%s\n" MARKER_ONE >&2; printf "{\"text\":\"line\\\\u000a%s\"}\n" "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; i=0; while [ $i -lt 400 ]; do echo "padding line $i 0123456789 0123456789 0123456789"; i=$((i+1)); done; echo "TAIL_%s" | sed "s/%s/MARKER_END/"; exit 3' > "$case_dir/run1.log" 2>&1
   node "$factory/layers/2-agents/noodle-gate.mjs" --repo "$repo" --worktree "$repo" --ticket t-log --out "$out" \
     --verify 'printf "OUT_%s\n" MARKER_TWO' > "$case_dir/run2.log" 2>&1
 }
@@ -49,6 +49,8 @@ check_logs() {
   grep -q "padding line 5 " "$a1" || { echo "output beyond tail truncated"; return 1; }
   grep -q "OUT_MARKER_TWO" "$a2" || { echo "attempt-2 stdout marker missing"; return 1; }
   if grep -q "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "$a1"; then echo "secret not redacted"; return 1; fi
+  grep -q 'line' "$a1" || { echo "JSON line missing from attempt log"; return 1; }
+  node -e 'const fs=require("fs");const l=fs.readFileSync(process.argv[1],"utf8").split("\n").find((x)=>x.startsWith("{"));const v=JSON.parse(l).text;process.exit(v.includes("\n[REDACTED]")?0:1)' "$a1" || { echo "JSON line not decoded and redacted"; return 1; }
   if ls "$t/attempt-1" | grep -q "AAAAAAAA"; then echo "secret in file name"; return 1; fi
   return 0
 }
@@ -123,5 +125,23 @@ elif grep -q "secret not redacted" "$tmp/raw-mut.log"; then
   echo "  CAUGHT mutant codex-raw-text-redaction: token after escaped newline survived plain text redaction"
 else
   echo "  SURVIVED mutant codex-raw-text-redaction: mutant failed without the expected assertion"; sed 's/^/    /' "$tmp/raw-mut.log"; fail=1
+fi
+
+make_mutant mut-plainredact
+mp="$tmp/mut-plainredact/layers/2-agents/noodle-gate.mjs"
+python3 - "$mp" << 'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "fs.writeFileSync(path.join(dir, gateStepFileName(g, i)), redactDeep("
+assert old in s
+s = s.replace(old, "fs.writeFileSync(path.join(dir, gateStepFileName(g, i)), redactSecrets(")
+open(p, "w").write(s)
+PYEOF
+run_case "$tmp/mut-plainredact" "$tmp/mut3"
+if check_logs "$tmp/mut3" >/dev/null; then
+  echo "  SURVIVED mutant gate-log-plain-redaction: checks pass with plain redaction"; fail=1
+else
+  echo "  CAUGHT mutant gate-log-plain-redaction: $(check_logs "$tmp/mut3")"
 fi
 exit $fail

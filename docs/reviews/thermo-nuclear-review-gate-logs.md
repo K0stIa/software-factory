@@ -17,3 +17,10 @@ prove-gate-logs.sh: failing gate then passing gate; checks attempt-1 and attempt
 
 - No gate behavior, retry count, or threshold changes. Logging only.
 - Generic across tickets and repos.
+
+## Review round 2 fixes
+
+- Acceptance commands run through checkAcceptance's runCommand, whose reasons are cut to 200 chars. Each acceptance command run is now written as its own step log ("acceptance: <cmd>") in the same attempt dir.
+- Text redaction missed a token right after an escaped \n, \r or \t when the line was not valid JSON (prefixed, nested, pretty or truncated JSON). The boundary now also accepts a preceding backslash-n/r/t escape, in noodle-gate.mjs and cmd_dispatch.go. JSON-aware redaction still covers unicode escapes such as \u000a, which text redaction cannot see.
+- The proof's JSON fixture previously contained a real newline, so it did not exercise JSON redaction. The fixture now contains a literal \u000a escape, the proof asserts the saved JSON line was decoded and redacted, and mutant gate-log-plain-redaction (redactDeep replaced by redactSecrets) is CAUGHT. The Go test fixture now uses \u000a as well, so mutant codex-raw-text-redaction is CAUGHT.
+- Still not covered, unchanged: output above the 10 MiB spawnSync maxBuffer is cut; reviewer stderr on exit 0 is not part of the review file; merge-gate logs are written elsewhere.

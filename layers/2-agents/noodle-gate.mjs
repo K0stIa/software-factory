@@ -61,8 +61,8 @@ function tailOutput(text, maxChars = 2400) {
 
 function redactSecrets(text) {
   return String(text || "")
-    .replace(/\b\d{8,11}:[A-Za-z0-9_-]{30,50}\b/g, "[REDACTED]")
-    .replace(/\b(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9_-]{20,})\b/g, "[REDACTED]")
+    .replace(/(?:\b|(?<=\\[nrt]))\d{8,11}:[A-Za-z0-9_-]{30,50}\b/g, "[REDACTED]")
+    .replace(/(?:\b|(?<=\\[nrt]))(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9_-]{20,})\b/g, "[REDACTED]")
     .replace(/(Authorization:\s*Bearer\s+)[^\s"']+/gi, "$1[REDACTED]");
 }
 
@@ -536,7 +536,12 @@ export async function runGates(opts) {
     let accIdx = 0;
     const acc = checkAcceptance(worktreeRoot, items, {
       timeoutMs: gateTimeoutMs,
-      runCommand: (cmd, timeoutMs) => runGateContainer(worktreeRoot, outRoot, cmd, "acc" + (++accIdx), opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs }),
+      runCommand: (cmd, timeoutMs) => {
+        const accRun = runGateContainer(worktreeRoot, outRoot, cmd, "acc" + (++accIdx), opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs });
+        loggedResults.push(accRun);
+        writeGateStepLog(attemptDir, { ...accRun, cmd: "acceptance: " + cmd }, loggedResults.length - 1);
+        return accRun;
+      },
     });
     const accItems = Array.isArray(acc) ? acc : [];
     const accMissing = accItems.filter((r) => !r.ok);

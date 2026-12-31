@@ -226,7 +226,7 @@ var rawSecretPatterns = []struct {
 	re   *regexp.Regexp
 	repl string
 }{
-	{regexp.MustCompile(`\b\d{8,11}:[A-Za-z0-9_-]{30,50}\b`), "[REDACTED]"},
-	{regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9_-]{20,})\b`), "[REDACTED]"},
+	{regexp.MustCompile(`(^|[^A-Za-z0-9_\\]|\\[nrt])\d{8,11}:[A-Za-z0-9_-]{30,50}\b`), "${1}[REDACTED]"},
+	{regexp.MustCompile(`(^|[^A-Za-z0-9_\\]|\\[nrt])(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9_-]{20,})\b`), "${1}[REDACTED]"},
 	{regexp.MustCompile(`(?i)(Authorization:\s*Bearer\s+)[^\s"']+`), "${1}[REDACTED]"},
 }
