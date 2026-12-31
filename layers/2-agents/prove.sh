@@ -584,6 +584,82 @@ else
   echo "  SURVIVED mutant unknown-provider exit=$code"; fail=1
 fi
 
+
+echo "--- Mutant (PR #7): gate timeout enforced when verify command exceeds --gate-timeout-ms ---"
+tm="$tmp/gate-timeout"
+mkdir -p "$tm/repo"
+out=$(node layers/2-agents/noodle-gate.mjs --repo "$tm/repo" --worktree "$tm/repo" --ticket t-timeout --out "$tm/out" --gate-timeout-ms 1500 --verify "sleep 10" 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "GATE TIMED OUT"; then
+  echo "  CAUGHT mutant gate-timeout exit=$code: $(echo "$out" | grep -F "GATE TIMED OUT" | head -n 1)"
+else
+  echo "  SURVIVED mutant gate-timeout exit=$code"; echo "$out" | sed "s/^/    /"; fail=1
+fi
+
+echo "--- Mutant (PR #7): acceptance command check passes on exit 0 and fails on exit 1 ---"
+ac="$tmp/acc-cmd"
+mkdir -p "$ac/repo"
+printf '{"items":[{"id":"cmd-ok","type":"command","run":"exit 0","expect":"exit 0"}]}\n' > "$ac/pass.json"
+printf '{"items":[{"id":"cmd-bad","type":"command","run":"exit 1","expect":"exit 0"}]}\n' > "$ac/fail.json"
+out_ok=$(node layers/2-agents/acceptance.mjs --repo "$ac/repo" --checklist "$ac/pass.json" 2>&1); code_ok=$?
+out_bad=$(node layers/2-agents/acceptance.mjs --repo "$ac/repo" --checklist "$ac/fail.json" 2>&1); code_bad=$?
+if [ "$code_ok" -eq 0 ] && [ "$code_bad" -ne 0 ] && echo "$out_bad" | grep -qF "FAIL cmd-bad [command]"; then
+  echo "  CAUGHT mutant acceptance-command: pass=0 fail=$code_bad"
+else
+  echo "  SURVIVED mutant acceptance-command ok=$code_ok bad=$code_bad"; echo "$out_ok"; echo "$out_bad"; fail=1
+fi
+
+echo "--- Mutant (PR #7): sf-publish refuses --force, --merge, main, and base branch; dry-run works ---"
+sp="$tmp/sf-pub"
+mkdir -p "$sp/repo"
+git -C "$sp/repo" init -q -b feature-base
+git -C "$sp/repo" config user.email test@example.com && git -C "$sp/repo" config user.name test
+echo a > "$sp/repo/a.txt" && git -C "$sp/repo" add a.txt && git -C "$sp/repo" commit -q -m init
+git -C "$sp/repo" checkout -q -b sf/001-fix
+echo b > "$sp/repo/b.txt" && git -C "$sp/repo" add b.txt && git -C "$sp/repo" commit -q -m fix
+echo "PASS  types  1s  ok" > "$sp/verify.txt"
+pub_ok=1
+./bin/sf-publish --repo "$sp/repo" --branch sf/001-fix --base feature-base --title "t" --force --dry-run >/dev/null 2>&1 && pub_ok=0
+./bin/sf-publish --repo "$sp/repo" --branch sf/001-fix --base feature-base --title "t" --merge --dry-run >/dev/null 2>&1 && pub_ok=0
+./bin/sf-publish --repo "$sp/repo" --branch main --base feature-base --title "t" --dry-run >/dev/null 2>&1 && pub_ok=0
+./bin/sf-publish --repo "$sp/repo" --branch feature-base --base feature-base --title "t" --dry-run >/dev/null 2>&1 && pub_ok=0
+dry=$(./bin/sf-publish --repo "$sp/repo" --branch sf/001-fix --base feature-base --title "fix(x): test" --verify-table "$sp/verify.txt" --dry-run 2>&1); dcode=$?
+if [ "$pub_ok" -eq 1 ] && [ "$dcode" -eq 0 ] && echo "$dry" | grep -qF "DRY-RUN PUSH:" && echo "$dry" | grep -qF "PASS  types"; then
+  echo "  CAUGHT mutant sf-publish: refused force/merge/main/base and dry-run succeeded"
+else
+  echo "  SURVIVED mutant sf-publish pub_ok=$pub_ok dcode=$dcode"; echo "$dry" | sed "s/^/    /"; fail=1
+fi
+
+echo "--- Mutant (PR #7): --resume skips completed tickets in queue-state.json & sf-questions lists pending ---"
+rs="$tmp/resume-test"
+mkdir -p "$rs/repo" "$rs/q" "$rs/out/parked/003-stuck"
+printf '{"id":"001-done","outcome":"a","constraints":["c"],"verify":["echo RAN-001 && exit 1"],"budgetUsd":0.1}\n' > "$rs/q/001-done.json"
+printf '{"id":"002-next","outcome":"b","constraints":["c"],"verify":["true"],"budgetUsd":0.1}\n' > "$rs/q/002-next.json"
+printf '{"completed":["001-done"]}\n' > "$rs/out/queue-state.json"
+printf '# Questions\n- Keep full consent text or shorten?\n' > "$rs/out/questions.md"
+printf '# Parked\nreason: need_owner_answer\nWaiting on consent wording.\n' > "$rs/out/parked/003-stuck/NOTES.md"
+out=$(node layers/2-agents/noodle-run.mjs --queue "$rs/q" --repo "$rs/repo" --out "$rs/out" --resume --mode check 2>&1); code=$?
+qout=$(./bin/sf-questions --out "$rs/out" --json 2>&1); qcode=$?
+if [ "$code" -eq 0 ] && echo "$out" | grep -qF "RESUME: skipping already-completed tickets: 001-done" && ! echo "$out" | grep -qF "RAN-001" && [ "$qcode" -eq 0 ] && echo "$qout" | grep -qF "Keep full consent text" && echo "$qout" | grep -qF "003-stuck"; then
+  echo "  CAUGHT mutant resume-and-questions: 001-done skipped, 002-next ran, sf-questions listed both sources"
+else
+  echo "  SURVIVED mutant resume-and-questions code=$code qcode=$qcode"; echo "$out" | sed "s/^/    /"; echo "$qout" | sed "s/^/    /"; fail=1
+fi
+
+echo "--- Mutant (PR #7): multi-pass blind review catches a single failing pass among 4 passes ---"
+mp="$tmp/multipass"
+mkdir -p "$mp/repo" "$mp/pass-dir" "$mp/fail-dir"
+for p in bugs-privacy structure comments adversary; do
+  printf "PASS\n" > "$mp/pass-dir/$p.txt"
+  printf "PASS\n" > "$mp/fail-dir/$p.txt"
+done
+printf "FAIL\n- adversary proved crash on empty input\n" > "$mp/fail-dir/adversary.txt"
+out_p=$(node layers/2-agents/noodle-gate.mjs --repo "$mp/repo" --worktree "$mp/repo" --ticket t-mp-ok --out "$mp/out-ok" --verify "true" --review-passes handoff --review-file "$mp/pass-dir" 2>&1); cp_ok=$?
+out_f=$(node layers/2-agents/noodle-gate.mjs --repo "$mp/repo" --worktree "$mp/repo" --ticket t-mp-fail --out "$mp/out-fail" --verify "true" --review-passes handoff --review-file "$mp/fail-dir" 2>&1); cp_fail=$?
+if [ "$cp_ok" -eq 0 ] && [ "$cp_fail" -ne 0 ] && echo "$out_f" | grep -qF "blind-review (adversary): adversary proved crash"; then
+  echo "  CAUGHT mutant multi-pass-review: 4/4 PASS passed, 3/4 PASS + adversary FAIL blocked"
+else
+  echo "  SURVIVED mutant multi-pass-review ok=$cp_ok fail=$cp_fail"; echo "$out_p" | sed "s/^/    /"; echo "$out_f" | sed "s/^/    /"; fail=1
+fi
 echo "--- Check: optional parallel worker forks (deterministic fixtures) ---"
 node layers/2-agents/prove-forks.mjs || fail=1
 
