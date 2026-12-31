@@ -1,0 +1,150 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/poteto/noodle/dispatcher"
+	"github.com/spf13/cobra"
+)
+
+// newDispatchCmd runs one agent session through PodmanDispatcher, the single
+// owner of container isolation, read-only lead mounts and the atomic ledger
+// reservation before spawn. The factory driver calls this instead of podman.
+func newDispatchCmd(_ *App) *cobra.Command {
+	var role, provider, model, worktreePath, prompt, promptFile, name, runtimeDir string
+	var budget float64
+	cmd := &cobra.Command{
+		Use:   "dispatch",
+		Short: "Run one agent session in rootless Podman via PodmanDispatcher",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if promptFile != "" {
+				b, err := os.ReadFile(promptFile)
+				if err != nil {
+					return err
+				}
+				prompt = string(b)
+			}
+			if strings.TrimSpace(prompt) == "" {
+				return fmt.Errorf("--prompt or --prompt-file is required")
+			}
+			if strings.TrimSpace(worktreePath) == "" {
+				return fmt.Errorf("--worktree is required")
+			}
+			abs, err := filepath.Abs(worktreePath)
+			if err != nil {
+				return err
+			}
+			tmpRuntime := false
+			if runtimeDir == "" {
+				runtimeDir, err = os.MkdirTemp("", "sf-noodle-dispatch-")
+				if err != nil {
+					return err
+				}
+				tmpRuntime = true
+			}
+			taskKey := "execute"
+			if role == "lead" {
+				taskKey = "lead"
+			} else if role != "worker" {
+				return fmt.Errorf("--role must be lead or worker, got %q", role)
+			}
+			if name == "" {
+				name = role
+			}
+			d := dispatcher.NewPodmanDispatcher(dispatcher.PodmanDispatcherConfig{ProjectDir: abs, RuntimeDir: runtimeDir})
+			// Node sends SIGTERM on timeout; cancel the session so the dispatcher
+			// removes the container, deletes staged auth and settles the ledger.
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			sess, err := d.Dispatch(ctx, dispatcher.DispatchRequest{
+				Name:         name,
+				Prompt:       prompt,
+				Provider:     provider,
+				Model:        model,
+				WorktreePath: abs,
+				BudgetCap:    budget,
+				TaskKey:      taskKey,
+				Runtime:      "podman",
+			})
+			if err != nil {
+				return err
+			}
+			<-sess.Done()
+			raw, _ := os.ReadFile(filepath.Join(runtimeDir, "sessions", sess.ID(), "raw.ndjson"))
+			if tmpRuntime {
+				defer os.RemoveAll(runtimeDir)
+			}
+			fmt.Fprint(cmd.OutOrStdout(), extractAgentText(string(raw)))
+			out := sess.Outcome()
+			if out.ExitCode != 0 {
+				return fmt.Errorf("agent session failed (exit %d): %s", out.ExitCode, out.Reason)
+			}
+			if string(out.Status) == "failed" {
+				return fmt.Errorf("agent session failed: %s", out.Reason)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&role, "role", "worker", "lead (read-only mount) or worker")
+	cmd.Flags().StringVar(&provider, "provider", "claude", "claude, codex or grok")
+	cmd.Flags().StringVar(&model, "model", "claude-haiku-5-5", "model name")
+	cmd.Flags().StringVar(&worktreePath, "worktree", "", "directory mounted at /work")
+	cmd.Flags().StringVar(&prompt, "prompt", "", "prompt text")
+	cmd.Flags().StringVar(&promptFile, "prompt-file", "", "file with the prompt text")
+	cmd.Flags().StringVar(&name, "name", "", "session name (ticket id)")
+	cmd.Flags().StringVar(&runtimeDir, "runtime-dir", "", "directory for session logs (default: temp)")
+	cmd.Flags().Float64Var(&budget, "budget-usd", 0, "ticket budget cap reserved before spawn")
+	return cmd
+}
+
+// extractAgentText returns the final assistant text from Claude stream-json
+// output; for other providers it returns the raw output unchanged.
+func extractAgentText(raw string) string {
+	sawJSON := false
+	result := ""
+	var texts []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var obj struct {
+			Type    string `json:"type"`
+			Result  string `json:"result"`
+			Message struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(line), &obj) != nil || obj.Type == "" {
+			continue
+		}
+		sawJSON = true
+		if obj.Type == "result" {
+			result = obj.Result
+		}
+		if obj.Type == "assistant" {
+			for _, c := range obj.Message.Content {
+				if c.Type == "text" {
+					texts = append(texts, c.Text)
+				}
+			}
+		}
+	}
+	if !sawJSON {
+		return raw
+	}
+	if result == "" {
+		result = strings.Join(texts, "\n")
+	}
+	return result + "\n"
+}

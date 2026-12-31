@@ -278,15 +278,34 @@ if (import.meta.url === "file://" + process.argv[1]) {
   let estUsd = 0;
   let doCheck = false;
   let doReserve = false;
+  let doRecord = false;
+  let reservationId = null;
+  let ticket = null;
+  let cli = "unknown";
+  let model = "default";
+  let role = "worker";
+  let exitCode = 0;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--ledger") ledgerPath = args[++i];
     else if (args[i] === "--budget-usd") budgetOverride = Number(args[++i]);
     else if (args[i] === "--est-usd") estUsd = Number(args[++i]);
     else if (args[i] === "--check" || args[i] === "check") doCheck = true;
     else if (args[i] === "--reserve") doReserve = true;
+    else if (args[i] === "--record") doRecord = true;
+    else if (args[i] === "--reservation-id") reservationId = args[++i];
+    else if (args[i] === "--ticket") ticket = args[++i];
+    else if (args[i] === "--cli") cli = args[++i];
+    else if (args[i] === "--model") model = args[++i];
+    else if (args[i] === "--role") role = args[++i];
+    else if (args[i] === "--exit-code") exitCode = Number(args[++i]) || 0;
+  }
+  if (doRecord) {
+    const row = recordRun({ cli, model, role, ticket, estUsd, exitCode }, ledgerPath, reservationId);
+    console.log(JSON.stringify({ ok: true, row }));
+    process.exit(0);
   }
   const res = doReserve
-    ? reserveBudget(ledgerPath, { estUsd: estUsd > 0 ? estUsd : 0.05, budgetUsd: budgetOverride })
+    ? reserveBudget(ledgerPath, { estUsd: estUsd > 0 ? estUsd : 0.05, budgetUsd: budgetOverride, ticket, cli, model })
     : checkBudget(ledgerPath, budgetOverride, estUsd);
   console.log(JSON.stringify(res));
   if ((doCheck || doReserve) && !res.ok) process.exit(2);

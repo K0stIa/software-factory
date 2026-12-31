@@ -36,6 +36,22 @@ Without `--queue` or `--ticket`, a live run (`--mode run`) starts with the lead 
 - **Morning digest (`digest.mjs`)**: auto-generated at queue end as `morning-digest.md` (<=25 lines, ready items sorted largest diff first, per-ticket cost in cents, parked decisions) and `morning-digest.json`.
 - **Lander batch-of-3 bisect (`lander.mjs`)**: single-writer batch verifier that tests up to 3 verified branches together and binary-splits on red so only the broken branch is sent back while good branches land.
 
+## Noodle core driver (noodle-run.mjs)
+
+`noodle-run.mjs` is the Layer 2 driver on the vendored noodle core. It has one orchestration path:
+
+- Every agent session (read-only lead brief, plan lead, acceptance lead, worker) runs through `bin/noodle dispatch`, which calls `PodmanDispatcher`. That dispatcher owns rootless Podman isolation, the read-only lead mount and the atomic ledger reservation before spawn. The driver never starts an agent container itself; its only direct `podman run` is the read-only lead probe.
+- Every `bin/noodle worktree merge` runs the deterministic pre-merge gate (`noodle-gate.mjs`, or `SF_GATE_CMD`) before merging. A failing gate, a missing gate script or a missing worktree blocks the merge.
+- One run per out-dir: `<out>/.orchestrate.lock` refuses a second concurrent orchestrator and is released at exit. A lock left by a dead pid is reclaimed.
+- Unknown flags exit non-zero with `Unknown argument: <flag>`.
+
+Restored `orchestrate.mjs` behavior:
+
+- `--plan` (without `--plan-file`) makes the read-only lead write the ticket DAG from SPEC; the validator checks it, with at most `--plan-rounds` replans (default 2), then `PLAN REFUSED`. `--plan-file <json>` validates a file. `--plan-dir <dir>` also writes tickets into the repo, committed with `--commit`. `--resume` reuses `<out>/plan.json`. A live run (`--mode run|demo`) without `--queue` or `--ticket` plans first.
+- `--acceptance` after a queue checks the repo against the checklist (`--acceptance-checklist`, or derived by the lead from SPEC). With `--apply` (or a live mode) and failed items, up to `--acceptance-rounds` follow-up tickets (`followup-acceptance-<n>.json`, default 2 rounds) are dispatched.
+- The lead brief: on live runs the read-only lead writes a worker brief that goes into the worker prompt.
+- `--retries <N>`: a live ticket that fails gates is retried up to N more times with the failure in the prompt; it stops early when the same gate fails with the same output.
+- `--apply --branch-prefix night/` commits each verified live ticket to its own branch `night/<id>` and leaves the base branch untouched.
 ## Optional best-of-N forks
 
 Forks are off by default: each ticket runs one worker (`--forks 1`). To try three alternatives for a hard ticket:

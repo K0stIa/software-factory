@@ -2,14 +2,32 @@
   "$schema": "node_modules/knip/schema.json",
   "workspaces": {
     ".": {
-      "entry": ["layers/**/*.{mjs,cjs}"],
-      "project": ["layers/**/*.{mjs,cjs}"]
+      "entry": [
+        "layers/**/*.{mjs,cjs}"
+      ],
+      "project": [
+        "layers/**/*.{mjs,cjs}"
+      ]
     },
     "app": {
-      "entry": ["src/main.tsx", "vite.config.ts"],
-      "project": ["src/**/*.{ts,tsx}", "vite.config.ts"]
+      "entry": [
+        "src/main.tsx",
+        "vite.config.ts"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx}",
+        "vite.config.ts"
+      ]
     }
   },
   "ignoreDependencies": [],
-  "ignoreBinaries": ["podman", "diff", "bombadil", "lean"]
+  "ignoreBinaries": [
+    "podman",
+    "diff",
+    "bombadil",
+    "lean"
+  ],
+  "ignore": [
+    "noodle/**"
+  ]
 }
