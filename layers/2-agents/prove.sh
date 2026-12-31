@@ -671,6 +671,7 @@ for (const text of [rp, buildBlindReviewPrompt({ id: "t-beh", outcome: "Allow ca
 }
 assert.match(runSrc, /GATE \[FAIL\] empty-diff " \+ f\.id/);
 console.log("  PASS behavior-change test contract and ticketOutcome forwarding to blind review");
+assert.match(runSrc, /codex: \{ lead: "gpt-6\.2-sol", worker: "gpt-6\.2-sol"/);
 NODE
 then :
 else
