@@ -42,7 +42,10 @@ const fake = [
   "  const cost = role === 'worker' ? 0.6 : 0.1;",
   "  fs.appendFileSync(ledger, JSON.stringify({ ts: new Date().toISOString(), cli: 'fake', model: 'fake', role, ticket: name, tokens: 1, estUsd: cost, exitCode: 0 }) + '\\n');",
   "  if (role === 'worker') fs.writeFileSync(path.join(worktree, 'changed.txt'), String(Date.now()) + '\\n');",
-  "  process.stdout.write('fake dispatch ' + name + '\\n');",
+  "  const bIdx = args.indexOf('--budget-usd');",
+  "  const reqBudget = bIdx >= 0 ? Number(args[bIdx + 1]) : null;",
+  "  fs.appendFileSync(ledger + '.budgets', JSON.stringify({ name, role, reqBudget }) + '\\n');",
+  "  process.stdout.write(name.includes('-review-') ? JSON.stringify({ findings: [] }) + '\\n' : 'fake dispatch ' + name + '\\n');",
   "  process.exit(0);",
   "}",
   "process.stderr.write('fake noodle: unknown ' + args.join(' '));",
@@ -166,6 +169,42 @@ try {
   assert.equal(mutLedger.spendForTicket(scopeLedger, "followup-acceptance-1"), 4.5, "mutant without run scoping must count earlier spend");
   console.log("  CAUGHT mutant cross-run-ticket-spend: without run scoping, earlier spend $4.10 is counted again");
   fs.rmSync(scopeDir, { recursive: true, force: true });
+
+  // Live review pass must request up to $2 (bounded by remaining budget), not a hardcoded $0.50 cap
+  // that aborts opus/adversary reviews mid-pass.
+  const revDir = path.join(tmp, "rev-budget");
+  const revRepo = path.join(revDir, "repo");
+  const revOut = path.join(revDir, "out");
+  makeRepo(revRepo);
+  fs.writeFileSync(path.join(revRepo, "a.txt"), "changed\n");
+  const runGateReview = (factoryDir, outSub) => {
+    const l = path.join(revDir, outSub + ".jsonl");
+    const env = { ...process.env };
+    delete env.SF_BUDGET_USD;
+    const r = spawnSync("node", [
+      path.join(factoryDir, "layers", "2-agents", "noodle-gate.mjs"),
+      "--repo", revRepo, "--worktree", revRepo, "--ticket", "t-rev",
+      "--out", path.join(revOut, outSub), "--verify", "true",
+      "--review", "--ledger", l,
+    ], { encoding: "utf8", timeout: 120000, env });
+    const budgets = fs.readFileSync(l + ".budgets", "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    return { code: r.status, text: (r.stdout || "") + (r.stderr || ""), budgets };
+  };
+  const revOk = runGateReview(fixed, "ok");
+  assert.equal(revOk.code, 0, "gate with fake reviewer must pass:\n" + revOk.text);
+  assert.ok(revOk.budgets.length > 0 && revOk.budgets[0].reqBudget >= 2, "review pass must request >= $2 when budget allows, got " + JSON.stringify(revOk.budgets));
+  console.log("  PASS review pass budget cap: requested $" + revOk.budgets[0].reqBudget.toFixed(2) + " (>= $2.00)");
+
+  const revMut = path.join(tmp, "rev-mut");
+  copyFactory(revMut);
+  const gatePath = path.join(revMut, "layers", "2-agents", "noodle-gate.mjs");
+  const gateSrc = fs.readFileSync(gatePath, "utf8");
+  const gateMut = gateSrc.replace("const DEFAULT_REVIEW_PASS_BUDGET_USD = 2;", "const DEFAULT_REVIEW_PASS_BUDGET_USD = 0.5;");
+  assert.notEqual(gateMut, gateSrc, "review budget mutant must apply");
+  fs.writeFileSync(gatePath, gateMut);
+  const revBad = runGateReview(revMut, "mut");
+  assert.ok(revBad.budgets[0].reqBudget < 1, "mutant must revert review cap below $1, got " + JSON.stringify(revBad.budgets));
+  console.log("  CAUGHT mutant review-pass-budget-cap: without raising the cap, review pass only requests $" + revBad.budgets[0].reqBudget.toFixed(2));
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

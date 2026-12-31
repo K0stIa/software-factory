@@ -113,7 +113,9 @@ const REVIEW_LEAD_MODELS = { claude: "claude-sonnet-5-5", codex: "gpt-6.2-sol", 
 // Live blind review goes through bin/noodle dispatch (role lead = read-only /work),
 // the same PodmanDispatcher path as every other agent: staged auth, ledger reservation,
 // provider-specific CLI. The reviewer never starts its own container.
-function dispatchBlindReview({ worktree, prompt, cli, model, ledger, name, budgetUsd = 0.5, runBudgetUsd = null }) {
+const DEFAULT_REVIEW_PASS_BUDGET_USD = 2;
+
+function dispatchBlindReview({ worktree, prompt, cli, model, ledger, name, budgetUsd = DEFAULT_REVIEW_PASS_BUDGET_USD, runBudgetUsd = null }) {
   const bin = path.join(FACTORY_DIR, "bin", "noodle");
   if (!fs.existsSync(bin)) return { status: 1, stdout: "", stderr: "bin/noodle missing at " + bin };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-review-prompt-"));
@@ -397,7 +399,7 @@ export async function runGates(opts) {
           runBudgetUsd: opts.runBudgetUsd ?? null,
           ticketId: opts.ticket,
           ticketBudgetUsd: opts.ticketBudgetUsd,
-          requestedUsd: 0.5,
+          requestedUsd: DEFAULT_REVIEW_PASS_BUDGET_USD,
         });
         if (!reviewBudget.ok) {
           console.error(reviewBudget.reason);
