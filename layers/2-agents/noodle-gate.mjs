@@ -182,7 +182,7 @@ export async function runGates(opts) {
       rev = { ok: parsed.verdict === "PASS", ...parsed };
     }
     gateResults.push({ cmd: "blind-review", ok: rev.ok, code: rev.ok ? 0 : 1, output: rev.ok ? "PASS" : rev.findings.join(" | ") });
-    console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review (" + (opts.reviewFile ? "fixture" : (opts.reviewCli || "claude")) + "): " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
+    console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review: " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
     if (!rev.ok) {
       allPass = false;
       lastFailure = "blind-review FAIL: " + rev.findings.join("; ");
