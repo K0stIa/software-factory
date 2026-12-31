@@ -95,7 +95,10 @@ function dispatchBlindReview({ worktree, prompt, cli, model, ledger, name }) {
 
 function computeDiff(repoRoot, worktreeRoot, baseSha = null) {
   if (baseSha) {
-    const gr = spawnSync("git", ["-C", worktreeRoot, "diff", baseSha, "HEAD"], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+    // --cached includes staged changes when the factory commit did not land, unlike baseSha..HEAD.
+    // Do not git add here: the driver already staged the worker's files, and adding again
+    // would pull untracked build output (dist/) into the review diff.
+    const gr = spawnSync("git", ["-C", worktreeRoot, "diff", "--cached", baseSha], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
     if (gr.status === 0) return gr.stdout || "";
   }
   const r = spawnSync("diff", [

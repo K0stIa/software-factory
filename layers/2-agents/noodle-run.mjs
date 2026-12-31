@@ -413,7 +413,7 @@ async function runOneTicket(ticket, opts) {
       spawnSync("git", ["-C", workDir, "add", "-A"], { encoding: "utf8" });
       const st = spawnSync("git", ["-C", workDir, "status", "--porcelain"], { encoding: "utf8" });
       if ((st.stdout || "").trim()) {
-        spawnSync("git", ["-C", workDir, "commit", "-m", "feat(noodle): apply ticket " + ticket.id], { encoding: "utf8" });
+        spawnSync("git", ["-C", workDir, "-c", "user.name=sf-factory", "-c", "user.email=sf-factory@localhost", "commit", "-m", "feat(noodle): apply ticket " + ticket.id], { encoding: "utf8" });
       } else if (wtBaseSha && spawnSync("git", ["-C", workDir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim() === wtBaseSha) {
         gateCode = 1;
         lastGateFailure = "Worker made no file changes in /work. Edit the target files directly without running git commands.";
