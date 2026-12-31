@@ -11,3 +11,5 @@ evidence/
 !/bin/sf-questions
 /.noodle/
 .worktrees/
+
+.verify/
