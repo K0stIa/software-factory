@@ -1,0 +1,10 @@
+{
+  "id": "cal-02-stale-comment",
+  "outcome": "Remove automatic retry loop from fetchUser",
+  "constraints": [
+    "No stale comments"
+  ],
+  "files": [
+    "src/user.js"
+  ]
+}

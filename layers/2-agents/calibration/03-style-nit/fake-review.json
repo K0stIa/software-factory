@@ -1,0 +1,11 @@
+{
+  "findings": [
+    {
+      "category": "style",
+      "severity": "low",
+      "file": "src/greet.js",
+      "line": 3,
+      "message": "Prefer template literal over string concatenation."
+    }
+  ]
+}

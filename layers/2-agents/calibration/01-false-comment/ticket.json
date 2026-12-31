@@ -1,0 +1,10 @@
+{
+  "id": "cal-01-false-comment",
+  "outcome": "Raise clamp upper bound to 1000",
+  "constraints": [
+    "Keep comments accurate"
+  ],
+  "files": [
+    "src/clamp.js"
+  ]
+}

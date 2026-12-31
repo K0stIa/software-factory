@@ -1,0 +1,10 @@
+{
+  "id": "cal-04-changed-route-caller",
+  "outcome": "Require deletionCount in POST /api/v1/consent",
+  "constraints": [
+    "Only edit server route files"
+  ],
+  "files": [
+    "server/routes/consent.js"
+  ]
+}

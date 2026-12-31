@@ -1,0 +1,11 @@
+{
+  "findings": [
+    {
+      "category": "false",
+      "severity": "medium",
+      "file": "src/clamp.js",
+      "line": 1,
+      "message": "Comment says 'Caps value at 100' but code now caps at 1000."
+    }
+  ]
+}
