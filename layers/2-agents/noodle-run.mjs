@@ -657,6 +657,8 @@ async function runForkedTicket(ticket, opts, count) {
         ];
         if (Array.isArray(ticket.files) && ticket.files.length > 0) promptParts.push("Target files: " + ticket.files.join(", "));
         promptParts.push("You are attempt " + f.index + " of " + count + "." + (f.index > 1 ? " Use a different approach from the most obvious one." : ""));
+        promptParts.push("When the ticket outcome intentionally changes existing behavior, update existing tests asserting the old behavior to assert the new contract, add regression tests that fail without the fix, and never skip or weaken unrelated assertions.");
+        promptParts.push("Your isolated worktree is mounted at /work (parent .git metadata is intentionally outside the container, so do not run git commands — edit files directly in /work and exit).");
         promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
         refreshReservations(ledgerPath, group.map((g) => g.reservationId));
         const ar = await dispatchAgentAsync({
@@ -682,13 +684,19 @@ async function runForkedTicket(ticket, opts, count) {
         }
       }
       f.diffText = forkDiff(repoRoot, f.workDir, baseSha);
+      if (isLive && f.workerOk && !f.diffText.trim()) {
+        f.workerOk = false;
+        f.failure = "Worker made no file changes in /work. Edit the target files directly without running git commands.";
+        console.log("GATE [FAIL] empty-diff " + f.id + ": " + f.failure);
+      }
       f.diffStats = countDiffStats(f.diffText);
       fs.writeFileSync(path.join(f.outDir, "worker.diff"), redactSecrets(f.diffText));
       if (f.workerOk) {
         // Deterministic gates without review: the blind reviewer later checks ranked forks in order.
         const t0 = Date.now();
         const code = await runGates({
-          repo: repoRoot, worktree: f.workDir, ticket: ticket.id, outDir: f.outDir,
+          repo: repoRoot, worktree: f.workDir, baseSha, ticket: ticket.id, outDir: f.outDir,
+          ticketOutcome: ticket.outcome, ticketConstraints: ticket.constraints || [],
           maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
           review: false, reviewFile: null,
           gateTimeoutMs: ticket.gateTimeoutMs || opts.gateTimeoutMs,

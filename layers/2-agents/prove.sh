@@ -663,6 +663,13 @@ assert.match(gateSrc, /opts\.ticketOutcome/);
 const runSrc = fs.readFileSync("./layers/2-agents/noodle-run.mjs", "utf8");
 assert.match(runSrc, /ticketOutcome: ticket\.outcome/);
 assert.match(runSrc, /intentionally changes existing behavior/);
+const { buildBlindReviewPrompt } = await import("./layers/2-agents/review.mjs");
+for (const text of [rp, buildBlindReviewPrompt({ id: "t-beh", outcome: "Allow cancel without consent", constraints: [] }, "-expect(status).toBe(409)")]) {
+  assert.match(text, /block only if assertions are weakened, skipped, or contradict the outcome/);
+  assert.match(text, /weakened/);
+  assert.match(text, /skipped tests/);
+}
+assert.match(runSrc, /GATE \[FAIL\] empty-diff " \+ f\.id/);
 console.log("  PASS behavior-change test contract and ticketOutcome forwarding to blind review");
 NODE
 then :
