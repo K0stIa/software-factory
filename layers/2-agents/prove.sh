@@ -28,33 +28,49 @@ if [ -n "$SF_PROVE_REAL_NPM" ] && [ -z "${SF_PROVE_NO_NPM_CACHE:-}" ]; then
 fi
 # Scratch on tmpfs when available, sufficiently free and executable (override with SF_PROVE_TMPDIR).
 if [ -z "${SF_PROVE_TMPDIR:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
-  # Peak usage observed was 458 MB; use tmpfs only with at least 600 MiB free.
+  # Warm full run peaked at 42 MiB (sampled every 0.5 s); use tmpfs with at least 64 MiB free.
   prove_shm_free=$(df -Pk /dev/shm 2>/dev/null | awk 'END { print $4 }')
   case "$prove_shm_free" in
     ''|*[!0-9]*) ;;
-    *) if [ "$prove_shm_free" -ge 614400 ]; then SF_PROVE_TMPDIR=/dev/shm; fi ;;
+    *) if [ "$prove_shm_free" -ge 65536 ]; then SF_PROVE_TMPDIR=/dev/shm; fi ;;
   esac
 fi
 prove_tmpdir="${SF_PROVE_TMPDIR:-/tmp}"
-tmp=$(mktemp -d "$prove_tmpdir/sf-prove-2.XXXXXX")
+tmp=$(mktemp -d "$prove_tmpdir/sf-prove-2.XXXXXX") || {
+  echo "prove-2: FAIL cannot create scratch directory in $prove_tmpdir" >&2
+  exit 1
+}
 trap 'rm -rf "$tmp"' EXIT
 # dash does not run the EXIT trap when a fatal signal terminates the shell.
 trap 'rm -rf "$tmp"; exit 130' INT
 trap 'rm -rf "$tmp"; exit 143' TERM
 trap 'rm -rf "$tmp"; exit 129' HUP
-# On noexec tmpfs, PATH lookup skips the fake podman stub and reaches the real podman.
-case "$prove_tmpdir" in
-  /dev/shm|/dev/shm/)
-    if (printf '#!/bin/sh\nexit 0\n' > "$tmp/exec-probe" &&
-        chmod +x "$tmp/exec-probe" &&
-        "$tmp/exec-probe") >/dev/null 2>&1; then
-      rm -f "$tmp/exec-probe"
-    else
+# On a noexec filesystem, PATH lookup skips the fake podman stub and reaches the real podman.
+prove_can_exec() {
+  (printf '#!/bin/sh\nexit 0\n' > "$tmp/exec-probe" &&
+   chmod +x "$tmp/exec-probe" &&
+   "$tmp/exec-probe") >/dev/null 2>&1
+}
+prove_executable=0
+if prove_can_exec; then
+  prove_executable=1
+else
+  case "$prove_tmpdir" in
+    /dev/shm|/dev/shm/)
       rm -rf "$tmp"
-      tmp=$(mktemp -d /tmp/sf-prove-2.XXXXXX)
-    fi
-    ;;
-esac
+      tmp=$(mktemp -d /tmp/sf-prove-2.XXXXXX) || {
+        echo "prove-2: FAIL cannot create scratch directory in /tmp" >&2
+        exit 1
+      }
+      if prove_can_exec; then prove_executable=1; fi
+      ;;
+  esac
+fi
+if [ "$prove_executable" -ne 1 ]; then
+  echo "prove-2: FAIL cannot execute scripts in scratch directory $tmp; refusing to run because the fake podman stub would be bypassed" >&2
+  exit 1
+fi
+rm -f "$tmp/exec-probe"
 # Child processes share the scratch directory removed by the traps.
 # GOCACHE is left unchanged so the Go build cache remains persistent.
 TMPDIR="$tmp"
