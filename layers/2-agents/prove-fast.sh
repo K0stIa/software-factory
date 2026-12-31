@@ -26,6 +26,11 @@ export TEST_MKTEMP TEST_REAL_DF
 
 cat > "$root/bin/mktemp" <<'SH'
 #!/bin/sh
+case "${TEST_MKTEMP_FAIL:-}:${2:-}" in
+  first:*|fallback:/tmp/*)
+    echo "mktemp: simulated failure" >&2
+    exit 1 ;;
+esac
 d=$("$TEST_MKTEMP" "$@") || exit 1
 echo "$d" > "$TEST_ROOT/scratch"
 case "$d" in "$TEST_ROOT"/*) ;; *) echo "$d" >> "$TEST_ROOT/outside" ;; esac
@@ -190,48 +195,84 @@ if [ -d /dev/shm ] && [ -w /dev/shm ]; then
   shm_exec=0
   if (printf '#!/bin/sh\nexit 0\n' > "$shm_probe/probe" && chmod +x "$shm_probe/probe" && "$shm_probe/probe") >/dev/null 2>&1; then shm_exec=1; fi
   rm -rf "$shm_probe"
-  for free in 1024 unavailable 614400; do
+  for free in 1024 unavailable 131072; do
     reset
     echo docs >> README.md
     (unset SF_PROVE_TMPDIR; TEST_DF=$free; export TEST_DF; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
     d=$(cat "$root/scratch")
-    if [ "$free" = 614400 ] && [ "$shm_exec" = 1 ]; then want=/dev/shm/; else want=/tmp/; fi
+    if [ "$free" = 131072 ] && [ "$shm_exec" = 1 ]; then want=/dev/shm/; else want=/tmp/; fi
     case "$d" in "$want"sf-prove-2.*) ;; *) bad "free space $free: unexpected scratch directory $d" ;; esac
     [ ! -e "$d" ] || bad "scratch directory left: $d"
   done
 fi
 
-# 4a. /dev/shm must allow executing scripts, otherwise use disk scratch space.
-if [ -d /dev/shm ] && [ -w /dev/shm ]; then
-  TEST_REAL_CHMOD=$(command -v chmod)
-  export TEST_REAL_CHMOD
-  cat > "$root/bin/chmod" <<'SH'
+# Simulate noexec directories without mounting filesystems.
+TEST_REAL_CHMOD=$(command -v chmod)
+export TEST_REAL_CHMOD
+cat > "$root/bin/chmod" <<'SH'
 #!/bin/sh
-if [ -n "${TEST_NOEXEC:-}" ]; then
-  for a do
-    case "$a" in
-      /dev/shm/sf-prove-2.*/exec-probe)
-        : > "$TEST_ROOT/noexec-hit"
-        exec "$TEST_REAL_CHMOD" a-x "$a" ;;
-    esac
-  done
-fi
+for a do
+  case "${TEST_NOEXEC:-}:$a" in
+    1:/dev/shm/sf-prove-2.*/exec-probe)
+      : > "$TEST_ROOT/noexec-hit"
+      exec "$TEST_REAL_CHMOD" a-x "$a" ;;
+    all:*/sf-prove-2.*/exec-probe|fallback:/tmp/sf-prove-2.*/exec-probe)
+      exec "$TEST_REAL_CHMOD" a-x "$a" ;;
+  esac
+done
 exec "$TEST_REAL_CHMOD" "$@"
 SH
-  "$TEST_REAL_CHMOD" +x "$root/bin/chmod"
+"$TEST_REAL_CHMOD" +x "$root/bin/chmod"
+
+# 4a. /dev/shm must allow executing scripts, otherwise use disk scratch space.
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
   reset
   echo docs >> README.md
-  (unset SF_PROVE_TMPDIR; TEST_DF=614400 TEST_NOEXEC=1; export TEST_DF TEST_NOEXEC; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
+  : > "$root/outside"
+  (unset SF_PROVE_TMPDIR; TEST_DF=131072 TEST_NOEXEC=1; export TEST_DF TEST_NOEXEC; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
+  grep -q '^/dev/shm/sf-prove-2\.' "$root/outside" || bad 'noexec simulation did not start on /dev/shm'
   [ -f "$root/noexec-hit" ] || bad 'noexec simulation did not intercept the execution probe'
   d=$(cat "$root/scratch")
   case "$d" in /tmp/sf-prove-2.*) ;; *) bad "noexec /dev/shm: unexpected scratch directory $d" ;; esac
   [ "$(cat "$root/child-tmpdir")" = "$d" ] || bad "noexec fallback: child TMPDIR is not $d"
-  grep -q '^/dev/shm/sf-prove-2\.' "$root/outside" || bad 'noexec simulation did not start on /dev/shm'
   while IFS= read -r d; do
     [ ! -e "$d" ] || bad "noexec fallback left scratch directory: $d"
   done < "$root/outside"
-  rm -f "$root/bin/chmod"
 fi
+
+# 4a-2. Scratch creation failures and non-executable scratch directories stop before tests run.
+expect_stopped() {
+  msg=$1
+  for mode in --fast --full; do
+    rm -f "$root/child-tmpdir" "$root/scratch" "$stamp"
+    if [ "$mode" = --fast ]; then fingerprint > "$stamp"; fi
+    runp 1 "$msg" "$mode"
+    [ ! -e "$root/child-tmpdir" ] || bad "$msg: child process ran"
+    if [ -f "$root/scratch" ]; then
+      d=$(cat "$root/scratch")
+      [ ! -e "$d" ] || bad "$msg: scratch directory left: $d"
+    fi
+    if [ -f "$root/outside" ]; then
+      while IFS= read -r d; do
+        [ ! -e "$d" ] || bad "$msg: scratch directory left: $d"
+      done < "$root/outside"
+    fi
+  done
+  rm -f "$stamp"
+}
+reset
+echo docs >> README.md
+(TEST_MKTEMP_FAIL=first; export TEST_MKTEMP_FAIL; expect_stopped 'prove-2: FAIL cannot create scratch directory in')
+(TEST_NOEXEC=all; export TEST_NOEXEC; expect_stopped 'prove-2: FAIL cannot execute scripts in scratch directory')
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  (unset SF_PROVE_TMPDIR; TEST_DF=131072 TEST_NOEXEC=all TEST_MKTEMP_FAIL=fallback; export TEST_DF TEST_NOEXEC TEST_MKTEMP_FAIL
+   expect_stopped 'prove-2: FAIL cannot create scratch directory in /tmp')
+  (unset SF_PROVE_TMPDIR; TEST_DF=131072 TEST_NOEXEC=all; export TEST_DF TEST_NOEXEC
+   expect_stopped 'prove-2: FAIL cannot execute scripts in scratch directory /tmp/')
+  (unset SF_PROVE_TMPDIR; TEST_DF=1024 TEST_NOEXEC=fallback; export TEST_DF TEST_NOEXEC
+   expect_stopped 'prove-2: FAIL cannot execute scripts in scratch directory /tmp/')
+fi
+rm -f "$root/bin/chmod"
 
 # 4b. Children receive TMPDIR; the persistent Go build cache setting is preserved.
 (TEST_HEAD_FAIL=; GOCACHE="$root/go-cache"; export GOCACHE; runp 0 'prove-2 fast: PASS head' --fast)
