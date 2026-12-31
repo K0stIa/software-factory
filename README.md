@@ -75,7 +75,7 @@ node layers/2-agents/noodle-run.mjs --mode demo --ticket layers/2-agents/tickets
 node layers/2-agents/noodle-run.mjs --mode run --ticket path/to/ticket.json --provider codex --forks 3 --apply
 ```
 
-`--provider codex` overrides the ticket's `cli`, `leadCli` and models for the lead brief, the worker, every fork, the blind reviewer, and the planning and acceptance leads. A ticket model that is not a `gpt-*` model is replaced by `gpt-6.2-sol` for lead roles and for workers. Without the flag, a ticket can still pick Codex with `"cli": "codex"`. Codex runs as `codex exec --json` inside the agent container. It reports tokens, not dollars, so the ledger records the tokens and an `estimated: true` cost ($0.015 per 1k tokens, $0.05 minimum). If `secrets/codex/auth.json` is missing, dispatch refuses before starting a container.
+`--provider codex` overrides the ticket's `cli`, `leadCli` and models for the lead brief, the worker, every fork, the blind reviewer, and the planning and acceptance leads. A ticket model that is not a `gpt-*` model is replaced by `gpt-6.2-sol` for lead roles and for workers. Without the flag, a ticket can still pick Codex with `"cli": "codex"`. Codex runs as `codex exec --json` inside the agent container. It reports tokens, not dollars, so the ledger records the tokens and an `estimated: true` cost ($0.015 per 1k uncached input and output tokens, $0.0015 per 1k cached input tokens, $0.05 minimum). If `secrets/codex/auth.json` is missing, dispatch refuses before starting a container.
 
 ## External target repo on a non-main branch
 
