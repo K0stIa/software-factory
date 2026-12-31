@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
-import { checkBudget, summarizeLedger, reserveForks, releaseReservation, refreshReservations, readLedger, DEFAULT_LEDGER } from "./ledger.mjs";
+import { checkBudget, summarizeLedger, reserveForks, releaseReservation, refreshReservations, readLedger, budgetBeforeDispatch, DEFAULT_LEDGER } from "./ledger.mjs";
 import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 import { parsePlan, validatePlan, parseSingleTicket, validateReplannedTicket, ownerAnswersPath, hashDecision, loadOwnerAnswers } from "./plan.mjs";
 import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, countDiffStats } from "./caps.mjs";
@@ -202,7 +202,7 @@ function applyProvider(ticket, opts) {
 // Single agent dispatch path: bin/noodle dispatch -> PodmanDispatcher, which owns
 // container isolation, the read-only lead mount and the atomic ledger reservation
 // before spawn. The driver never starts an agent container itself.
-function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, ledger, timeoutMs }) {
+function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, ledger, timeoutMs, runBudgetUsd = null }) {
   const noodleBin = ensureNoodleBinary();
   const promptFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sf-noodle-prompt-")), "prompt.txt");
   fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
@@ -220,7 +220,7 @@ function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, led
       encoding: "utf8",
       timeout: timeoutMs || 300000,
       maxBuffer: 10 * 1024 * 1024,
-      env: { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger) },
+      env: { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger), ...(runBudgetUsd != null ? { SF_BUDGET_USD: String(runBudgetUsd) } : {}) },
     });
   } finally {
     fs.rmSync(path.dirname(promptFile), { recursive: true, force: true });
@@ -301,6 +301,23 @@ function copyRepoIsolated(repoRoot) {
   return tmp;
 }
 
+
+function allowDispatch(ticket, opts, requestedUsd, ignoreReservations = false, forks = 1, shareCount = 1) {
+  const b = budgetBeforeDispatch(opts.ledger, {
+    runBudgetUsd: opts.budgetUsd,
+    ticketId: ticket.id,
+    ticketBudgetUsd: ticket.budgetUsd * forks,
+    requestedUsd,
+    ignoreReservations,
+    shareCount,
+  });
+  if (!b.ok) {
+    console.error(b.reason);
+    return null;
+  }
+  return b.budgetUsd;
+}
+
 async function runSingleTicket(ticket, opts) {
   ticket = applyProvider(ticket, opts);
   const count = forkCount(ticket, opts);
@@ -356,16 +373,19 @@ async function runOneTicket(ticket, opts) {
         "You are the Lead agent. You NEVER write code. Describe only the implementation; the factory runs verification gates and records video proof after the worker exits. If the ticket outcome intentionally changes existing behavior, name in the brief any existing tests that encode the old behavior and must be updated to assert the new contract. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
         JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
       ].join("\n");
+      const leadBudget = allowDispatch(ticket, opts, Math.min(0.25, ticket.budgetUsd));
+      if (leadBudget == null) return { status: "budget_stop", exitCode: 2 };
       const leadRun = dispatchAgent({
         role: "lead",
         cli: ticket.leadCli || ticket.cli || "claude",
         model: ticket.leadModel || ticket.model || "claude-haiku-5-5",
         workDir: repoRoot,
         prompt: leadPrompt,
-        budgetUsd: Math.min(0.25, ticket.budgetUsd),
+        budgetUsd: leadBudget,
         name: ticket.id + "-lead",
         ledger: opts.ledger,
         timeoutMs: 300000,
+        runBudgetUsd: opts.budgetUsd,
       });
       if (leadRun.status !== 0) {
         console.error("FAIL lead LLM split:", redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")).slice(0, 1200));
@@ -400,16 +420,19 @@ async function runOneTicket(ticket, opts) {
       promptParts.push("When the ticket outcome intentionally changes existing behavior, update existing tests asserting the old behavior to assert the new contract, add regression tests that fail without the fix, and never skip or weaken unrelated assertions.");
       promptParts.push("Your isolated worktree is mounted at /work (parent .git metadata is intentionally outside the container, so do not run git commands — edit files directly in /work and exit).");
       promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
+      const workerBudget = allowDispatch(ticket, opts, ticket.budgetUsd);
+      if (workerBudget == null) return { status: "budget_stop", exitCode: 2 };
       const ar = dispatchAgent({
         role: "worker",
         cli: ticket.cli || "claude",
         model: ticket.model || "claude-haiku-5-5",
         workDir,
         prompt: promptParts.join("\n"),
-        budgetUsd: ticket.budgetUsd,
+        budgetUsd: workerBudget,
         name: ticket.id,
         ledger: opts.ledger,
         timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000,
+        runBudgetUsd: opts.budgetUsd,
       });
       fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
       if (ar.status !== 0) {
@@ -450,6 +473,8 @@ async function runOneTicket(ticket, opts) {
       reviewModel: opts.reviewModel || null,
       gateTimeoutMs: ticket.gateTimeoutMs || opts.gateTimeoutMs,
       ledger: opts.ledger,
+      ticketBudgetUsd: ticket.budgetUsd,
+      runBudgetUsd: opts.budgetUsd,
       verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
     });
     if (gateCode === 0) break;
@@ -458,6 +483,10 @@ async function runOneTicket(ticket, opts) {
     if (gateStatus === "scope_escalation") {
       console.error("LEAD STATUS: SCOPE_ESCALATION ticket " + ticket.id + " (parked for owner decision; no retry)");
       return { status: "scope_escalation", exitCode: 1 };
+    }
+    if (gateStatus === "budget_stop") {
+      console.error("LEAD STATUS: BUDGET STOP ticket " + ticket.id);
+      return { status: "budget_stop", exitCode: 2 };
     }
     lastGateFailure = readGateFailure(outRoot, ticket.id);
     if (attempt < maxAttempts) console.log("RETRY: attempt " + attempt + "/" + maxAttempts + " failed gates");
@@ -534,6 +563,7 @@ function dispatchAgentAsync(args) {
     const promptFile = path.join(promptDir, "prompt.txt");
     fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
     const env = { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger) };
+    if (args.runBudgetUsd != null) env.SF_BUDGET_USD = String(args.runBudgetUsd);
     if (reservation) env.SF_FORK_RESERVATION = reservation;
     const child = spawn(noodleBin, [
       "dispatch", "--role", role, "--provider", cli || "claude", "--model", model || "claude-haiku-5-5",
@@ -574,10 +604,13 @@ async function reviewFork(ticket, f, opts, round, ledger) {
   if (opts.reviewFile) {
     raw = fs.readFileSync(path.resolve(opts.reviewFile), "utf8");
   } else {
+    const reviewBudget = allowDispatch(ticket, opts, Math.min(0.5, ticket.budgetUsd), true, forkCount(ticket, opts));
+    if (reviewBudget == null) return { ok: false, verdict: "BUDGET_STOP", findings: ["BUDGET STOP"], budgetStop: true };
     const rr = await dispatchAgentAsync({
       role: "lead", cli: opts.reviewCli || "claude", model: opts.reviewModel || "claude-sonnet-5-5",
       workDir: f.workDir, prompt: buildBlindReviewPrompt(ticket, f.diffText, { callSites: redactSecrets(collectCallSites(f.workDir, f.diffText).text) }),
-      budgetUsd: Math.min(0.5, ticket.budgetUsd), name: ticket.id + "-" + f.id + "-review", ledger, timeoutMs: 180000,
+      budgetUsd: reviewBudget, name: ticket.id + "-" + f.id + "-review", ledger, timeoutMs: 180000,
+      runBudgetUsd: opts.budgetUsd,
     });
     raw = (rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : "");
   }
@@ -625,9 +658,12 @@ async function runForkedTicket(ticket, opts, count) {
         "You are the Lead agent. You NEVER write code. Describe only the implementation; the factory runs verification gates and records video proof after the worker exits. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
         JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
       ].join("\n");
+      const leadBudget = allowDispatch(ticket, opts, Math.min(0.25, ticket.budgetUsd), true, count);
+      if (leadBudget == null) return { status: "budget_stop", exitCode: 2 };
       const leadRun = dispatchAgent({
         role: "lead", cli: ticket.leadCli || ticket.cli || "claude", model: ticket.leadModel || ticket.model || "claude-haiku-5-5",
-        workDir: repoRoot, prompt: leadPrompt, budgetUsd: Math.min(0.25, ticket.budgetUsd), name: ticket.id + "-lead", ledger: ledgerPath, timeoutMs: 300000,
+        workDir: repoRoot, prompt: leadPrompt, budgetUsd: leadBudget, name: ticket.id + "-lead", ledger: ledgerPath, timeoutMs: 300000,
+        runBudgetUsd: opts.budgetUsd,
       });
       if (leadRun.status !== 0) {
         console.error("FAIL lead LLM split:", redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")).slice(0, 1200));
@@ -682,10 +718,18 @@ async function runForkedTicket(ticket, opts, count) {
         promptParts.push("Your isolated worktree is mounted at /work (parent .git metadata is intentionally outside the container, so do not run git commands — edit files directly in /work and exit).");
         promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
         refreshReservations(ledgerPath, group.map((g) => g.reservationId));
+        const forkBudget = allowDispatch(ticket, opts, ticket.budgetUsd, true, count, count);
+        if (forkBudget == null) {
+          f.workerOk = false;
+          f.failure = "BUDGET STOP";
+          f.budgetStop = true;
+          return;
+        }
         const ar = await dispatchAgentAsync({
           role: "worker", cli: ticket.cli || "claude", model: ticket.model || "claude-haiku-5-5", workDir: f.workDir,
-          prompt: promptParts.join("\n"), budgetUsd: ticket.budgetUsd, name: ticket.id + "-" + f.id, ledger: ledgerPath,
+          prompt: promptParts.join("\n"), budgetUsd: forkBudget, name: ticket.id + "-" + f.id, ledger: ledgerPath,
           timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000, reservation: f.reservationId,
+          runBudgetUsd: opts.budgetUsd,
         });
         fs.writeFileSync(path.join(f.outDir, "worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
         f.exitCode = ar.status;
@@ -783,6 +827,10 @@ async function runForkedTicket(ticket, opts, count) {
     if (fs.existsSync(path.join(chosen.outDir, "worker.diff"))) fs.copyFileSync(path.join(chosen.outDir, "worker.diff"), path.join(ticketOut, "worker.diff"));
 
     if (!winner) {
+      if (forks.some((f) => f.budgetStop || f.review === "BUDGET_STOP")) {
+        console.error("LEAD STATUS: BUDGET STOP ticket " + ticket.id);
+        return { status: "budget_stop", exitCode: 2 };
+      }
       const onlyEscalated = ranked.length > 0 && ranked.every((f) => f.review === "SCOPE_ESCALATION");
       const parkReason = onlyEscalated ? "scope_escalation" : "gate_failed";
       parkTicket(outRoot, ticket, { reason: parkReason, diffText: redactSecrets(chosen.diffText), diffStats: chosen.diffStats, failedGate: onlyEscalated ? String(chosen.failure || "scope escalation") : ("all " + count + " forks failed") });
@@ -923,7 +971,12 @@ function replanTicketWithAnswer(ticket, answer, opts, repoRoot, outRoot, applied
       raw = fs.readFileSync(target, "utf8");
     } else {
       if (remainingUsd <= 0) {
-        verdict = { ok: false, errors: ["no remaining budget for lead replan ($0.00 left)"] };
+        verdict = { ok: false, errors: ["BUDGET STOP: no remaining budget for lead replan ($0.00 left)"] };
+        break;
+      }
+      const replanBudget = allowDispatch(ticket, opts, Math.min(1.5, remainingUsd));
+      if (replanBudget == null) {
+        verdict = { ok: false, errors: ["BUDGET STOP before replan"] };
         break;
       }
       const leadRun = dispatchAgent({
@@ -932,10 +985,11 @@ function replanTicketWithAnswer(ticket, answer, opts, repoRoot, outRoot, applied
         model: opts.acceptModel,
         workDir: repoRoot,
         prompt: replanTicketPrompt(ticket, answer, parkedNotes, errors, previous),
-        budgetUsd: Math.min(1.5, remainingUsd),
+        budgetUsd: replanBudget,
         name: "replan-" + ticket.id,
         ledger: opts.ledger,
         timeoutMs: 660000,
+        runBudgetUsd: opts.budgetUsd,
       });
       fs.mkdirSync(outRoot, { recursive: true });
       fs.writeFileSync(path.join(outRoot, "replan-" + ticket.id + "-r" + round + ".log"), redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")));
@@ -1013,6 +1067,9 @@ async function runQueue(opts) {
       if (!ans) continue;
       const rep = replanTicketWithAnswer(t, ans, opts, repoRoot, outRoot, appliedAnswers, order, tickets);
       if (!rep.ok) {
+        if ((rep.errors || []).some((e) => String(e).includes("BUDGET STOP"))) {
+          parkTicket(outRoot, t, { reason: "budget", failedGate: "budget cap refused this ticket" });
+        }
         failed.add(t.id);
       } else {
         tickets[i] = rep.ticket;
@@ -1059,6 +1116,10 @@ async function runQueue(opts) {
     const res = await runSingleTicket(t, opts);
     if (res.status === "done") { done.add(t.id); order.push(t.id); saveQueueState(outRoot, order, appliedAnswers); fs.rmSync(path.join(outRoot, "parked", t.id), { recursive: true, force: true }); }
     else if (res.status === "scope_escalation") { parked.add(t.id); escalated.add(t.id); }
+    else if (res.status === "budget_blocked" || res.status === "budget_stop") {
+      parkTicket(outRoot, t, { reason: "budget", failedGate: "budget cap refused this ticket" });
+      failed.add(t.id);
+    }
     else { failed.add(t.id); }
   }
 

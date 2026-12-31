@@ -10,6 +10,7 @@ import { countDiffStats, parkTicket } from "./caps.mjs";
 import { buildBlindReviewPrompt, buildReviewPassPrompt, formatFinding, loadReviewPolicy, parseReviewPasses, parseReviewVerdict, runBlindReview, summarizeReviewPasses } from "./review.mjs";
 import { checkAcceptance, parseChecklist } from "./acceptance.mjs";
 import { collectCallSites } from "./callsites.mjs";
+import { budgetBeforeDispatch, DEFAULT_LEDGER } from "./ledger.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
 export const DEFAULT_GATE_TIMEOUT_MS = 900000;
@@ -27,9 +28,12 @@ const ZERO_TESTS_PATTERNS = [
   /\bno test files found\b/i,
   /\bno tests found\b/i,
   /^\s*(?:\u2139|#)\s*tests\s+0\s*$/m,
+  /\b0 passing\b/i,
+  /\[no test files\]/i,
+  /\brunning 0 tests\b/i,
 ];
 export function reportsZeroTests(output) {
-  const text = String(output || "");
+  const text = String(output || "").replace(/\x1b\[[0-9;]*m/g, "");
   return ZERO_TESTS_PATTERNS.some((re) => re.test(text));
 }
 
@@ -92,7 +96,7 @@ const REVIEW_LEAD_MODELS = { claude: "claude-sonnet-5-5", codex: "gpt-6.2-sol", 
 // Live blind review goes through bin/noodle dispatch (role lead = read-only /work),
 // the same PodmanDispatcher path as every other agent: staged auth, ledger reservation,
 // provider-specific CLI. The reviewer never starts its own container.
-function dispatchBlindReview({ worktree, prompt, cli, model, ledger, name }) {
+function dispatchBlindReview({ worktree, prompt, cli, model, ledger, name, budgetUsd = 0.5, runBudgetUsd = null }) {
   const bin = path.join(FACTORY_DIR, "bin", "noodle");
   if (!fs.existsSync(bin)) return { status: 1, stdout: "", stderr: "bin/noodle missing at " + bin };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-review-prompt-"));
@@ -101,9 +105,10 @@ function dispatchBlindReview({ worktree, prompt, cli, model, ledger, name }) {
   try {
     const env = { ...process.env, SF_FACTORY_DIR: FACTORY_DIR };
     if (ledger) env.SF_LEDGER = path.resolve(ledger);
+    if (runBudgetUsd != null) env.SF_BUDGET_USD = String(runBudgetUsd);
     return spawnSync(bin, [
       "dispatch", "--role", "lead", "--provider", cli, "--model", model,
-      "--worktree", worktree, "--prompt-file", promptFile, "--budget-usd", "0.5", "--name", name,
+      "--worktree", worktree, "--prompt-file", promptFile, "--budget-usd", String(budgetUsd), "--name", name,
     ], { encoding: "utf8", timeout: 180000, maxBuffer: 10 * 1024 * 1024, env });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -324,6 +329,7 @@ export async function runGates(opts) {
   }
 
   let reviewSummary = null;
+  let budgetStopped = false;
   if (allPass && (opts.review || opts.reviewFile)) {
     const passes = parseReviewPasses(opts.reviewPasses || process.env.SF_REVIEW_PASSES);
     const callSitesText = redactSecrets(collectCallSites(worktreeRoot, diffText).text);
@@ -370,10 +376,25 @@ export async function runGates(opts) {
         const prompt = pass === "default"
           ? buildBlindReviewPrompt(ticketContract, diffText, extra)
           : buildReviewPassPrompt(pass, ticketContract, diffText, extra);
+        const reviewBudget = budgetBeforeDispatch(opts.ledger || DEFAULT_LEDGER, {
+          runBudgetUsd: opts.runBudgetUsd ?? null,
+          ticketId: opts.ticket,
+          ticketBudgetUsd: opts.ticketBudgetUsd,
+          requestedUsd: 0.5,
+        });
+        if (!reviewBudget.ok) {
+          console.error(reviewBudget.reason);
+          gateResults.push({ cmd: "blind-review (" + pass + ")", ok: false, code: 2, output: reviewBudget.reason });
+          allPass = false;
+          lastFailure = reviewBudget.reason;
+          budgetStopped = true;
+          break;
+        }
         const rr = dispatchBlindReview({
           worktree: worktreeRoot,
           prompt,
           cli, model, ledger: opts.ledger, name: opts.ticket + "-review-" + pass,
+          budgetUsd: reviewBudget.budgetUsd, runBudgetUsd: opts.runBudgetUsd ?? null,
         });
         const raw = redactSecrets((rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : ""));
         fs.writeFileSync(path.join(ticketOut, "review-pass-" + pass + ".txt"), raw);
@@ -442,7 +463,7 @@ export async function runGates(opts) {
   const isScopeEscalation = !allPass && reviewSummary && reviewSummary.verdict === "SCOPE_ESCALATION";
   const result = {
     ticketId: opts.ticket,
-    status: allPass ? "done" : (isScopeEscalation ? "scope_escalation" : "rejected"),
+    status: allPass ? "done" : (budgetStopped ? "budget_stop" : (isScopeEscalation ? "scope_escalation" : "rejected")),
     diffStats,
     gates: gateResults.map(({ cmd, ok, code }) => ({ cmd, ok, code })),
     ...(reviewSummary ? { review: { verdict: reviewSummary.verdict, blocking: reviewSummary.blocking, advisories: reviewSummary.advisories, escalations: reviewSummary.escalations } } : {}),

@@ -31,6 +31,10 @@ try {
   assert.equal(reportsZeroTests("\u2139 tests 0\n\u2139 pass 0"), true);
   assert.equal(reportsZeroTests("      Tests  129 passed (129)"), false);
   assert.equal(reportsZeroTests("Tests: 0 failed, 12 passed"), false);
+  assert.equal(reportsZeroTests("\u001b[31m0 passing\u001b[0m"), true);
+  assert.equal(reportsZeroTests("ok  \tpkg\t[no test files]"), true);
+  assert.equal(reportsZeroTests("running 0 tests"), true);
+  assert.equal(reportsZeroTests("12 passing"), false);
 
   const r1 = gate(GATE, repo, "sb", storybookSkip);
   assert.notEqual(r1.code, 0, "storybook zero-test output must fail the gate: " + r1.text);

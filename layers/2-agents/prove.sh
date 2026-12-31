@@ -956,6 +956,9 @@ node layers/2-agents/prove-owner-replan.mjs || fail=1
 echo "--- Check: verify command that ran zero tests fails the gate ---"
 node layers/2-agents/prove-zero-tests.mjs || fail=1
 
+echo "--- Check: retries stop before ticket and run budget caps, budget refusal reason ---"
+node layers/2-agents/prove-budget-stop.mjs || fail=1
+
 echo "--- Check: merge --into target branch leaves the main clone untouched (other branch, detached HEAD, dirty; single and forks paths) ---"
 node layers/2-agents/prove-merge-target.mjs || fail=1
 
