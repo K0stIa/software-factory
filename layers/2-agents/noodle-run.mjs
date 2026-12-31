@@ -34,6 +34,9 @@ function goBinary() {
 function ensureNoodleBinary() {
   if (fs.existsSync(NOODLE_BIN)) return NOODLE_BIN;
   fs.mkdirSync(path.dirname(NOODLE_BIN), { recursive: true });
+  const uiDir = path.join(FACTORY_DIR, "noodle", "ui", "dist", "client");
+  fs.mkdirSync(uiDir, { recursive: true });
+  if (!fs.existsSync(path.join(uiDir, "index.html"))) fs.writeFileSync(path.join(uiDir, ".keep"), "");
   const r = spawnSync(goBinary(), ["build", "-o", NOODLE_BIN, "."], {
     cwd: path.join(FACTORY_DIR, "noodle"),
     encoding: "utf8",
@@ -192,7 +195,9 @@ async function runSingleTicket(ticket, opts) {
         "--model", model,
         "--role", "worker",
         "--ticket", ticket.id,
-        "--secrets-dir", "/sf-secrets",
+        "--secrets", "/sf-secrets",
+        "--allow-write",
+        "--max-budget-usd", String(ticket.budgetUsd),
         "--ledger", "/sf-ledger/" + path.basename(opts.ledger),
         "--budget-usd", String(opts.budgetUsd ?? budget.summary.budgetUsd),
         "--est-usd", String(ticket.budgetUsd),
