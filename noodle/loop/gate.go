@@ -39,14 +39,11 @@ func NewDefaultGateRunner() GateRunner {
 }
 
 func (g *ShellGateRunner) Verify(ctx context.Context, req GateRequest) error {
-	if os.Getenv("SF_DISABLE_GATES") == "1" {
-		return nil
-	}
 	cmdStr := strings.TrimSpace(g.Command)
 	if cmdStr == "" {
 		gateScript := filepath.Join(req.ProjectDir, "layers", "2-agents", "noodle-gate.mjs")
 		if _, err := os.Stat(gateScript); err != nil {
-			return nil
+			return fmt.Errorf("deterministic gate script missing at %s: %w", gateScript, err)
 		}
 		cmdStr = fmt.Sprintf("node %q --repo %q --worktree %q --ticket %q --out %q",
 			gateScript, req.ProjectDir, req.WorktreePath, req.OrderID, filepath.Join(req.RuntimeDir, "gates"))

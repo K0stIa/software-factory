@@ -68,3 +68,16 @@ func TestMergeGateBlocksMergeOnFailure(t *testing.T) {
 		t.Fatalf("expected 1 Worktree.Merge call after passing gate, got %d", wt.mergeCalls)
 	}
 }
+
+func TestShellGateRunnerFailsClosedWhenScriptMissing(t *testing.T) {
+	g := NewDefaultGateRunner()
+	err := g.Verify(context.Background(), GateRequest{
+		OrderID:      "001-missing-gate",
+		ProjectDir:   t.TempDir(),
+		WorktreePath: t.TempDir(),
+		RuntimeDir:   t.TempDir(),
+	})
+	if err == nil {
+		t.Fatalf("merge gate must fail closed when noodle-gate.mjs is missing")
+	}
+}
