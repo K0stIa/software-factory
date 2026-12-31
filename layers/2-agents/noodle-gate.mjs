@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { countDiffStats, parkTicket } from "./caps.mjs";
 import { buildBlindReviewPrompt, buildReviewPassPrompt, formatFinding, loadReviewPolicy, parseReviewPasses, parseReviewVerdict, runBlindReview, summarizeReviewPasses } from "./review.mjs";
 import { checkAcceptance, parseChecklist } from "./acceptance.mjs";
+import { collectCallSites } from "./callsites.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
 export const DEFAULT_GATE_TIMEOUT_MS = 900000;
@@ -307,6 +308,8 @@ export async function runGates(opts) {
   let reviewSummary = null;
   if (allPass && (opts.review || opts.reviewFile)) {
     const passes = parseReviewPasses(opts.reviewPasses || process.env.SF_REVIEW_PASSES);
+    const callSitesText = redactSecrets(collectCallSites(worktreeRoot, diffText).text);
+    if (callSitesText) fs.writeFileSync(path.join(ticketOut, "review-callsites.txt"), callSitesText + "\n");
     const policy = loadReviewPolicy({ repoRoot, policyPath: opts.reviewPolicy });
     const reviewFiles = opts.reviewFile ? String(opts.reviewFile).split(",").map((x) => x.trim()).filter(Boolean) : [];
     const failFindings = [];
@@ -338,7 +341,7 @@ export async function runGates(opts) {
         });
         fs.writeFileSync(path.join(ticketOut, "review-pass-" + pass + ".txt"), rev.raw || "");
       } else {
-        let extra = {};
+        let extra = callSitesText ? { callSites: callSitesText } : {};
         if (pass === "adversary") {
           const advCmd = cmds.join(" && ");
           const advRun = runGateContainer(worktreeRoot, outRoot, advCmd, "adv", opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs: gateTimeoutMs });
@@ -418,9 +421,10 @@ export async function runGates(opts) {
     }
   }
 
+  const isScopeEscalation = !allPass && reviewSummary && reviewSummary.verdict === "SCOPE_ESCALATION";
   const result = {
     ticketId: opts.ticket,
-    status: allPass ? "done" : "rejected",
+    status: allPass ? "done" : (isScopeEscalation ? "scope_escalation" : "rejected"),
     diffStats,
     gates: gateResults.map(({ cmd, ok, code }) => ({ cmd, ok, code })),
     ...(reviewSummary ? { review: { verdict: reviewSummary.verdict, blocking: reviewSummary.blocking, advisories: reviewSummary.advisories, escalations: reviewSummary.escalations } } : {}),
@@ -430,13 +434,18 @@ export async function runGates(opts) {
   fs.writeFileSync(path.join(ticketOut, "result.json"), JSON.stringify(result, null, 2) + "\n");
 
   if (!allPass) {
+    const parkReason = isScopeEscalation ? "scope_escalation" : "gate_failed";
     const parkDir = parkTicket(outRoot, { id: opts.ticket }, {
-      reason: "gate_failed",
+      reason: parkReason,
       diffText: redactSecrets(diffText),
       diffStats,
       failedGate: lastFailure,
     });
-    console.error("GATE STATUS: REJECTED " + opts.ticket + " (parked: " + parkDir + ")");
+    if (isScopeEscalation) {
+      console.error("GATE STATUS: SCOPE_ESCALATION " + opts.ticket + " (parked for owner decision: " + parkDir + ")");
+    } else {
+      console.error("GATE STATUS: REJECTED " + opts.ticket + " (parked: " + parkDir + ")");
+    }
     return 1;
   }
   console.log("GATE STATUS: PASS " + opts.ticket + " (all deterministic gates passed)");
