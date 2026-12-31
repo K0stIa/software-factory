@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { markLedgerRun, spendForTicket } from "./ledger.mjs";
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sf-budget-stop-"));
@@ -146,6 +147,25 @@ try {
   const mRun = runCase(mutant, "mut-run", { ticketBudget: 0.8, runBudget: 1, retries: 2 });
   assert.ok(mRun.total > 1 + 0.6, "without the check, retries must exceed the run cap by more than one call, got " + mRun.total + "\n" + mRun.text);
   console.log("  CAUGHT mutant retry-run-cap: without the pre-dispatch check, run spend $" + mRun.total.toFixed(2) + " > $1.60");
+
+  const scopeDir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-budget-scope-"));
+  const scopeLedger = path.join(scopeDir, "ledger.jsonl");
+  fs.writeFileSync(scopeLedger, JSON.stringify({ ticket: "followup-acceptance-1", estUsd: 4.1 }) + "\n");
+  markLedgerRun(scopeLedger, false);
+  assert.equal(spendForTicket(scopeLedger, "followup-acceptance-1"), 0, "a new run must not count ticket spend from an earlier run");
+  fs.appendFileSync(scopeLedger, JSON.stringify({ ticket: "followup-acceptance-1", estUsd: 0.4 }) + "\n");
+  markLedgerRun(scopeLedger, true);
+  assert.equal(spendForTicket(scopeLedger, "followup-acceptance-1"), 0.4, "--resume must keep spend from the current run");
+  console.log("  PASS ticket spend is scoped to the current run and survives --resume");
+  const ledgerSrc = fs.readFileSync(path.join(SELF_DIR, "ledger.mjs"), "utf8");
+  const ledgerMut = ledgerSrc.replace('if (rows[i] && rows[i].kind === "run-start") start = i + 1;', 'if (false) start = i + 1;');
+  assert.notEqual(ledgerMut, ledgerSrc, "scope mutant replacement must apply");
+  const mutLedgerPath = path.join(scopeDir, "ledger.mjs");
+  fs.writeFileSync(mutLedgerPath, ledgerMut);
+  const mutLedger = await import(mutLedgerPath);
+  assert.equal(mutLedger.spendForTicket(scopeLedger, "followup-acceptance-1"), 4.5, "mutant without run scoping must count earlier spend");
+  console.log("  CAUGHT mutant cross-run-ticket-spend: without run scoping, earlier spend $4.10 is counted again");
+  fs.rmSync(scopeDir, { recursive: true, force: true });
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

@@ -32,9 +32,18 @@ const ZERO_TESTS_PATTERNS = [
   /\[no test files\]/i,
   /\brunning 0 tests\b/i,
 ];
+function reportsPositiveTests(text) {
+  return /\b[1-9]\d*\s+passing\b/i.test(text)
+    || /\b[1-9]\d*\s+passed\b/i.test(text)
+    || /\brunning\s+[1-9]\d*\s+tests\b/i.test(text)
+    || /^ok\s+\S+/m.test(text)
+    || /Passed:\s*[1-9]\d*/.test(text);
+}
+
 export function reportsZeroTests(output) {
   const text = String(output || "").replace(/\x1b\[[0-9;]*m/g, "");
-  return ZERO_TESTS_PATTERNS.some((re) => re.test(text));
+  if (!ZERO_TESTS_PATTERNS.some((re) => re.test(text))) return false;
+  return !reportsPositiveTests(text);
 }
 
 function tailOutput(text, maxChars = 2400) {

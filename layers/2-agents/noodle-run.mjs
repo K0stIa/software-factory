@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
-import { checkBudget, summarizeLedger, reserveForks, releaseReservation, refreshReservations, readLedger, budgetBeforeDispatch, DEFAULT_LEDGER } from "./ledger.mjs";
+import { checkBudget, summarizeLedger, reserveForks, releaseReservation, refreshReservations, readLedger, budgetBeforeDispatch, markLedgerRun, DEFAULT_LEDGER } from "./ledger.mjs";
 import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 import { parsePlan, validatePlan, parseSingleTicket, validateReplannedTicket, ownerAnswersPath, hashDecision, loadOwnerAnswers } from "./plan.mjs";
 import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, countDiffStats } from "./caps.mjs";
@@ -389,7 +389,7 @@ async function runOneTicket(ticket, opts) {
       });
       if (leadRun.status !== 0) {
         console.error("FAIL lead LLM split:", redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")).slice(0, 1200));
-        return { status: "error", exitCode: leadRun.status === 2 ? 2 : 1 };
+        return { status: leadRun.status === 2 ? "budget_stop" : "error", exitCode: leadRun.status === 2 ? 2 : 1 };
       }
       leadBrief = redactSecrets((leadRun.stdout || "").trim());
     }
@@ -634,7 +634,7 @@ async function runForkedTicket(ticket, opts, count) {
   const ticketOut = path.join(outRoot, ticket.id);
 
   // 1. Reserve every fork (plus the lead brief) atomically, before any container.
-  const leadUsd = isLive ? Math.min(0.1, ticket.budgetUsd) : 0;
+  const leadUsd = isLive ? Math.min(0.25, ticket.budgetUsd) : 0;
   const pre = checkBudget(ledgerPath, opts.budgetUsd, ticket.budgetUsd * count + leadUsd);
   let reserved = pre.ok
     ? reserveForks(ledgerPath, { count, estUsd: ticket.budgetUsd, budgetUsd: opts.budgetUsd, ticket: ticket.id, cli: ticket.cli || "claude", model: ticket.model || "claude-haiku-5-5" })
@@ -667,7 +667,7 @@ async function runForkedTicket(ticket, opts, count) {
       });
       if (leadRun.status !== 0) {
         console.error("FAIL lead LLM split:", redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")).slice(0, 1200));
-        return { status: "error", exitCode: leadRun.status === 2 ? 2 : 1 };
+        return { status: leadRun.status === 2 ? "budget_stop" : "error", exitCode: leadRun.status === 2 ? 2 : 1 };
       }
       leadBrief = redactSecrets((leadRun.stdout || "").trim());
       console.log("LEAD SPLIT:\n" + leadBrief);
@@ -1476,6 +1476,7 @@ async function main() {
 }
 
 async function runMain(opts) {
+  markLedgerRun(opts.ledger, opts.resume);
   const autoPlan = !opts.queue && !opts.ticketExplicit && (opts.mode === "run" || opts.mode === "demo");
   if (opts.plan || opts.planFile || autoPlan) {
     let planned;
