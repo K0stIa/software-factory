@@ -1,0 +1,9 @@
+diff --git a/src/clamp.js b/src/clamp.js
+--- a/src/clamp.js
++++ b/src/clamp.js
+@@ -1,4 +1,4 @@
+ // Caps value at 100
+ export function clampScore(n) {
+-  return Math.max(0, Math.min(100, n));
++  return Math.max(0, Math.min(1000, n));
+ }

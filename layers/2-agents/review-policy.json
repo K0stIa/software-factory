@@ -1,0 +1,15 @@
+{
+  "blockCategories": {
+    "correctness": "low",
+    "privacy": "low",
+    "security": "low",
+    "contract-break": "low",
+    "test-weakened": "low",
+    "false": "low",
+    "stale": "low",
+    "missing-invariant": "medium",
+    "redundant": "never",
+    "style": "never"
+  },
+  "scopeEscalation": "escalate"
+}

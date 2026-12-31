@@ -1,0 +1,9 @@
+{
+  "verdict": "FAIL",
+  "exitCode": 1,
+  "blockingCategories": [
+    "false"
+  ],
+  "advisoriesCount": 0,
+  "escalationsCount": 0
+}

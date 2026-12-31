@@ -1,0 +1,7 @@
+{
+  "verdict": "SCOPE_ESCALATION",
+  "exitCode": 1,
+  "blockingCategories": [],
+  "advisoriesCount": 0,
+  "escalationsCount": 1
+}
