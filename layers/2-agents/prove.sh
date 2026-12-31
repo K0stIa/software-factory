@@ -389,5 +389,33 @@ else
   echo "  SURVIVED mutant dispatch-over-budget exit=$code containers before=$before after=$after"; echo "$out" | sed 's/^/    /'; fail=1
 fi
 
+echo "--- Mutant (noodle-core): noodle worktree merge cannot skip the deterministic gate ---"
+mg="$tmp/merge-gate"
+mkdir -p "$mg"
+git clone -q "$PWD" "$mg/repo" 2>/dev/null
+(
+  cd "$mg/repo" || exit 1
+  git checkout -q -B main
+  "$OLDPWD/bin/noodle" worktree create gate-bad >/dev/null 2>&1
+  echo "bad" > .worktrees/gate-bad/gate-bad.txt
+  git -C .worktrees/gate-bad add -A
+  git -C .worktrees/gate-bad -c user.name=t -c user.email=t@t commit -q -m "gate-bad change"
+)
+before=$(git -C "$mg/repo" rev-parse HEAD)
+out=$(cd "$mg/repo" && SF_GATE_CMD="echo GATE_RAN_AND_FAILED; exit 1" "$OLDPWD/bin/noodle" worktree merge gate-bad 2>&1); code=$?
+after=$(git -C "$mg/repo" rev-parse HEAD)
+if [ "$code" -ne 0 ] && echo "$out" | grep -q "GATE_RAN_AND_FAILED" && [ "$before" = "$after" ] && ! git -C "$mg/repo" log --oneline | grep -q "gate-bad change"; then
+  echo "  CAUGHT mutant merge-without-gate exit=$code: gate ran and failed, HEAD unchanged $(git -C "$mg/repo" rev-parse --short HEAD)"
+else
+  echo "  SURVIVED mutant merge-without-gate exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+out=$(cd "$mg/repo" && SF_FACTORY_DIR="$mg/empty-factory" "$OLDPWD/bin/noodle" worktree merge gate-bad 2>&1); code=$?
+after2=$(git -C "$mg/repo" rev-parse HEAD)
+if [ "$code" -ne 0 ] && echo "$out" | grep -q "missing" && [ "$before" = "$after2" ]; then
+  echo "  CAUGHT mutant merge-missing-gate-script exit=$code: $(echo "$out" | grep missing | head -n 1)"
+else
+  echo "  SURVIVED mutant merge-missing-gate-script exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
 

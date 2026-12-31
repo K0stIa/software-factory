@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/poteto/noodle/cmdmeta"
+	"github.com/poteto/noodle/loop"
 	"github.com/poteto/noodle/worktree"
 	"github.com/spf13/cobra"
 )
@@ -103,6 +107,11 @@ func newWorktreeMergeCmd() *cobra.Command {
 		Short: cmdmeta.Short("worktree", "merge"),
 		Args:  exactTrimmedArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Every CLI merge passes the deterministic pre-merge gate first; a
+			// failing or missing gate blocks the merge (fail closed).
+			if err := runPreMergeGate(cmd.Context(), strings.TrimSpace(args[0])); err != nil {
+				return err
+			}
 			wApp, err := newWorktreeCommandApp()
 			if err != nil {
 				return err
@@ -184,4 +193,64 @@ func exactTrimmedArgs(n int) cobra.PositionalArgs {
 		}
 		return nil
 	}
+}
+
+// preMergeGate is the deterministic gate every "noodle worktree merge" runs.
+var preMergeGate loop.GateRunner = loop.NewDefaultGateRunner()
+
+// factoryGateDir finds the factory checkout that owns layers/2-agents/noodle-gate.mjs:
+// SF_FACTORY_DIR, else the directory above the noodle binary (bin/noodle).
+func factoryGateDir(root string) string {
+	if d := strings.TrimSpace(os.Getenv("SF_FACTORY_DIR")); d != "" {
+		return d
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		if filepath.Base(dir) == "bin" {
+			return filepath.Dir(dir)
+		}
+	}
+	return root
+}
+
+func runPreMergeGate(ctx context.Context, name string) error {
+	out, err := execGitTopLevel()
+	if err != nil {
+		return fmt.Errorf("pre-merge gate: not inside a git repository: %w", err)
+	}
+	root := out
+	wtPath := worktree.WorktreePath(root, name)
+	if _, real := preMergeGate.(*loop.ShellGateRunner); !real {
+		return preMergeGate.Verify(ctx, loop.GateRequest{OrderID: name, WorktreeName: name, WorktreePath: wtPath, ProjectDir: root})
+	}
+	if _, err := os.Stat(wtPath); err != nil {
+		return fmt.Errorf("pre-merge gate: worktree %q not found at %s: %w", name, wtPath, err)
+	}
+	gate := preMergeGate
+	if _, ok := gate.(*loop.ShellGateRunner); ok {
+		gate = &loop.ShellGateRunner{Command: strings.TrimSpace(os.Getenv("SF_GATE_CMD"))}
+	}
+	if sg, ok := gate.(*loop.ShellGateRunner); ok && sg.Command == "" && strings.TrimSpace(os.Getenv("SF_GATE_CMD")) == "" {
+		script := filepath.Join(factoryGateDir(root), "layers", "2-agents", "noodle-gate.mjs")
+		if _, err := os.Stat(script); err != nil {
+			return fmt.Errorf("deterministic gate script missing at %s: %w", script, err)
+		}
+		gate = &loop.ShellGateRunner{Command: fmt.Sprintf("node %q --repo %q --worktree %q --ticket %q --out %q",
+			script, root, wtPath, name, filepath.Join(root, "evidence", "noodle-merge-gate"))}
+	}
+	if err := gate.Verify(ctx, loop.GateRequest{
+		OrderID:      name,
+		WorktreeName: name,
+		WorktreePath: wtPath,
+		ProjectDir:   root,
+		RuntimeDir:   filepath.Join(root, "evidence", "noodle-merge-gate"),
+	}); err != nil {
+		return fmt.Errorf("merge of %s blocked: %w", name, err)
+	}
+	return nil
+}
+
+func execGitTopLevel() (string, error) {
+	out, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
+	return strings.TrimSpace(string(out)), err
 }
