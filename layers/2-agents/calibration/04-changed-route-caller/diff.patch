@@ -1,0 +1,12 @@
+diff --git a/server/routes/consent.js b/server/routes/consent.js
+--- a/server/routes/consent.js
++++ b/server/routes/consent.js
+@@ -1,5 +1,6 @@
+ export function registerConsent(app) {
+   app.post('/api/v1/consent', (req, res) => {
+-    const { accepted } = req.body;
++    const { accepted, deletionCount } = req.body;
++    if (typeof deletionCount !== 'number') return res.status(400).json({ error: 'deletionCount required' });
+     res.json({ ok: Boolean(accepted), deletionCount });
+   });
+ }

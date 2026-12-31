@@ -1,0 +1,10 @@
+{
+  "id": "cal-05-clean-diff",
+  "outcome": "Return 0 for empty array in sum()",
+  "constraints": [
+    "Minimal change"
+  ],
+  "files": [
+    "src/math.js"
+  ]
+}

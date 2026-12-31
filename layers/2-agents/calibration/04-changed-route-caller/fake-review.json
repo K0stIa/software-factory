@@ -1,0 +1,11 @@
+{
+  "findings": [
+    {
+      "category": "scope-escalation",
+      "severity": "high",
+      "file": "web/src/consentApi.js",
+      "line": 12,
+      "message": "Unchanged caller POST /api/v1/consent omits deletionCount and is outside allowed files."
+    }
+  ]
+}

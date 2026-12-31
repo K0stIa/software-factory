@@ -354,9 +354,9 @@ fi
 echo "--- Mutant: blind diff reviewer FAIL rejects passing ticket ---"
 rv="$tmp/review"
 mkdir -p "$rv"
-printf 'FAIL\n- Counter.tsx:5 weakened assertion in test\n' > "$rv/fail.txt"
+printf '%s\n' '{"findings":[{"category":"test-weakened","severity":"high","file":"Counter.tsx","line":5,"message":"weakened assertion in test"}]}' > "$rv/fail.txt"
 printf 'Looks mostly good to me, probably ship it\n' > "$rv/ambig.txt"
-printf 'PASS\n' > "$rv/pass.txt"
+printf '%s\n' '{"findings":[]}' > "$rv/pass.txt"
 out=$(node layers/2-agents/noodle-run.mjs --mode check --repo "$PWD" --out "$rv/out-fail" --review-file "$rv/fail.txt" 2>&1); code=$?
 if [ "$code" -ne 0 ] && echo "$out" | grep -qF "GATE [FAIL] blind-review:" && [ -f "$rv/out-fail/parked/001-counter-reset/NOTES.md" ]; then
   echo "  CAUGHT mutant blind-review-fail exit=$code: $(echo "$out" | grep -F 'GATE [FAIL] blind-review:')"
@@ -888,10 +888,10 @@ echo "--- Mutant (PR #7): multi-pass blind review catches a single failing pass 
 mp="$tmp/multipass"
 mkdir -p "$mp/repo" "$mp/pass-dir" "$mp/fail-dir"
 for p in bugs-privacy structure comments adversary; do
-  printf "PASS\n" > "$mp/pass-dir/$p.txt"
-  printf "PASS\n" > "$mp/fail-dir/$p.txt"
+  printf '%s\n' '{"findings":[]}' > "$mp/pass-dir/$p.txt"
+  printf '%s\n' '{"findings":[]}' > "$mp/fail-dir/$p.txt"
 done
-printf "FAIL\n- adversary proved crash on empty input\n" > "$mp/fail-dir/adversary.txt"
+printf '%s\n' '{"findings":[{"category":"correctness","severity":"high","file":"app.js","line":1,"message":"adversary proved crash on empty input"}]}' > "$mp/fail-dir/adversary.txt"
 out_p=$(node layers/2-agents/noodle-gate.mjs --repo "$mp/repo" --worktree "$mp/repo" --ticket t-mp-ok --out "$mp/out-ok" --verify "true" --review-passes handoff --review-file "$mp/pass-dir" 2>&1); cp_ok=$?
 out_f=$(node layers/2-agents/noodle-gate.mjs --repo "$mp/repo" --worktree "$mp/repo" --ticket t-mp-fail --out "$mp/out-fail" --verify "true" --review-passes handoff --review-file "$mp/fail-dir" 2>&1); cp_fail=$?
 if [ "$cp_ok" -eq 0 ] && [ "$cp_fail" -ne 0 ] && echo "$out_f" | grep -qF "blind-review (adversary):" && echo "$out_f" | grep -qF "adversary proved crash"; then
@@ -901,6 +901,8 @@ else
 fi
 echo "--- Check: optional parallel worker forks (deterministic fixtures) ---"
 node layers/2-agents/prove-forks.mjs || fail=1
+echo "--- Check: structured review findings, policy thresholds & calibration fixtures ---"
+node layers/2-agents/prove-review-calibration.mjs || fail=1
 
 # Isolated regression checks for fast mode; silent on success to preserve full-mode output.
 if ! sh "$prove_root/layers/2-agents/prove-fast.sh" "$tmp" > "$tmp/prove-fast.log" 2>&1; then
