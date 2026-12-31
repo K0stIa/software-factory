@@ -10,7 +10,7 @@ import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
 import { checkBudget, summarizeLedger, reserveForks, releaseReservation, refreshReservations, readLedger, DEFAULT_LEDGER } from "./ledger.mjs";
 import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
-import { parsePlan, validatePlan } from "./plan.mjs";
+import { parsePlan, validatePlan, parseSingleTicket, validateReplannedTicket, ownerAnswersPath, hashDecision, loadOwnerAnswers } from "./plan.mjs";
 import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, countDiffStats } from "./caps.mjs";
 import { buildDigest } from "./digest.mjs";
 import { runGates, runGateContainer, ensureTargetDeps, ensureTargetBrowsers, resolveGateTimeoutMs } from "./noodle-gate.mjs";
@@ -92,6 +92,8 @@ function parseArgs(argv) {
     branchPrefix: null,
     plan: false,
     planFile: null,
+    replanFile: null,
+    answersFile: null,
     planRounds: 2,
     planDir: null,
     resume: false,
@@ -131,6 +133,8 @@ function parseArgs(argv) {
     else if (a === "--acceptance-rounds") opts.acceptanceRounds = Number(argv[++i]) || 0;
     else if (a === "--plan") opts.plan = true;
     else if (a === "--plan-file") opts.planFile = argv[++i];
+    else if (a === "--replan-file") opts.replanFile = argv[++i];
+    else if (a === "--answers") opts.answersFile = argv[++i];
     else if (a === "--target-branch") opts.targetBranch = argv[++i];
     else if (a === "--gate-timeout-ms") opts.gateTimeoutMs = Number(argv[++i]);
     else if (a === "--worker-timeout-ms") opts.workerTimeoutMs = Number(argv[++i]);
@@ -829,24 +833,149 @@ function queueStatePath(outDir) {
   return path.join(path.resolve(outDir), "queue-state.json");
 }
 
-function loadCompletedTickets(outDir) {
+function loadQueueState(outDir) {
   const p = queueStatePath(outDir);
-  if (!fs.existsSync(p)) return [];
+  if (!fs.existsSync(p)) return { completed: [], appliedAnswers: {} };
   try {
     const data = JSON.parse(fs.readFileSync(p, "utf8"));
-    return Array.isArray(data.completed) ? data.completed.filter((x) => typeof x === "string") : [];
+    const completed = Array.isArray(data.completed) ? data.completed.filter((x) => typeof x === "string") : [];
+    const appliedAnswers = (data.appliedAnswers && typeof data.appliedAnswers === "object" && !Array.isArray(data.appliedAnswers))
+      ? { ...data.appliedAnswers }
+      : {};
+    return { completed, appliedAnswers };
   } catch {
-    return [];
+    return { completed: [], appliedAnswers: {} };
   }
 }
 
-function saveCompletedTickets(outDir, completed) {
+function saveQueueState(outDir, completed, appliedAnswers = {}) {
   const dir = path.resolve(outDir);
   fs.mkdirSync(dir, { recursive: true });
   const p = queueStatePath(dir);
   const tmp = p + ".tmp." + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify({ completed: Array.from(new Set(completed)), updatedAt: new Date().toISOString() }, null, 2) + "\n");
+  fs.writeFileSync(tmp, JSON.stringify({
+    completed: Array.from(new Set(completed)),
+    appliedAnswers,
+    updatedAt: new Date().toISOString(),
+  }, null, 2) + "\n");
   fs.renameSync(tmp, p);
+}
+
+function replanTicketPrompt(ticket, answer, parkedNotes, errors, previous) {
+  const lines = [
+    "You are the Lead agent. You NEVER write code and you cannot write files.",
+    "The owner answered a scope or planning question for an existing ticket. Inspect the repository read-only to find the exact files, callers, and tests affected by the owner's decision, then output the updated ticket JSON.",
+    "Output ONLY one JSON object, no prose, no code fence.",
+    "Rules:",
+    "- Keep the exact same id (" + JSON.stringify(ticket.id) + ").",
+    "- Update outcome, files, constraints, verify, acceptance, and budgetUsd as needed to reflect the owner's decision.",
+    "- Keep constraints and verify as non-empty arrays, and budgetUsd as a positive number within the remaining budget cap.",
+    "- Preserve all existing verify commands from the original ticket (you may add new verify commands, never remove existing ones).",
+    "- Do not weaken unrelated assertions or loosen security/privacy constraints.",
+    "Original ticket:",
+    JSON.stringify(ticket, null, 2),
+    "Owner decision:",
+    redactSecrets(answer.decision),
+  ];
+  if (parkedNotes) {
+    lines.push("Previous parked notes / failure context:", parkedNotes.slice(0, 4000));
+  }
+  if (errors && errors.length > 0) {
+    lines.push("Your previous re-planned ticket was rejected by the deterministic validator. Fix every error and output the full corrected ticket JSON:");
+    lines.push(...errors.map((e) => "- " + e));
+    if (previous) lines.push("Previous output:", JSON.stringify(previous));
+  }
+  return lines.join("\n");
+}
+
+function replanTicketWithAnswer(ticket, answer, opts, repoRoot, outRoot, appliedAnswers, completedOrder, queueTickets) {
+  const knownIds = new Set(queueTickets.map((x) => x.id));
+  const answerHash = hashDecision(answer.decision + "::" + JSON.stringify(ticket));
+  const replanDir = path.join(outRoot, "replanned");
+  const replanPath = path.join(replanDir, ticket.id + ".json");
+  if (appliedAnswers[ticket.id] === answerHash && fs.existsSync(replanPath)) {
+    const saved = JSON.parse(fs.readFileSync(replanPath, "utf8"));
+    const curSummary = summarizeLedger(path.resolve(opts.ledger), opts.budgetUsd);
+    const curRemaining = Math.max(0, curSummary.budgetUsd - curSummary.totalUsd);
+    const check = validateReplannedTicket(saved, ticket, { remainingUsd: curRemaining, forks: saved.forks || opts.forks, knownIds, queueTickets });
+    if (check.ok) {
+      console.log("REPLAN SKIP: " + ticket.id + " answer already applied (reusing " + replanPath + ")");
+      return { ok: true, ticket: saved, reused: true };
+    }
+  }
+
+  const notesPath = path.join(outRoot, "parked", ticket.id, "NOTES.md");
+  const parkedNotes = fs.existsSync(notesPath) ? redactSecrets(fs.readFileSync(notesPath, "utf8")) : "";
+
+  let candidate = null;
+  let verdict = null;
+  let errors = [];
+  let previous = null;
+  const maxRounds = opts.replanFile ? 1 : (1 + opts.planRounds);
+  for (let round = 1; round <= maxRounds; round++) {
+    const summary = summarizeLedger(path.resolve(opts.ledger), opts.budgetUsd);
+    const remainingUsd = Math.max(0, summary.budgetUsd - summary.totalUsd);
+    let raw = "";
+    if (opts.replanFile) {
+      const rp = path.resolve(opts.replanFile);
+      const target = fs.existsSync(rp) && fs.statSync(rp).isDirectory() ? path.join(rp, ticket.id + ".json") : rp;
+      raw = fs.readFileSync(target, "utf8");
+    } else {
+      if (remainingUsd <= 0) {
+        verdict = { ok: false, errors: ["no remaining budget for lead replan ($0.00 left)"] };
+        break;
+      }
+      const leadRun = dispatchAgent({
+        role: "lead",
+        cli: opts.acceptCli,
+        model: opts.acceptModel,
+        workDir: repoRoot,
+        prompt: replanTicketPrompt(ticket, answer, parkedNotes, errors, previous),
+        budgetUsd: Math.min(1.5, remainingUsd),
+        name: "replan-" + ticket.id,
+        ledger: opts.ledger,
+        timeoutMs: 660000,
+      });
+      fs.mkdirSync(outRoot, { recursive: true });
+      fs.writeFileSync(path.join(outRoot, "replan-" + ticket.id + "-r" + round + ".log"), redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")));
+      if (leadRun.status !== 0) {
+        errors = ["lead exited " + leadRun.status];
+        console.log("REPLAN ROUND " + round + " (" + ticket.id + "): lead failed (exit " + leadRun.status + ")");
+        if (leadRun.status === 2) { verdict = { ok: false, errors }; break; }
+        continue;
+      }
+      raw = leadRun.stdout;
+    }
+    try {
+      candidate = parseSingleTicket(raw);
+      const postSummary = summarizeLedger(path.resolve(opts.ledger), opts.budgetUsd);
+      const postRemainingUsd = Math.max(0, postSummary.budgetUsd - postSummary.totalUsd);
+      verdict = validateReplannedTicket(candidate, ticket, { remainingUsd: postRemainingUsd, forks: candidate.forks || opts.forks, knownIds, queueTickets });
+    } catch (err) {
+      candidate = null;
+      verdict = { ok: false, errors: ["replan is not valid JSON: " + err.message] };
+    }
+    console.log("REPLAN ROUND " + round + " (" + ticket.id + "): " + (verdict.ok ? "VALID" : "INVALID errors=" + verdict.errors.length));
+    for (const e of verdict.errors) console.log("  ERROR " + e);
+    if (verdict.ok) break;
+    errors = verdict.errors;
+    previous = candidate;
+  }
+
+  if (!verdict || !verdict.ok || !candidate) {
+    const msg = verdict ? verdict.errors.join("; ") : "lead failed";
+    console.error("REPLAN REFUSED: " + ticket.id + " (" + msg + ")");
+    return { ok: false, errors: verdict ? verdict.errors : ["lead failed"] };
+  }
+
+  fs.mkdirSync(replanDir, { recursive: true });
+  const tmp = replanPath + ".tmp." + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(candidate, null, 2) + "\n");
+  fs.renameSync(tmp, replanPath);
+  appliedAnswers[ticket.id] = answerHash;
+  saveQueueState(outRoot, completedOrder, appliedAnswers);
+  console.log("REPLAN APPLIED: " + ticket.id + " -> " + replanPath + " (budgetUsd=$" + candidate.budgetUsd + ")");
+  return { ok: true, ticket: candidate, reused: false };
 }
 async function runQueue(opts) {
   const queueDir = path.resolve(opts.queue);
@@ -860,11 +989,34 @@ async function runQueue(opts) {
   const blockedSet = new Set();
   const escalated = new Set();
   const order = [];
+  const outRoot = path.resolve(opts.outDir);
+  const repoRoot = path.resolve(opts.repo);
+  const queueState = opts.resume ? loadQueueState(outRoot) : { completed: [], appliedAnswers: {} };
+  const appliedAnswers = queueState.appliedAnswers;
   if (opts.resume) {
     const validIds = new Set(tickets.map((t) => t.id));
-    const prev = loadCompletedTickets(opts.outDir).filter((id) => validIds.has(id));
+    const prev = queueState.completed.filter((id) => validIds.has(id));
     for (const id of prev) { done.add(id); order.push(id); }
     if (prev.length > 0) console.log("RESUME: skipping already-completed tickets: " + prev.join(","));
+  }
+  const answersPath = opts.answersFile ? path.resolve(opts.answersFile) : ownerAnswersPath(outRoot);
+  if (opts.answersFile && !fs.existsSync(answersPath)) {
+    throw new Error("--answers file not found: " + answersPath);
+  }
+  const ownerAnswers = loadOwnerAnswers(answersPath);
+  if (ownerAnswers.size > 0) {
+    for (let i = 0; i < tickets.length; i++) {
+      const t = tickets[i];
+      if (done.has(t.id)) continue;
+      const ans = ownerAnswers.get(t.id);
+      if (!ans) continue;
+      const rep = replanTicketWithAnswer(t, ans, opts, repoRoot, outRoot, appliedAnswers, order, tickets);
+      if (!rep.ok) {
+        failed.add(t.id);
+      } else {
+        tickets[i] = rep.ticket;
+      }
+    }
   }
   const deadlineMs = parseStopDeadline({ stopAt: opts.stopAt, maxMinutes: opts.maxMinutes });
 
@@ -904,12 +1056,11 @@ async function runQueue(opts) {
     }
     const t = ready[0];
     const res = await runSingleTicket(t, opts);
-    if (res.status === "done") { done.add(t.id); order.push(t.id); saveCompletedTickets(opts.outDir, order); }
+    if (res.status === "done") { done.add(t.id); order.push(t.id); saveQueueState(outRoot, order, appliedAnswers); fs.rmSync(path.join(outRoot, "parked", t.id), { recursive: true, force: true }); }
     else if (res.status === "scope_escalation") { parked.add(t.id); escalated.add(t.id); }
     else { failed.add(t.id); }
   }
 
-  const outRoot = path.resolve(opts.outDir);
   fs.mkdirSync(outRoot, { recursive: true });
   const summary = { total: tickets.length, done: order, failed: Array.from(failed), parked: Array.from(parked), blocked: Array.from(blockedSet) };
   fs.writeFileSync(path.join(outRoot, "queue-summary.json"), JSON.stringify(summary, null, 2) + "\n");

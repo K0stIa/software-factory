@@ -2,11 +2,13 @@
 // Lead planning: deterministic validator for the ticket DAG the lead writes from SPEC.md.
 // Checks: ticket schema, unique ids, known dependencies, acyclic DAG,
 // budget sum <= remaining cap, and coverage of every acceptance checklist item.
+import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 
 const REQUIRED_FIELDS = ["id", "outcome", "constraints", "verify", "budgetUsd"];
 
-function validateTicket(ticket) {
+export function validateTicket(ticket) {
   if (!ticket || typeof ticket !== "object") throw new Error("ticket must be an object");
   for (const f of REQUIRED_FIELDS) {
     if (ticket[f] === undefined || ticket[f] === null || ticket[f] === "") throw new Error("Ticket missing required field: " + f);
@@ -114,6 +116,124 @@ export function validatePlan(tickets, { checklist, remainingUsd, forks = 1 }) {
     if (hit.length === 0) errors.push("coverage: acceptance item " + item.id + " is not covered by any ticket");
   }
   return { ok: errors.length === 0, errors, coverage, budgetSum: Math.round(sum * 10000) / 10000 };
+}
+
+
+export function parseSingleTicket(text) {
+  const raw = String(text || "");
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error("replan: no JSON object found");
+  const obj = JSON.parse(raw.slice(start, end + 1));
+  if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+    if (obj.ticket && typeof obj.ticket === "object" && !Array.isArray(obj.ticket)) return obj.ticket;
+    if (Array.isArray(obj.tickets) && obj.tickets.length === 1) return obj.tickets[0];
+    return obj;
+  }
+  throw new Error("replan: expected a single ticket JSON object");
+}
+
+export function validateReplannedTicket(candidate, originalTicket, { remainingUsd = Infinity, forks = 1, knownIds = null, queueTickets = null } = {}) {
+  const errors = [];
+  try {
+    validateTicket(candidate);
+  } catch (err) {
+    errors.push(err.message);
+  }
+  if (candidate && typeof candidate === "object") {
+    if (originalTicket && candidate.id !== originalTicket.id) {
+      errors.push("replanned ticket id must stay " + originalTicket.id + " (got " + candidate.id + ")");
+    }
+    if (candidate.files !== undefined && (!Array.isArray(candidate.files) || candidate.files.some((f) => typeof f !== "string" || !f.trim()))) {
+      errors.push("ticket files must be an array of non-empty strings");
+    }
+    if (candidate.acceptance !== undefined && (!Array.isArray(candidate.acceptance) || candidate.acceptance.some((a) => typeof a !== "string" || !a.trim()))) {
+      errors.push("ticket acceptance must be an array of non-empty strings");
+    }
+    if (originalTicket && Array.isArray(originalTicket.verify) && originalTicket.verify.length > 0 && Array.isArray(candidate.verify)) {
+      const nextVerify = new Set(candidate.verify.map((v) => String(v).trim()));
+      for (const cmd of originalTicket.verify) {
+        const trimmed = String(cmd).trim();
+        if (trimmed && !nextVerify.has(trimmed)) {
+          errors.push("replanned ticket dropped original verify command: " + trimmed);
+        }
+      }
+    }
+    if (originalTicket && Array.isArray(originalTicket.covers) && originalTicket.covers.length > 0) {
+      const nextCovers = new Set(Array.isArray(candidate.covers) ? candidate.covers.map(String) : []);
+      for (const item of originalTicket.covers) {
+        if (!nextCovers.has(String(item))) {
+          errors.push("replanned ticket dropped covered checklist item: " + item);
+        }
+      }
+    }
+    if (Array.isArray(candidate.dependsOn) && candidate.dependsOn.includes(candidate.id)) {
+      errors.push("ticket cannot depend on itself: " + candidate.id);
+    }
+    if (knownIds && Array.isArray(candidate.dependsOn)) {
+      for (const dep of candidate.dependsOn) {
+        if (!knownIds.has(dep)) errors.push("ticket dependsOn unknown id: " + dep);
+      }
+    }
+    if (Array.isArray(queueTickets) && queueTickets.length > 0) {
+      const substituted = queueTickets.map((t) => (t.id === candidate.id ? candidate : t));
+      const cycle = findCycle(substituted);
+      if (cycle) {
+        errors.push("replanned ticket introduces dependency cycle: " + cycle.join(" -> "));
+      }
+    }
+    const effectiveForks = Math.max(1, Number(candidate.forks) || Number(forks) || 1);
+    if (typeof candidate.budgetUsd === "number" && Number.isFinite(candidate.budgetUsd) && Number.isFinite(remainingUsd)) {
+      const effectiveBudget = candidate.budgetUsd * effectiveForks;
+      if (effectiveBudget > remainingUsd + 1e-6) {
+        errors.push("replanned ticket budget $" + effectiveBudget.toFixed(2) + " exceeds remaining cap $" + remainingUsd.toFixed(2));
+      }
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+export function ownerAnswersPath(outDir) {
+  return path.join(path.resolve(outDir), "owner-answers.json");
+}
+
+export function hashDecision(decision) {
+  return crypto.createHash("sha256").update(String(decision || "").trim()).digest("hex");
+}
+
+export function loadOwnerAnswers(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return new Map();
+  const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  const list = Array.isArray(data) ? data : (Array.isArray(data && data.answers) ? data.answers : null);
+  if (!list) throw new Error("owner-answers: expected { answers: [...] }");
+  const map = new Map();
+  for (const item of list) {
+    if (!item || typeof item.ticketId !== "string" || !item.ticketId.trim()) continue;
+    if (typeof item.decision !== "string" || !item.decision.trim()) continue;
+    map.set(item.ticketId.trim(), {
+      ticketId: item.ticketId.trim(),
+      decision: item.decision.trim(),
+      answeredAt: item.answeredAt || null,
+    });
+  }
+  return map;
+}
+
+export function saveOwnerAnswer(outDir, { ticketId, decision }) {
+  if (typeof ticketId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(ticketId)) {
+    throw new Error("Invalid --ticket id: " + ticketId);
+  }
+  const trimmed = String(decision || "").trim();
+  if (!trimmed) throw new Error("Owner answer --text must be non-empty");
+  const dir = path.resolve(outDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const filePath = ownerAnswersPath(dir);
+  const map = loadOwnerAnswers(filePath);
+  map.set(ticketId, { ticketId, decision: trimmed, answeredAt: new Date().toISOString() });
+  const tmp = filePath + ".tmp." + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify({ answers: Array.from(map.values()) }, null, 2) + "\n");
+  fs.renameSync(tmp, filePath);
+  return filePath;
 }
 
 function arg(name, fallback) {

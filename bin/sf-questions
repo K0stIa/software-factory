@@ -1,19 +1,29 @@
 #!/usr/bin/env node
-// Host-side collector for pending owner questions from questions.md and parked/*/NOTES.md.
+// Host-side collector for pending owner questions from questions.md and parked/*/NOTES.md,
+// and writer for owner decisions into <out>/owner-answers.json.
 import fs from "node:fs";
 import path from "node:path";
+import { loadOwnerAnswers, ownerAnswersPath, saveOwnerAnswer } from "../layers/2-agents/plan.mjs";
+
+function usage() {
+  console.log("usage:");
+  console.log("  sf-questions --out <evidence-dir> [--repo <repo-dir>] [--json]");
+  console.log("  sf-questions answer --out <evidence-dir> --ticket <ticket-id> (--text <decision> | --text-file <file>)");
+}
 
 function parseArgs(argv) {
-  const opts = { out: "evidence/layer2", repo: null, json: false };
-  for (let i = 2; i < argv.length; i++) {
+  const isAnswer = argv[2] === "answer";
+  const opts = { cmd: isAnswer ? "answer" : "list", out: "evidence/layer2", repo: null, json: false, ticket: null, text: null, textFile: null };
+  for (let i = isAnswer ? 3 : 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--out") opts.out = argv[++i];
     else if (a === "--repo") opts.repo = argv[++i];
     else if (a === "--json") opts.json = true;
-    else if (a === "--help" || a === "-h") {
-      console.log("usage: sf-questions --out <evidence-dir> [--repo <repo-dir>] [--json]");
-      process.exit(0);
-    } else {
+    else if (a === "--ticket") opts.ticket = argv[++i];
+    else if (a === "--text") opts.text = argv[++i];
+    else if (a === "--text-file") opts.textFile = argv[++i];
+    else if (a === "--help" || a === "-h") { usage(); process.exit(0); }
+    else {
       console.error("SF-QUESTIONS ERROR: unknown argument " + a);
       process.exit(2);
     }
@@ -32,13 +42,19 @@ function collectQuestionsFile(filePath, items) {
   }
 }
 
-function collectParkedNotes(outDir, items) {
+function collectParkedNotes(outDir, ownerAnswers, items) {
   const parkedRoot = path.join(outDir, "parked");
   if (!fs.existsSync(parkedRoot)) return;
   const entries = fs.readdirSync(parkedRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name));
   for (const ent of entries) {
     const notesPath = path.join(parkedRoot, ent.name, "NOTES.md");
     if (!fs.existsSync(notesPath)) continue;
+    const ans = ownerAnswers.get(ent.name);
+    if (ans && ans.answeredAt) {
+      const ansMs = Date.parse(ans.answeredAt);
+      const noteMs = fs.statSync(notesPath).mtimeMs;
+      if (Number.isFinite(ansMs) && noteMs <= ansMs) continue;
+    }
     const raw = fs.readFileSync(notesPath, "utf8").trim();
     if (!raw) continue;
     const reason = (raw.match(/reason[:\s]+([^\n]+)/i) || [])[1] || "parked";
@@ -55,6 +71,19 @@ function collectParkedNotes(outDir, items) {
 function main() {
   const opts = parseArgs(process.argv);
   const outDir = path.resolve(opts.out);
+  if (opts.cmd === "answer") {
+    const decision = opts.textFile ? fs.readFileSync(path.resolve(opts.textFile), "utf8") : opts.text;
+    try {
+      const savedPath = saveOwnerAnswer(outDir, { ticketId: opts.ticket, decision });
+      console.log("ANSWER SAVED: " + opts.ticket + " -> " + savedPath);
+    } catch (err) {
+      console.error("SF-QUESTIONS ERROR: " + (err.message || err));
+      process.exit(2);
+    }
+    return;
+  }
+
+  const ownerAnswers = loadOwnerAnswers(ownerAnswersPath(outDir));
   const items = [];
   const outQ = path.join(outDir, "questions.md");
   collectQuestionsFile(outQ, items);
@@ -62,7 +91,7 @@ function main() {
     const repoQ = path.join(path.resolve(opts.repo), "questions.md");
     if (repoQ !== outQ) collectQuestionsFile(repoQ, items);
   }
-  collectParkedNotes(outDir, items);
+  collectParkedNotes(outDir, ownerAnswers, items);
 
   if (opts.json) {
     console.log(JSON.stringify({ count: items.length, items }, null, 2));
