@@ -57,7 +57,7 @@ make break-6      # fresh agent tries to break the demo app with video in eviden
 make down         # stop and remove the sf stack
 ```
 
-If `check-4` or `check-5` prints `FAIL native binding missing: <package>`, `npm ci` exited 0 but left out a glibc native binding (seen intermittently, root cause not reproduced in 13 warm and cold runs). Rerun `npm ci`. This check only names the missing package; it does not fix the install.
+If `check-4` or `check-5` prints `FAIL native binding missing: <package>`, `npm ci` exited 0 but left out a glibc native binding (seen intermittently, the missing glibc package was not reproduced in 17 successful npm ci runs, 12 with a warm cache and 5 with a cold cache; one further warm run failed with npm ETIMEDOUT and an empty node_modules). Rerun `npm ci`. This check only names the missing package; it does not fix the install.
 
 ## Optional parallel forks
 
