@@ -15,6 +15,7 @@ import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, coun
 import { buildDigest } from "./digest.mjs";
 import { runGates, runGateContainer, ensureTargetDeps, ensureTargetBrowsers, resolveGateTimeoutMs } from "./noodle-gate.mjs";
 import { buildBlindReviewPrompt, formatFinding, loadReviewPolicy, parseReviewVerdict } from "./review.mjs";
+import { collectCallSites } from "./callsites.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
 const NOODLE_BIN = path.join(FACTORY_DIR, "bin", "noodle");
@@ -426,6 +427,7 @@ async function runOneTicket(ticket, opts) {
     }
 
     // 4. Deterministic pre-merge gates (diff-cap, Layers 4/5/6, optional blind review)
+    fs.rmSync(path.join(outRoot, ticket.id, "result.json"), { force: true });
     gateCode = await runGates({
       repo: repoRoot,
       worktree: workDir,
@@ -447,6 +449,12 @@ async function runOneTicket(ticket, opts) {
       verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
     });
     if (gateCode === 0) break;
+    let gateStatus = "rejected";
+    try { gateStatus = JSON.parse(fs.readFileSync(path.join(outRoot, ticket.id, "result.json"), "utf8")).status || "rejected"; } catch {}
+    if (gateStatus === "scope_escalation") {
+      console.error("LEAD STATUS: SCOPE_ESCALATION ticket " + ticket.id + " (parked for owner decision; no retry)");
+      return { status: "scope_escalation", exitCode: 1 };
+    }
     lastGateFailure = readGateFailure(outRoot, ticket.id);
     if (attempt < maxAttempts) console.log("RETRY: attempt " + attempt + "/" + maxAttempts + " failed gates");
     if (lastGateFailure && lastGateFailure === previousGateFailure) {
@@ -564,7 +572,7 @@ async function reviewFork(ticket, f, opts, round, ledger) {
   } else {
     const rr = await dispatchAgentAsync({
       role: "lead", cli: opts.reviewCli || "claude", model: opts.reviewModel || "claude-sonnet-5-5",
-      workDir: f.workDir, prompt: buildBlindReviewPrompt(ticket, f.diffText),
+      workDir: f.workDir, prompt: buildBlindReviewPrompt(ticket, f.diffText, { callSites: redactSecrets(collectCallSites(f.workDir, f.diffText).text) }),
       budgetUsd: Math.min(0.5, ticket.budgetUsd), name: ticket.id + "-" + f.id + "-review", ledger, timeoutMs: 180000,
     });
     raw = (rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : "");
@@ -738,7 +746,7 @@ async function runForkedTicket(ticket, opts, count) {
         reviewRound++;
         const rev = await reviewFork(ticket, f, opts, reviewRound, ledgerPath);
         f.gates = [...f.gates, { cmd: "blind-review", ok: rev.ok, code: rev.ok ? 0 : 1 }];
-        f.review = rev.ok ? "PASS" : "FAIL";
+        f.review = rev.ok ? "PASS" : (rev.verdict || "FAIL");
         console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review " + f.id + ": " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
         if (!rev.ok) { f.allPass = false; f.failure = "blind-review FAIL: " + rev.findings.join("; "); continue; }
       }
@@ -771,9 +779,11 @@ async function runForkedTicket(ticket, opts, count) {
     if (fs.existsSync(path.join(chosen.outDir, "worker.diff"))) fs.copyFileSync(path.join(chosen.outDir, "worker.diff"), path.join(ticketOut, "worker.diff"));
 
     if (!winner) {
-      parkTicket(outRoot, ticket, { reason: "gate_failed", diffText: redactSecrets(chosen.diffText), diffStats: chosen.diffStats, failedGate: "all " + count + " forks failed" });
-      console.error("LEAD STATUS: REJECTED ticket " + ticket.id + " (no fork passed; parked)");
-      return { status: "rejected", exitCode: 1 };
+      const onlyEscalated = ranked.length > 0 && ranked.every((f) => f.review === "SCOPE_ESCALATION");
+      const parkReason = onlyEscalated ? "scope_escalation" : "gate_failed";
+      parkTicket(outRoot, ticket, { reason: parkReason, diffText: redactSecrets(chosen.diffText), diffStats: chosen.diffStats, failedGate: onlyEscalated ? String(chosen.failure || "scope escalation") : ("all " + count + " forks failed") });
+      console.error("LEAD STATUS: " + (onlyEscalated ? "SCOPE_ESCALATION" : "REJECTED") + " ticket " + ticket.id + " (parked)");
+      return { status: onlyEscalated ? "scope_escalation" : "rejected", exitCode: 1 };
     }
     console.log("FORK WINNER: " + winner.id + " (net diff " + (winner.diffStats.added - winner.diffStats.removed) + ", gates " + Math.round(winner.gateMs) + "ms, cost $" + winner.costUsd.toFixed(4) + ")");
 
@@ -848,6 +858,7 @@ async function runQueue(opts) {
   const failed = new Set();
   const parked = new Set();
   const blockedSet = new Set();
+  const escalated = new Set();
   const order = [];
   if (opts.resume) {
     const validIds = new Set(tickets.map((t) => t.id));
@@ -873,9 +884,20 @@ async function runQueue(opts) {
     );
     if (ready.length === 0) {
       const blocked = tickets.filter((t) => !done.has(t.id) && !failed.has(t.id) && !parked.has(t.id));
-      if (failed.size === 0) throw new Error("Queue deadlock: " + blocked.map((t) => t.id).join(", "));
+      const byId = new Map(tickets.map((t) => [t.id, t]));
+      const hasUnmetFailedDep = (id, seen = new Set()) => {
+        if (seen.has(id)) return false;
+        seen.add(id);
+        const t = byId.get(id);
+        for (const dep of (t && t.dependsOn) || []) {
+          if (failed.has(dep) || parked.has(dep) || hasUnmetFailedDep(dep, seen)) return true;
+        }
+        return false;
+      };
+      const cycleTickets = blocked.filter((t) => !hasUnmetFailedDep(t.id));
+      if (cycleTickets.length > 0) throw new Error("Queue deadlock: " + cycleTickets.map((t) => t.id).join(", "));
       for (const t of blocked) {
-        parkTicket(path.resolve(opts.outDir), t, { reason: "dependency_failed", failedGate: "blocked by failed dependency" });
+        parkTicket(path.resolve(opts.outDir), t, { reason: "dependency_failed", failedGate: "blocked by failed or parked dependency" });
         blockedSet.add(t.id);
       }
       break;
@@ -883,6 +905,7 @@ async function runQueue(opts) {
     const t = ready[0];
     const res = await runSingleTicket(t, opts);
     if (res.status === "done") { done.add(t.id); order.push(t.id); saveCompletedTickets(opts.outDir, order); }
+    else if (res.status === "scope_escalation") { parked.add(t.id); escalated.add(t.id); }
     else { failed.add(t.id); }
   }
 
@@ -892,7 +915,7 @@ async function runQueue(opts) {
   fs.writeFileSync(path.join(outRoot, "queue-summary.json"), JSON.stringify(summary, null, 2) + "\n");
   buildDigest({ outDir: outRoot, ledgerPath: opts.ledger });
   console.log("QUEUE SUMMARY: done=" + order.join(",") + " failed=" + Array.from(failed).join(",") + " parked=" + Array.from(parked).join(","));
-  return failed.size === 0 ? 0 : 1;
+  return (failed.size === 0 && escalated.size === 0) ? 0 : 1;
 }
 
 function runPlanFile(opts) {
