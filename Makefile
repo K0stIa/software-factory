@@ -43,6 +43,10 @@ check-2: build-noodle
 prove-2:
 	sh layers/2-agents/prove.sh
 
+.PHONY: prove-2-fast
+prove-2-fast:
+	sh layers/2-agents/prove.sh --fast
+
 demo-2:
 	node layers/2-agents/noodle-run.mjs --mode demo --out evidence/layer2-demo
 

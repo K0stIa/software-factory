@@ -14,6 +14,9 @@ Status: built.
 
 - `make check-2` — deterministic verification of read-only lead, budget check, isolated worker container, and gates 4/5/6.
 - `make prove-2` — proves clean head passes, a worker breaking Layer 4 is rejected by the lead, and an over-budget ledger is refused.
+- Quick iteration: sh layers/2-agents/prove.sh --fast (or make prove-2-fast). Returns a cached PASS if nothing changed since the last passing full run; runs only the head check for docs or layers 0/1/3/7; for every other change, or when there is no merge base with origin/main, runs all checks and mutants.
+- Final verification (Dn, before review): always run the default full mode, sh layers/2-agents/prove.sh (make prove-2), which runs every check and mutant.
+- Both modes use tmpfs (/dev/shm) for scratch files when at least 600 MiB is free there, otherwise /tmp (SF_PROVE_TMPDIR=/tmp uses disk). On the same filesystem, npm dependencies are hard-linked from ~/.cache/sf-prove/npm (SF_PROVE_NO_NPM_CACHE=1 disables this). Go uses its default persistent GOCACHE and GOMODCACHE.
 - `make demo-2` — runs ticket `001-counter-reset` end-to-end with a real model (`claude-haiku-5-5`), writing diff, gate results, and Playwright video to `evidence/layer2-demo/`.
 
 ## Lead planning (default for live runs)
