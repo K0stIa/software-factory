@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/poteto/noodle/dispatcher"
 	"github.com/spf13/cobra"
@@ -57,7 +59,11 @@ func newDispatchCmd(_ *App) *cobra.Command {
 				name = role
 			}
 			d := dispatcher.NewPodmanDispatcher(dispatcher.PodmanDispatcherConfig{ProjectDir: abs, RuntimeDir: runtimeDir})
-			sess, err := d.Dispatch(cmd.Context(), dispatcher.DispatchRequest{
+			// Node sends SIGTERM on timeout; cancel the session so the dispatcher
+			// removes the container, deletes staged auth and settles the ledger.
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			sess, err := d.Dispatch(ctx, dispatcher.DispatchRequest{
 				Name:         name,
 				Prompt:       prompt,
 				Provider:     provider,

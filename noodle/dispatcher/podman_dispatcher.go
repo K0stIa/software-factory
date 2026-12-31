@@ -361,6 +361,17 @@ func (d *PodmanDispatcher) Dispatch(ctx context.Context, req DispatchRequest) (S
 			}
 		}
 		costUSD := extractCostUSD(stdoutBuf.Bytes())
+		if ctx.Err() != nil {
+			container := "sf-noodle-" + sanitizePodmanName(sessionID)
+			_ = exec.Command("podman", "rm", "-f", "-t", "0", container).Run()
+			status = StatusFailed
+			reason = "agent session canceled: " + ctx.Err().Error()
+			exitCode = 1
+			// An interrupted agent has no final cost report; charge its reserved cap.
+			if costUSD == 0 {
+				costUSD = capUSD
+			}
+		}
 		d.finalizeBudget(reservationID, req, costUSD, exitCode)
 		sess.mu.Lock()
 		sess.totalCost = costUSD

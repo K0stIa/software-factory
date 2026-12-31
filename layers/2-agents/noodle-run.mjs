@@ -279,7 +279,7 @@ async function runSingleTicket(ticket, opts) {
       });
       fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
       if (ar.status !== 0) {
-        console.error("WORKER FAILED exit=" + ar.status);
+        console.error("WORKER FAILED exit=" + ar.status + (ar.error ? " (" + ar.error.message + ")" : ""));
         return { status: "rejected", exitCode: ar.status === 2 ? 2 : 1 };
       }
       console.log("PASS worker finished (attempt " + attempt + "/" + maxAttempts + ")");
