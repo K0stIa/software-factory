@@ -79,6 +79,7 @@ function parseArgs(argv) {
     maxMinutes: null,
     review: false,
     reviewFile: null,
+    reviewPasses: process.env.SF_REVIEW_PASSES || null,
     acceptance: false,
     acceptanceChecklist: null,
     acceptanceRounds: 2,
@@ -117,6 +118,7 @@ function parseArgs(argv) {
     else if (a === "--max-minutes") opts.maxMinutes = Number(argv[++i]);
     else if (a === "--review") opts.review = true;
     else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
+    else if (a === "--review-passes") { opts.reviewPasses = argv[++i]; opts.review = true; }
     else if (a === "--acceptance") opts.acceptance = true;
     else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
     else if (a === "--acceptance-rounds") opts.acceptanceRounds = Number(argv[++i]) || 0;
@@ -378,6 +380,7 @@ async function runOneTicket(ticket, opts) {
       maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
       review: opts.review,
       reviewFile: opts.reviewFile,
+      reviewPasses: ticket.reviewPasses || opts.reviewPasses || null,
       reviewCli: opts.reviewCli || "claude",
       reviewModel: opts.reviewModel || null,
       ledger: opts.ledger,

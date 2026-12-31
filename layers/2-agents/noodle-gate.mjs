@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { countDiffStats, parkTicket } from "./caps.mjs";
-import { buildBlindReviewPrompt, parseReviewVerdict, runBlindReview } from "./review.mjs";
+import { buildBlindReviewPrompt, buildReviewPassPrompt, parseReviewPasses, parseReviewVerdict, runBlindReview } from "./review.mjs";
 import { checkAcceptance, parseChecklist } from "./acceptance.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
@@ -36,6 +36,7 @@ function parseArgs(argv) {
     reviewFile: null,
     reviewCli: "claude",
     reviewModel: null,
+    reviewPasses: null,
     ledger: null,
     acceptanceChecklist: null,
     verify: null,
@@ -52,6 +53,7 @@ function parseArgs(argv) {
     else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
     else if (a === "--review-cli") opts.reviewCli = argv[++i];
     else if (a === "--review-model") opts.reviewModel = argv[++i];
+    else if (a === "--review-passes") { opts.reviewPasses = argv[++i]; opts.review = true; }
     else if (a === "--ledger") opts.ledger = argv[++i];
     else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
     else if (a === "--gate-timeout-ms") opts.gateTimeoutMs = Number(argv[++i]);
@@ -289,35 +291,64 @@ export async function runGates(opts) {
   }
 
   if (allPass && (opts.review || opts.reviewFile)) {
-    let rev;
-    if (opts.reviewFile) {
-      rev = await runBlindReview({
-        ticket: { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] },
-        diffText,
-        workerCopy: worktreeRoot,
-        ticketOutDir: ticketOut,
-        round: 1,
-        reviewFile: opts.reviewFile,
-        redactSecrets,
-      });
-    } else {
-      const cli = opts.reviewCli || "claude";
-      const model = opts.reviewModel || REVIEW_LEAD_MODELS[cli] || REVIEW_LEAD_MODELS.claude;
-      const rr = dispatchBlindReview({
-        worktree: worktreeRoot,
-        prompt: buildBlindReviewPrompt({ id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText),
-        cli, model, ledger: opts.ledger, name: opts.ticket + "-review",
-      });
-      const raw = redactSecrets((rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : ""));
-      fs.writeFileSync(path.join(ticketOut, "review-round-1.txt"), raw);
-      const parsed = rr.status === 0 ? parseReviewVerdict(raw) : { verdict: "FAIL", findings: ["reviewer dispatch failed (exit " + rr.status + "): " + raw.slice(0, 300)] };
-      rev = { ok: parsed.verdict === "PASS", ...parsed };
+    const passes = parseReviewPasses(opts.reviewPasses || process.env.SF_REVIEW_PASSES);
+    const reviewFiles = opts.reviewFile ? String(opts.reviewFile).split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const failFindings = [];
+    for (let pi = 0; pi < passes.length; pi++) {
+      const pass = passes[pi];
+      let rev;
+      if (reviewFiles.length > 0) {
+        let fileForPass = reviewFiles[Math.min(pi, reviewFiles.length - 1)];
+        const resolved = path.resolve(fileForPass);
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+          fileForPass = path.join(resolved, pass + ".txt");
+        }
+        rev = await runBlindReview({
+          ticket: { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] },
+          diffText,
+          workerCopy: worktreeRoot,
+          ticketOutDir: ticketOut,
+          round: pi + 1,
+          reviewFile: fileForPass,
+          redactSecrets,
+        });
+        fs.writeFileSync(path.join(ticketOut, "review-pass-" + pass + ".txt"), rev.raw || "");
+      } else {
+        let extra = {};
+        if (pass === "adversary") {
+          const advCmd = cmds.join(" && ");
+          const advRun = runGateContainer(worktreeRoot, outRoot, advCmd, "adv", opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs: gateTimeoutMs });
+          extra = { verifyCode: advRun.code, verifyOutput: advRun.output };
+        }
+        const cli = opts.reviewCli || "claude";
+        const model = opts.reviewModel || REVIEW_LEAD_MODELS[cli] || REVIEW_LEAD_MODELS.claude;
+        const prompt = pass === "default"
+          ? buildBlindReviewPrompt({ id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText)
+          : buildReviewPassPrompt(pass, { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText, extra);
+        const rr = dispatchBlindReview({
+          worktree: worktreeRoot,
+          prompt,
+          cli, model, ledger: opts.ledger, name: opts.ticket + "-review-" + pass,
+        });
+        const raw = redactSecrets((rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : ""));
+        fs.writeFileSync(path.join(ticketOut, "review-pass-" + pass + ".txt"), raw);
+        if (pi === 0) fs.writeFileSync(path.join(ticketOut, "review-round-1.txt"), raw);
+        const parsed = rr.status === 0 ? parseReviewVerdict(raw) : { verdict: "FAIL", findings: ["reviewer dispatch failed (exit " + rr.status + "): " + raw.slice(0, 300)] };
+        rev = { ok: parsed.verdict === "PASS", ...parsed };
+      }
+      if (passes.length > 1) {
+        console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review (" + pass + "): " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
+      }
+      if (!rev.ok) {
+        failFindings.push("[" + pass + "] " + rev.findings.join(" | "));
+      }
     }
-    gateResults.push({ cmd: "blind-review", ok: rev.ok, code: rev.ok ? 0 : 1, output: rev.ok ? "PASS" : rev.findings.join(" | ") });
-    console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review: " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
-    if (!rev.ok) {
+    const reviewOk = failFindings.length === 0;
+    gateResults.push({ cmd: "blind-review", ok: reviewOk, code: reviewOk ? 0 : 1, output: reviewOk ? "PASS (" + passes.join(",") + ")" : failFindings.join(" | ") });
+    console.log("GATE [" + (reviewOk ? "PASS" : "FAIL") + "] blind-review: " + (reviewOk ? "PASS" : failFindings.join(" | ")));
+    if (!reviewOk) {
       allPass = false;
-      lastFailure = "blind-review FAIL: " + rev.findings.join("; ");
+      lastFailure = "blind-review FAIL: " + failFindings.join("; ");
     }
   }
 
