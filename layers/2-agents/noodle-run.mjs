@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { checkBudget, summarizeLedger, DEFAULT_LEDGER } from "./ledger.mjs";
 import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 import { parsePlan, validatePlan } from "./plan.mjs";
-import { parseStopDeadline, isPastDeadline, parkTicket } from "./caps.mjs";
+import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName } from "./caps.mjs";
 import { buildDigest } from "./digest.mjs";
 import { runGates } from "./noodle-gate.mjs";
 
@@ -67,6 +67,7 @@ function parseArgs(argv) {
     acceptanceRounds: 2,
     apply: false,
     retries: 0,
+    branchPrefix: null,
     plan: false,
     planFile: null,
     planRounds: 2,
@@ -104,6 +105,7 @@ function parseArgs(argv) {
     else if (a === "--resume") opts.resume = true;
     else if (a === "--commit") opts.commit = true;
     else if (a === "--apply") opts.apply = true;
+    else if (a === "--branch-prefix") opts.branchPrefix = argv[++i];
     else if (a === "--retries") opts.retries = Math.max(0, Number(argv[++i]) || 0);
     else throw new Error("Unknown argument: " + a + " (refusing to ignore it)");
   }
@@ -313,6 +315,18 @@ async function runSingleTicket(ticket, opts) {
       return { status: "rejected", exitCode: 1 };
     }
 
+    // 5a. Branch-per-ticket: verified commits go to <prefix><id>; the base branch stays untouched.
+    if (isLive && wtName && opts.branchPrefix && opts.apply) {
+      const branch = sanitizeBranchName(opts.branchPrefix, ticket.id);
+      const baseRef = spawnSync("git", ["-C", repoRoot, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).stdout.trim();
+      const tip = spawnSync("git", ["-C", workDir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+      const baseTip = spawnSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+      if (tip !== baseTip) {
+        const br = spawnSync("git", ["-C", repoRoot, "branch", "-f", branch, tip], { encoding: "utf8" });
+        if (br.status !== 0) throw new Error("branch-per-ticket failed: " + (br.stderr || br.stdout));
+      }
+      console.log("BRANCH COMMIT: " + branch + " @ " + (tip !== baseTip ? tip : "no-changes") + " (restored " + baseRef + ")");
+    } else
     // 5. Merge verified worktree via bin/noodle worktree merge (into target branch if specified)
     if (isLive && wtName) {
       const mergeArgs = ["worktree", "merge", wtName];
