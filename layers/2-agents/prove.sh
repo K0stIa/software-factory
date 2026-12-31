@@ -26,7 +26,7 @@ if [ -n "$SF_PROVE_REAL_NPM" ] && [ -z "${SF_PROVE_NO_NPM_CACHE:-}" ]; then
   PATH="$prove_root/layers/2-agents/prove-cache:$PATH"
   export PATH
 fi
-# Scratch on tmpfs when available and sufficiently free (override with SF_PROVE_TMPDIR).
+# Scratch on tmpfs when available, sufficiently free and executable (override with SF_PROVE_TMPDIR).
 if [ -z "${SF_PROVE_TMPDIR:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
   # Peak usage observed was 458 MB; use tmpfs only with at least 600 MiB free.
   prove_shm_free=$(df -Pk /dev/shm 2>/dev/null | awk 'END { print $4 }')
@@ -42,6 +42,23 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'rm -rf "$tmp"; exit 130' INT
 trap 'rm -rf "$tmp"; exit 143' TERM
 trap 'rm -rf "$tmp"; exit 129' HUP
+# On noexec tmpfs, PATH lookup skips the fake podman stub and reaches the real podman.
+case "$prove_tmpdir" in
+  /dev/shm|/dev/shm/)
+    if (printf '#!/bin/sh\nexit 0\n' > "$tmp/exec-probe" &&
+        chmod +x "$tmp/exec-probe" &&
+        "$tmp/exec-probe") >/dev/null 2>&1; then
+      rm -f "$tmp/exec-probe"
+    else
+      rm -rf "$tmp"
+      tmp=$(mktemp -d /tmp/sf-prove-2.XXXXXX)
+    fi
+    ;;
+esac
+# Child processes share the scratch directory removed by the traps.
+# GOCACHE is left unchanged so the Go build cache remains persistent.
+TMPDIR="$tmp"
+export TMPDIR
 fail=0
 
 # Fast-mode stamp: fingerprint of the inputs of prove-2 (tracked and untracked files, HEAD).
@@ -484,6 +501,9 @@ git clone -q "$PWD" "$mg/repo" 2>/dev/null
 (
   cd "$mg/repo" || exit 1
   git checkout -q -B main
+  # The gate is stubbed; these checks do not use installed npm dependencies.
+  git rm -q --ignore-unmatch package-lock.json
+  git -c user.name=t -c user.email=t@t commit -q -m "remove lockfile for merge test" --allow-empty
   "$OLDPWD/bin/noodle" worktree create gate-bad >/dev/null 2>&1
   echo "bad" > .worktrees/gate-bad/gate-bad.txt
   git -C .worktrees/gate-bad add -A
