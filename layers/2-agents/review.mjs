@@ -91,6 +91,9 @@ function mergePolicy(base, override, source, { tightenOnly = false } = {}) {
     scopeEscalation: override.scopeEscalation ?? base.scopeEscalation,
   }, source);
   if (tightenOnly) {
+    if (base.scopeEscalation === "fail" && merged.scopeEscalation !== "fail") {
+      throw new Error("Invalid review policy (" + source + "): repo override cannot relax scopeEscalation from fail to " + merged.scopeEscalation);
+    }
     for (const [cat, nextThreshold] of Object.entries(merged.blockCategories)) {
       const baseThreshold = base.blockCategories[cat];
       if (baseThreshold !== undefined && THRESHOLD_RANK[nextThreshold] > THRESHOLD_RANK[baseThreshold]) {
@@ -138,7 +141,7 @@ export function buildReviewPassPrompt(passName, ticket, diffText, extra = {}) {
     "You are a blind code reviewer (pass: " + passName + "). You did NOT write this code and you have NO worker logs.",
     "Review ONLY the ticket contract, unified diff, and any deterministic context below.",
     lens,
-    "Updating an existing test to match a behavior change required by the ticket outcome is valid when assertions remain strict; report test-weakened only if assertions are weakened, skipped, or contradict the outcome.",
+    "Updating an existing test to match a behavior change required by the ticket outcome is valid when assertions remain strict; report test-weakened (block only if assertions are weakened, skipped, or contradict the outcome).",
     "Reply with ONLY a valid JSON object (no surrounding prose) of shape:",
     '{"findings":[{"category":"<category>","severity":"<severity>","file":"<path>","line":<number-or-null>,"hunk":"<optional-hunk>","message":"<concise reproducible finding>"}]}',
     'If there are no findings, reply with: {"findings":[]}',
