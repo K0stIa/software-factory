@@ -1,13 +1,16 @@
 ---- MODULE TicketLifecycle ----
 EXTENDS Naturals
 
+\* Models noodle-core Order/Stage lifecycle with rootless Podman isolation,
+\* atomic budget ledger enforcement, and deterministic pre-merge gates (Layers 4-6).
 CONSTANTS Tickets, Cap, Cost
 
-VARIABLES status, gatesPassed, doneCount, spent, leadWrote, planned
+VARIABLES status, gatesPassed, doneCount, spent, leadWrote, planned, runtime
 
-vars == <<status, gatesPassed, doneCount, spent, leadWrote, planned>>
+vars == <<status, gatesPassed, doneCount, spent, leadWrote, planned, runtime>>
 
 States == {"queued", "dispatched", "worker_done", "gated", "done", "rejected"}
+Runtimes == {"none", "podman", "host"}
 
 Init ==
   /\ status = [t \in Tickets |-> "queued"]
@@ -16,44 +19,52 @@ Init ==
   /\ spent = 0
   /\ leadWrote = FALSE
   /\ planned = FALSE
+  /\ runtime = [t \in Tickets |-> "none"]
 
+\* Noodle scheduler/lead promotes orders-next.json -> orders.json (read-only on repo)
 Plan ==
   /\ ~planned
   /\ planned' = TRUE
-  /\ UNCHANGED <<status, gatesPassed, doneCount, spent, leadWrote>>
+  /\ UNCHANGED <<status, gatesPassed, doneCount, spent, leadWrote, runtime>>
 
+\* Noodle PodmanDispatcher reserves budget atomically and launches sf-agent container
 Dispatch(t) ==
   /\ planned
   /\ status[t] = "queued"
   /\ spent + Cost <= Cap
   /\ status' = [status EXCEPT ![t] = "dispatched"]
+  /\ runtime' = [runtime EXCEPT ![t] = "podman"]
   /\ spent' = spent + Cost
   /\ UNCHANGED <<gatesPassed, doneCount, leadWrote, planned>>
 
+\* Cook finishes work in isolated linked worktree
 WorkerFinish(t) ==
   /\ status[t] = "dispatched"
   /\ status' = [status EXCEPT ![t] = "worker_done"]
-  /\ UNCHANGED <<gatesPassed, doneCount, spent, leadWrote, planned>>
+  /\ UNCHANGED <<gatesPassed, doneCount, spent, leadWrote, planned, runtime>>
 
+\* Noodle pre-merge GateRunner runs deterministic Layers 4-6 + diff-cap + blind review
 RunGates(t, pass) ==
   /\ status[t] = "worker_done"
   /\ status' = [status EXCEPT ![t] = "gated"]
   /\ gatesPassed' = [gatesPassed EXCEPT ![t] = pass]
-  /\ UNCHANGED <<doneCount, spent, leadWrote, planned>>
+  /\ UNCHANGED <<doneCount, spent, leadWrote, planned, runtime>>
 
+\* Noodle merges worktree into base branch only when deterministic gates pass
 MarkDone(t) ==
   /\ status[t] = "gated"
   /\ gatesPassed[t] = TRUE
   /\ doneCount[t] = 0
   /\ status' = [status EXCEPT ![t] = "done"]
   /\ doneCount' = [doneCount EXCEPT ![t] = @ + 1]
-  /\ UNCHANGED <<gatesPassed, spent, leadWrote, planned>>
+  /\ UNCHANGED <<gatesPassed, spent, leadWrote, planned, runtime>>
 
+\* Gate failure blocks merge and parks ticket NOTES.md
 MarkRejected(t) ==
   /\ status[t] = "gated"
   /\ gatesPassed[t] = FALSE
   /\ status' = [status EXCEPT ![t] = "rejected"]
-  /\ UNCHANGED <<gatesPassed, doneCount, spent, leadWrote, planned>>
+  /\ UNCHANGED <<gatesPassed, doneCount, spent, leadWrote, planned, runtime>>
 
 Terminal ==
   /\ \A t \in Tickets :
@@ -80,9 +91,11 @@ TypeOK ==
   /\ spent \in 0..(Cap + Cost)
   /\ leadWrote \in BOOLEAN
   /\ planned \in BOOLEAN
+  /\ runtime \in [Tickets -> Runtimes]
 
 BudgetNeverExceeded == spent <= Cap
 LeadNeverWrites == leadWrote = FALSE
+NoHostExecution == \A t \in Tickets : runtime[t] # "host"
 DoneRequiresGates == \A t \in Tickets : status[t] = "done" => gatesPassed[t] = TRUE
 NoTicketDoneTwice == \A t \in Tickets : doneCount[t] <= 1
 DispatchRequiresPlan == \A t \in Tickets : status[t] # "queued" => planned

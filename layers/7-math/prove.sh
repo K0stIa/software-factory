@@ -67,7 +67,6 @@ podman compose -f compose.yaml exec -T factory sh -eu -c '
   grep -A 5 "counterFormatValid was violated" "$tmp/out.txt" || tail -n 10 "$tmp/out.txt"
 '
 
-echo "prove-7: ALL MUTANTS CAUGHT"
 
 echo "[mutant 5/5] TLA+: Dispatch without the Plan guard (ticket dispatched before the lead plan)"
 $RUN_MATH sh -eu -c '
@@ -85,3 +84,20 @@ $RUN_MATH sh -eu -c '
   echo "CAUGHT TLA+ plan mutant:"
   grep -A 12 "Invariant DispatchRequiresPlan is violated" "$tmp/out.txt" | head -n 14
 '
+
+echo "[mutant 6/6] TLA+: Dispatch on host runtime instead of podman"
+$RUN_MATH sh -eu -c '
+  tmp=$(mktemp -d /tmp/sf-tla-m6.XXXXXX)
+  trap "rm -rf $tmp" EXIT
+  cp layers/7-math/tla/TicketLifecycle.tla layers/7-math/tla/TicketLifecycle.cfg "$tmp/"
+  sed -i "s/\"podman\"/\"host\"/" "$tmp/TicketLifecycle.tla"
+  if tlc -workers 1 -metadir "$tmp/meta" -config "$tmp/TicketLifecycle.cfg" "$tmp/TicketLifecycle.tla" >"$tmp/out.txt" 2>&1; then
+    echo "FAIL: TLA+ host-runtime mutant survived"
+    exit 1
+  fi
+  grep -q "Invariant NoHostExecution is violated" "$tmp/out.txt"
+  echo "CAUGHT TLA+ host-runtime mutant:"
+  grep -A 10 "Invariant NoHostExecution is violated" "$tmp/out.txt" | head -n 12
+'
+
+echo "prove-7: ALL MUTANTS CAUGHT"
