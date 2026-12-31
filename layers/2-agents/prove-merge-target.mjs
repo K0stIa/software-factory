@@ -132,7 +132,7 @@ try {
   fs.mkdirSync(path.join(root, "layers"), { recursive: true });
   fs.cpSync(path.join(factory, "layers/2-agents"), path.join(root, "layers/2-agents"), { recursive: true });
   fs.cpSync(path.join(factory, "noodle"), path.join(root, "noodle"), { recursive: true });
-  for (const f of ["sf-publish", "sf-questions"]) fs.mkdirSync(path.join(root, "bin"), { recursive: true });
+  fs.mkdirSync(path.join(root, "bin"), { recursive: true });
   const src = path.join(root, "noodle/worktree/commands_merge.go");
   const text = fs.readFileSync(src, "utf8");
   const needle = "\tinRoot := branch == base && a.assertRootClean() == nil\n";
@@ -142,12 +142,30 @@ try {
   const goBin = spawnSync("go", ["version"]).status === 0 ? "go" : path.join(os.homedir(), ".local/go/bin/go");
   const b = spawnSync(goBin, ["build", "-o", path.join(root, "bin", "noodle"), "."], { cwd: path.join(root, "noodle"), encoding: "utf8" });
   assert(b.status === 0, "mutant build failed: " + (b.stderr || b.stdout));
+  // Control: the unmutated copy must pass every case, so a mutant failure is caused by the mutation.
+  const control = path.join(tmp, "control");
+  fs.mkdirSync(path.join(control, "layers"), { recursive: true });
+  fs.cpSync(path.join(factory, "layers/2-agents"), path.join(control, "layers/2-agents"), { recursive: true });
+  fs.mkdirSync(path.join(control, "bin"), { recursive: true });
+  fs.cpSync(path.join(factory, "noodle"), path.join(control, "noodle"), { recursive: true });
+  const cb = spawnSync(goBin, ["build", "-o", path.join(control, "bin", "noodle"), "."], { cwd: path.join(control, "noodle"), encoding: "utf8" });
+  assert(cb.status === 0, "control build failed: " + (cb.stderr || cb.stdout));
+  let controlOk = true;
+  for (const [label, fn] of cases) {
+    try { fn(control); } catch (e) { controlOk = false; failures++; console.log("  FAIL control copy: " + label + ": " + String(e.message).split("\n")[0]); }
+  }
+  if (controlOk) console.log("  PASS control: unmutated copy passes all " + cases.length + " checks");
+  // A case counts as caught only when it fails with the old refusal "not on sf/target branch".
   const caughtBy = [];
   for (const [label, fn] of cases) {
-    try { fn(root); } catch { caughtBy.push(label.split(":")[0] + ":" + label.split(":")[1].split(",")[0]); }
+    try { fn(root); console.log("  NOTE mutant passed: " + label); } catch (e) {
+      const msg = String(e.message);
+      if (msg.includes("not on sf/target branch")) caughtBy.push(label.split(":")[0] + ":" + label.split(":")[1].split(",")[0]);
+      else console.log("  NOTE mutant failed for another reason: " + label + " -> " + msg.split("\n")[0].slice(0, 160));
+    }
   }
-  if (caughtBy.length > 0) console.log("  CAUGHT mutant " + name + ": " + caughtBy.join("; "));
-  else { failures++; console.log("  SURVIVED mutant " + name); }
+  if (caughtBy.length === cases.length && controlOk) console.log("  CAUGHT mutant " + name + ": " + caughtBy.join("; "));
+  else { failures++; console.log("  SURVIVED mutant " + name + ": caught " + caughtBy.length + "/" + cases.length); }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

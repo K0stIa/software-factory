@@ -439,3 +439,77 @@ func TestPruneSkipsUnmergedNestedWorktrees(t *testing.T) {
 		t.Fatalf("unmerged nested branch %s should remain after prune", name)
 	}
 }
+
+// TestMergeRefusesDirtyRootOnTarget: the root has the target checked out and is dirty;
+// the merge must refuse instead of moving the checked-out branch under the edits.
+func TestMergeRefusesDirtyRootOnTarget(t *testing.T) {
+	t.Parallel()
+	skipWorktreeIntegrationShort(t)
+	dir := setupTestRepo(t)
+	app := &App{Root: dir, Quiet: true}
+	runGitIn(t, dir, "checkout", "-b", "sf-target")
+	if err := app.Create("feature"); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	commitFileIn(t, WorktreePath(dir, "feature"), "feature.txt", "feature")
+	commitFileIn(t, dir, "tracked.txt", "committed")
+	writeFile(t, filepath.Join(dir, "tracked.txt"), "uncommitted edit")
+	headBefore := gitOutputIn(t, dir, "rev-parse", "sf-target")
+	statusBefore := gitOutputIn(t, dir, "status", "--porcelain")
+	err := app.Merge("feature", MergeOpts{Into: "sf-target"})
+	if err == nil || !strings.Contains(err.Error(), "uncommitted changes on sf-target") {
+		t.Fatalf("dirty root on target must be refused, got: %v", err)
+	}
+	if got := gitOutputIn(t, dir, "rev-parse", "sf-target"); got != headBefore {
+		t.Errorf("sf-target moved: %s -> %s", headBefore, got)
+	}
+	if got := gitOutputIn(t, dir, "status", "--porcelain"); got != statusBefore {
+		t.Errorf("root working tree changed:\n%s\nwas:\n%s", got, statusBefore)
+	}
+}
+
+// TestMergeIntoBranchCheckedOutInLinkedWorktree: the target is checked out in another
+// linked worktree; the merge must advance that worktree together with its branch.
+func TestMergeIntoBranchCheckedOutInLinkedWorktree(t *testing.T) {
+	t.Parallel()
+	skipWorktreeIntegrationShort(t)
+	dir := setupTestRepo(t)
+	app := &App{Root: dir, Quiet: true}
+	runGitIn(t, dir, "checkout", "-b", "other")
+	lead := filepath.Join(t.TempDir(), "lead")
+	runGitIn(t, dir, "worktree", "add", "-b", "lead-work", lead)
+	if err := app.Create("feature"); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	commitFileIn(t, WorktreePath(dir, "feature"), "feature.txt", "feature")
+	rootBefore := gitOutputIn(t, dir, "rev-parse", "HEAD")
+
+	if err := app.Merge("feature", MergeOpts{Into: "lead-work"}); err != nil {
+		t.Fatalf("merge --into lead-work failed: %v", err)
+	}
+	if !fileExists(filepath.Join(lead, "feature.txt")) {
+		t.Error("feature.txt missing from the lead-work worktree")
+	}
+	if got := gitOutputIn(t, lead, "status", "--porcelain"); got != "" {
+		t.Errorf("lead-work worktree out of sync with its branch:\n%s", got)
+	}
+	if got := gitOutputIn(t, dir, "rev-parse", "HEAD"); got != rootBefore {
+		t.Errorf("root HEAD moved: %s -> %s", rootBefore, got)
+	}
+
+	// A dirty linked target worktree is refused.
+	if err := app.Create("feature-2"); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	commitFileIn(t, WorktreePath(dir, "feature-2"), "feature-2.txt", "feature 2")
+	commitFileIn(t, lead, "lead-tracked.txt", "committed")
+	writeFile(t, filepath.Join(lead, "lead-tracked.txt"), "uncommitted edit")
+	tipBefore := gitOutputIn(t, dir, "rev-parse", "lead-work")
+	err := app.Merge("feature-2", MergeOpts{Into: "lead-work"})
+	if err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("dirty linked target worktree must be refused, got: %v", err)
+	}
+	if got := gitOutputIn(t, dir, "rev-parse", "lead-work"); got != tipBefore {
+		t.Errorf("lead-work moved: %s -> %s", tipBefore, got)
+	}
+}

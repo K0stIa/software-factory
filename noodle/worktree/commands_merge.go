@@ -41,6 +41,19 @@ func (a *App) Merge(name string, opts ...MergeOpts) error {
 	// checking anything out in the root or touching its HEAD or working tree.
 	branch, _ := a.gitOutput("branch", "--show-current")
 	inRoot := branch == base && a.assertRootClean() == nil
+	linkedTarget := ""
+	if branch == base && !inRoot {
+		// The root has the target checked out but is dirty: moving the branch under it
+		// would mix the merged changes into the user's uncommitted edits. Refuse, as before.
+		return fmt.Errorf("root checkout has uncommitted changes on %s — commit or stash before merging", base)
+	}
+	if !inRoot {
+		var err error
+		linkedTarget, err = a.linkedWorktreeOnBranch(base)
+		if err != nil {
+			return err
+		}
+	}
 
 	cherry, err := a.gitOutput("cherry", base, mergeBranch)
 	if err != nil {
@@ -93,6 +106,21 @@ func (a *App) Merge(name string, opts ...MergeOpts) error {
 			}
 			return fmt.Errorf("merge failed: %w", err)
 		}
+	} else if linkedTarget != "" {
+		// The target is checked out in another linked worktree: merge inside it so its
+		// index and working tree advance with the branch.
+		if err := a.git("-C", linkedTarget, "diff", "--quiet").Run(); err != nil {
+			return fmt.Errorf("worktree %s has %s checked out with uncommitted changes — commit or stash before merging", linkedTarget, base)
+		}
+		if err := a.git("-C", linkedTarget, "diff", "--cached", "--quiet").Run(); err != nil {
+			return fmt.Errorf("worktree %s has %s checked out with uncommitted changes — commit or stash before merging", linkedTarget, base)
+		}
+		if err := a.gitRun("-C", linkedTarget, "merge", mergeBranch); err != nil {
+			if a.hasMergeConflicts(linkedTarget) {
+				return &MergeConflictError{Branch: mergeBranch, Err: err}
+			}
+			return fmt.Errorf("merge failed: %w", err)
+		}
 	} else if err := a.mergeIntoRef(base, mergeBranch); err != nil {
 		return err
 	}
@@ -108,6 +136,24 @@ func (a *App) Merge(name string, opts ...MergeOpts) error {
 
 	a.printf("\nDone. %s merged into %s and cleaned up.\n", name, base)
 	return nil
+}
+
+// linkedWorktreeOnBranch returns the path of a linked worktree (not the root) that has
+// branch checked out, or "" when the branch is not checked out anywhere.
+func (a *App) linkedWorktreeOnBranch(branch string) (string, error) {
+	out, err := a.gitOutput("worktree", "list", "--porcelain")
+	if err != nil {
+		return "", fmt.Errorf("cannot list worktrees: %w", err)
+	}
+	current := ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "worktree ") {
+			current = strings.TrimPrefix(line, "worktree ")
+		} else if line == "branch refs/heads/"+branch && current != "" && canonicalPath(current) != canonicalPath(a.Root) {
+			return current, nil
+		}
+	}
+	return "", nil
 }
 
 // mergeIntoRef advances the local branch base to mergeBranch without touching any
