@@ -175,7 +175,7 @@ function parseArgs(argv) {
 
 const PROVIDERS = new Set(["claude", "codex", "grok"]);
 const PROVIDER_MODELS = {
-  codex: { lead: "gpt-6.2-sol", worker: "gpt-6-luna", owns: (m) => m.startsWith("gpt-") },
+  codex: { lead: "gpt-6.2-sol", worker: "gpt-6.2-sol", owns: (m) => m.startsWith("gpt-") },
   grok: { lead: "grok-4.7", worker: "grok-4.7", owns: (m) => m.startsWith("grok-") },
 };
 
