@@ -417,5 +417,13 @@ else
   echo "  SURVIVED mutant merge-missing-gate-script exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
 fi
 
+echo "--- Mutant: unknown or dropped flag is refused loudly ---"
+out=$(node layers/2-agents/noodle-run.mjs --mode check --out "$tmp/unknown" --no-such-flag 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "Unknown argument: --no-such-flag"; then
+  echo "  CAUGHT mutant unknown-flag exit=$code: $(echo "$out" | grep -F 'Unknown argument' | head -n 1)"
+else
+  echo "  SURVIVED mutant unknown-flag exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
 

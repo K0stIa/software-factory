@@ -90,6 +90,7 @@ function parseArgs(argv) {
     else if (a === "--plan") opts.plan = true;
     else if (a === "--plan-file") opts.planFile = argv[++i];
     else if (a === "--target-branch") opts.targetBranch = argv[++i];
+    else throw new Error("Unknown argument: " + a + " (refusing to ignore it)");
   }
   return opts;
 }
