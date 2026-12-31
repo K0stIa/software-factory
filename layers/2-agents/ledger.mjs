@@ -327,3 +327,41 @@ if (import.meta.url === "file://" + process.argv[1]) {
   console.log(JSON.stringify(res));
   if ((doCheck || doReserve) && !res.ok) process.exit(2);
 }
+
+export function spendForTicket(filePath, ticketId) {
+  const id = String(ticketId || "");
+  let sum = 0;
+  for (const r of readLedger(filePath)) {
+    const t = String(r.ticket || "");
+    const forkSuffix = t.startsWith(id + "-") ? t.slice(id.length + 1) : "";
+    if (t === id || t === id + "-lead" || t === "replan-" + id || t.startsWith(id + "-review-") || forkSuffix.startsWith("fork-")) {
+      sum += Number(r.estUsd || 0);
+    }
+  }
+  return Math.round(sum * 1e6) / 1e6;
+}
+
+// Before a dispatch: stop when the ticket or the run has no budget left.
+// Otherwise cap this call at the remaining ticket and run budget, so one
+// in-flight call is the most either cap can be exceeded by.
+export function budgetBeforeDispatch(filePath, { runBudgetUsd = null, ticketId, ticketBudgetUsd, requestedUsd, ignoreReservations = false }) {
+  const run = summarizeLedger(filePath, runBudgetUsd);
+  const runSpent = ignoreReservations ? run.committedUsd : run.totalUsd;
+  const runRemaining = run.budgetUsd - runSpent;
+  const ticketSpent = spendForTicket(filePath, ticketId);
+  const ticketCap = Number(ticketBudgetUsd);
+  const ticketRemaining = ticketBudgetUsd == null || !Number.isFinite(ticketCap) ? Infinity : ticketCap - ticketSpent;
+  if (!(runRemaining > 0) || !(ticketRemaining > 0)) {
+    const which = !(ticketRemaining > 0) ? "ticket" : "run";
+    return {
+      ok: false,
+      which,
+      reason: "BUDGET STOP: " + which + " budget exhausted (ticket " + ticketId + " spent $" + ticketSpent.toFixed(4) + " of $" + ticketCap + "; run $" + runSpent + " of $" + run.budgetUsd + ")",
+      ticketSpent,
+      run,
+    };
+  }
+  const req = Number(requestedUsd);
+  const budgetUsd = Math.min(Number.isFinite(req) && req > 0 ? req : ticketRemaining, ticketRemaining, runRemaining);
+  return { ok: true, budgetUsd, ticketSpent, run };
+}
