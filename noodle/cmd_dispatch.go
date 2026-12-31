@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -78,6 +79,11 @@ func newDispatchCmd(_ *App) *cobra.Command {
 			}
 			<-sess.Done()
 			raw, _ := os.ReadFile(filepath.Join(runtimeDir, "sessions", sess.ID(), "raw.ndjson"))
+			if keep := strings.TrimSpace(os.Getenv("SF_AGENT_RAW_LOG")); keep != "" && strings.ToLower(strings.TrimSpace(provider)) == "codex" {
+				if err := os.MkdirAll(filepath.Dir(keep), 0o755); err == nil {
+					_ = os.WriteFile(keep, []byte(redactRawSecrets(string(raw))), 0o644)
+				}
+			}
 			if tmpRuntime {
 				defer os.RemoveAll(runtimeDir)
 			}
@@ -164,4 +170,21 @@ func extractAgentText(raw string) string {
 		result = strings.Join(texts, "\n")
 	}
 	return result + "\n"
+}
+
+// redactRawSecrets applies the same patterns as redactSecrets in layers/2-agents.
+func redactRawSecrets(text string) string {
+	for _, re := range rawSecretPatterns {
+		text = re.re.ReplaceAllString(text, re.repl)
+	}
+	return text
+}
+
+var rawSecretPatterns = []struct {
+	re   *regexp.Regexp
+	repl string
+}{
+	{regexp.MustCompile(`\b\d{8,11}:[A-Za-z0-9_-]{30,50}\b`), "[REDACTED]"},
+	{regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9_-]{20,})\b`), "[REDACTED]"},
+	{regexp.MustCompile(`(?i)(Authorization:\s*Bearer\s+)[^\s"']+`), "${1}[REDACTED]"},
 }

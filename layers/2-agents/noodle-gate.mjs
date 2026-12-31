@@ -265,11 +265,41 @@ export function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId, extra
   };
 }
 
+// Persist the full redacted output of every gate step of this gate run under
+// <out>/<ticket>/attempt-N/, so a failed attempt can be diagnosed later.
+function nextAttemptNumber(ticketOut) {
+  let n = 0;
+  if (fs.existsSync(ticketOut)) {
+    for (const f of fs.readdirSync(ticketOut)) {
+      const m = /^attempt-(\d+)$/.exec(f);
+      if (m) n = Math.max(n, Number(m[1]));
+    }
+  }
+  return n + 1;
+}
+
+function writeGateStepLogs(ticketOut, attempt, gateResults, sinceMs) {
+  const dir = path.join(ticketOut, "attempt-" + attempt);
+  fs.mkdirSync(dir, { recursive: true });
+  gateResults.forEach((g, i) => {
+    const step = String(i + 1).padStart(2, "0") + "-" + redactSecrets(String(g.cmd || "step")).replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+    const head = "$ " + g.cmd + "\nexit " + g.code + " (" + (g.ok ? "PASS" : "FAIL") + ")\n\n";
+    fs.writeFileSync(path.join(dir, "gate-" + step + ".log"), redactSecrets(head + String(g.output ?? "")) + "\n");
+  });
+  for (const f of fs.readdirSync(ticketOut)) {
+    if (/^review-(pass-.*|round-1|callsites)\.txt$/.test(f) && fs.statSync(path.join(ticketOut, f)).mtimeMs >= sinceMs) {
+      fs.copyFileSync(path.join(ticketOut, f), path.join(dir, f));
+    }
+  }
+  return dir;
+}
+
 export async function runGates(opts) {
   const repoRoot = path.resolve(opts.repo);
   const worktreeRoot = path.resolve(opts.worktree);
   const outRoot = path.resolve(opts.outDir);
   const ticketOut = path.join(outRoot, opts.ticket);
+  const gateRunStartMs = Date.now();
   fs.mkdirSync(ticketOut, { recursive: true });
 
   const diffText = computeDiff(repoRoot, worktreeRoot, opts.baseSha || null);
@@ -490,6 +520,9 @@ export async function runGates(opts) {
     verifiedAt: new Date().toISOString(),
   };
   fs.writeFileSync(path.join(ticketOut, "result.json"), JSON.stringify(result, null, 2) + "\n");
+  const attemptNo = Number.isInteger(opts.attempt) && opts.attempt > 0 ? opts.attempt : nextAttemptNumber(ticketOut);
+  const attemptDir = writeGateStepLogs(ticketOut, attemptNo, gateResults, gateRunStartMs);
+  console.log("GATE LOGS: " + attemptDir);
 
   if (!allPass) {
     const parkReason = isScopeEscalation ? "scope_escalation" : "gate_failed";

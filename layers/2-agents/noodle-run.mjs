@@ -202,7 +202,7 @@ function applyProvider(ticket, opts) {
 // Single agent dispatch path: bin/noodle dispatch -> PodmanDispatcher, which owns
 // container isolation, the read-only lead mount and the atomic ledger reservation
 // before spawn. The driver never starts an agent container itself.
-function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, ledger, timeoutMs, runBudgetUsd = null }) {
+function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, ledger, timeoutMs, runBudgetUsd = null, rawLog = null }) {
   const noodleBin = ensureNoodleBinary();
   const promptFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sf-noodle-prompt-")), "prompt.txt");
   fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
@@ -220,7 +220,7 @@ function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, led
       encoding: "utf8",
       timeout: timeoutMs || 300000,
       maxBuffer: 10 * 1024 * 1024,
-      env: { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger), ...(runBudgetUsd != null ? { SF_BUDGET_USD: String(runBudgetUsd) } : {}) },
+      env: { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger), ...(runBudgetUsd != null ? { SF_BUDGET_USD: String(runBudgetUsd) } : {}), ...(rawLog ? { SF_AGENT_RAW_LOG: rawLog } : {}) },
     });
   } finally {
     fs.rmSync(path.dirname(promptFile), { recursive: true, force: true });
@@ -439,6 +439,7 @@ async function runOneTicket(ticket, opts) {
         ledger: opts.ledger,
         timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000,
         runBudgetUsd: opts.budgetUsd,
+        rawLog: path.join(outRoot, ticket.id + "-worker-attempt-" + attempt + ".codex.ndjson"),
       });
       fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
       if (ar.status !== 0) {
@@ -482,6 +483,7 @@ async function runOneTicket(ticket, opts) {
       ticketBudgetUsd: ticket.budgetUsd,
       runBudgetUsd: opts.budgetUsd,
       verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
+      attempt,
     });
     if (gateCode === 0) break;
     let gateStatus = "rejected";
@@ -571,6 +573,7 @@ function dispatchAgentAsync(args) {
     const env = { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger) };
     if (args.runBudgetUsd != null) env.SF_BUDGET_USD = String(args.runBudgetUsd);
     if (reservation) env.SF_FORK_RESERVATION = reservation;
+    if (args.rawLog) env.SF_AGENT_RAW_LOG = args.rawLog;
     const child = spawn(noodleBin, [
       "dispatch", "--role", role, "--provider", cli || "claude", "--model", model || "claude-haiku-5-5",
       "--worktree", workDir, "--prompt-file", promptFile, "--budget-usd", String(budgetUsd), "--name", String(name),
@@ -736,6 +739,7 @@ async function runForkedTicket(ticket, opts, count) {
           prompt: promptParts.join("\n"), budgetUsd: forkBudget, name: ticket.id + "-" + f.id, ledger: ledgerPath,
           timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000, reservation: f.reservationId,
           runBudgetUsd: opts.budgetUsd,
+          rawLog: path.join(f.outDir, "worker.codex.ndjson"),
         });
         fs.writeFileSync(path.join(f.outDir, "worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
         f.exitCode = ar.status;
