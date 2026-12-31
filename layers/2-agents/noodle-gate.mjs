@@ -86,22 +86,53 @@ function computeDiff(repoRoot, worktreeRoot) {
   return r.stdout || "";
 }
 
-function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId) {
+function isExternalTarget(repoRoot) {
+  return path.resolve(repoRoot) !== FACTORY_DIR;
+}
+
+function npmCacheDir() {
+  const dir = path.resolve(process.env.SF_NPM_CACHE || path.join(os.homedir(), ".cache", "sf-npm"));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function ensureTargetDeps(repoRoot, worktreeRoot, outDir, ticketId, extra = {}) {
+  if (!isExternalTarget(repoRoot)) return { ok: true, skipped: true };
+  if (!fs.existsSync(path.join(worktreeRoot, "package-lock.json"))) return { ok: true, skipped: true };
+  if (fs.existsSync(path.join(worktreeRoot, "node_modules", ".bin"))) return { ok: true, skipped: true };
+  return runGateContainer(worktreeRoot, outDir, "npm ci --no-audit --no-fund", "deps", ticketId, { ...extra, external: true });
+}
+
+export function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId, extra = {}) {
+  const external = Boolean(extra.external);
   const name = ("sf-ngate-" + idx + "-" + ticketId.replace(/[^a-zA-Z0-9_.-]/g, "-") + "-" + process.pid).slice(0, 56);
+  const cacheDir = npmCacheDir();
   const mounts = [
     "-v", worktreeRoot + ":/work:Z",
     "-v", FACTORY_DIR + ":/sf-factory:ro,Z",
     "-v", outDir + ":/sf-evidence:Z",
+    "-v", cacheDir + ":/sf-npm-cache:Z",
   ];
-  const nmPath = path.join(FACTORY_DIR, "node_modules");
-  if (!fs.existsSync(path.join(worktreeRoot, "node_modules", ".bin")) && fs.existsSync(nmPath)) {
-    fs.mkdirSync(path.join(worktreeRoot, "node_modules"), { recursive: true });
-    mounts.push("-v", nmPath + ":/work/node_modules:ro,Z");
+  const envFlags = [
+    "-e", "SF_FACTORY_DIR=/sf-factory",
+    "-e", "npm_config_cache=/sf-npm-cache",
+  ];
+  if (extra.playwrightCacheDir) {
+    mounts.push("-v", extra.playwrightCacheDir + ":/ms-playwright-cache:Z");
+    envFlags.push("-e", "PLAYWRIGHT_BROWSERS_PATH=/ms-playwright-cache");
+  }
+  if (!external) {
+    envFlags.push("-e", "NODE_PATH=/sf-factory/node_modules");
+    const nmPath = path.join(FACTORY_DIR, "node_modules");
+    if (!fs.existsSync(path.join(worktreeRoot, "node_modules", ".bin")) && fs.existsSync(nmPath)) {
+      fs.mkdirSync(path.join(worktreeRoot, "node_modules"), { recursive: true });
+      mounts.push("-v", nmPath + ":/work/node_modules:ro,Z");
+    }
   }
   const r = spawnSync("podman", [
     "run", "--rm", "--name", name, "--network", "sf",
     "--userns", "keep-id", "--user", "1000:1000",
-    "-e", "SF_FACTORY_DIR=/sf-factory", "-e", "NODE_PATH=/sf-factory/node_modules",
+    ...envFlags,
     ...mounts,
     "-w", "/work",
     "localhost/sf-factory:local",
@@ -144,8 +175,22 @@ export async function runGates(opts) {
     "node layers/6-proof/control.mjs --out /sf-evidence/layer2-gate",
   ];
 
+  const external = isExternalTarget(repoRoot);
+  if (allPass && external) {
+    const depRes = ensureTargetDeps(repoRoot, worktreeRoot, outRoot, opts.ticket);
+    if (!depRes.skipped) {
+      gateResults.push(depRes);
+      console.log("GATE [" + (depRes.ok ? "PASS" : "FAIL") + "] target-npm-ci");
+      if (!depRes.ok) {
+        allPass = false;
+        lastFailure = "target-npm-ci (exit " + depRes.code + "):\n" + depRes.output.slice(0, 1200);
+        console.log(depRes.output.slice(0, 800));
+      }
+    }
+  }
+
   for (let i = 0; allPass && i < cmds.length; i++) {
-    const res = runGateContainer(worktreeRoot, outRoot, cmds[i], i, opts.ticket);
+    const res = runGateContainer(worktreeRoot, outRoot, cmds[i], i, opts.ticket, { external });
     gateResults.push(res);
     console.log("GATE [" + (res.ok ? "PASS" : "FAIL") + "] " + res.cmd);
     if (!res.ok) {
