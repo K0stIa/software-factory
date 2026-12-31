@@ -13,7 +13,7 @@ import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 import { parsePlan, validatePlan, parseSingleTicket, validateReplannedTicket, ownerAnswersPath, hashDecision, loadOwnerAnswers } from "./plan.mjs";
 import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, countDiffStats } from "./caps.mjs";
 import { buildDigest } from "./digest.mjs";
-import { runGates, runGateContainer, ensureTargetDeps, ensureTargetBrowsers, resolveGateTimeoutMs } from "./noodle-gate.mjs";
+import { runGates, runGateContainer, ensureTargetDeps, ensureTargetBrowsers, resolveGateTimeoutMs, nextAttemptNumber, writeGateStepLog } from "./noodle-gate.mjs";
 import { buildBlindReviewPrompt, formatFinding, loadReviewPolicy, parseReviewVerdict } from "./review.mjs";
 import { collectCallSites } from "./callsites.mjs";
 
@@ -1362,14 +1362,27 @@ function runAcceptanceCheck(repo, checklistPath, opts) {
   const outDir = path.resolve(opts.outDir);
   const gateTimeoutMs = resolveGateTimeoutMs(opts.gateTimeoutMs);
   let playwrightCacheDir = null;
+  // Keep the full output of every command of this acceptance check under
+  // <out>/acceptance/attempt-N/, one dir per check, like the gate step logs.
+  const acceptanceOut = path.join(outDir, "acceptance");
+  const attemptDir = path.join(acceptanceOut, "attempt-" + nextAttemptNumber(acceptanceOut));
+  const logged = [];
+  const logRun = (run, label) => {
+    logged.push(run);
+    writeGateStepLog(attemptDir, { ...run, cmd: label }, logged.length - 1);
+    return run;
+  };
   if (external && checklist.items.some((it) => it.kind === "command")) {
-    ensureTargetDeps(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs });
-    playwrightCacheDir = ensureTargetBrowsers(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs }).playwrightCacheDir || null;
+    const depRes = ensureTargetDeps(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs });
+    if (!depRes.skipped) logRun(depRes, "target-npm-ci");
+    const pwRes = ensureTargetBrowsers(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs });
+    if (!pwRes.skipped) logRun(pwRes, "target-playwright-install");
+    playwrightCacheDir = pwRes.playwrightCacheDir || null;
   }
   let accIdx = 0;
   const results = checkAcceptance(repo, checklist, {
     timeoutMs: gateTimeoutMs,
-    runCommand: (cmd, timeoutMs) => runGateContainer(repo, outDir, cmd, "acc" + (++accIdx), "acceptance", { external, playwrightCacheDir, timeoutMs }),
+    runCommand: (cmd, timeoutMs) => logRun(runGateContainer(repo, outDir, cmd, "acc" + (++accIdx), "acceptance", { external, playwrightCacheDir, timeoutMs }), "acceptance: " + cmd),
   });
   for (const r of results) {
     console.log("  " + (r.ok ? "PASS " : "FAIL ") + r.id + " [" + r.kind + "]" + (r.ok ? "" : ": " + r.reason));

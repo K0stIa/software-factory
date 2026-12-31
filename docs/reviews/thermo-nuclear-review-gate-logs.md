@@ -24,3 +24,8 @@ prove-gate-logs.sh: failing gate then passing gate; checks attempt-1 and attempt
 - Text redaction missed a token right after an escaped \n, \r or \t when the line was not valid JSON (prefixed, nested, pretty or truncated JSON). The boundary now also accepts a preceding backslash-n/r/t escape, in noodle-gate.mjs and cmd_dispatch.go. JSON-aware redaction still covers unicode escapes such as \u000a, which text redaction cannot see.
 - The proof's JSON fixture previously contained a real newline, so it did not exercise JSON redaction. The fixture now contains a literal \u000a escape, the proof asserts the saved JSON line was decoded and redacted, and mutant gate-log-plain-redaction (redactDeep replaced by redactSecrets) is CAUGHT. The Go test fixture now uses \u000a as well, so mutant codex-raw-text-redaction is CAUGHT.
 - Still not covered, unchanged: output above the 10 MiB spawnSync maxBuffer is cut; reviewer stderr on exit 0 is not part of the review file; merge-gate logs are written elsewhere.
+
+## Review round 3 fix
+
+- The driver spec acceptance check (noodle-run --acceptance) runs its commands outside the gate and kept only the first 200 chars of a failure. runAcceptanceCheck now writes each acceptance command run, plus target npm ci and Playwright install when they run, under <out>/acceptance/attempt-N/, one dir per check, through the same step logger and redaction as the gate logs. nextAttemptNumber and writeGateStepLog are exported from noodle-gate.mjs for this.
+- prove-gate-logs.sh runs the driver acceptance check twice with a failing command that prints 300 lines and a stderr marker; it checks both attempt dirs. Mutant acceptance-log-not-written is CAUGHT.

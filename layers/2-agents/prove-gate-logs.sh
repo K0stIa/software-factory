@@ -144,4 +144,52 @@ if check_logs "$tmp/mut3" >/dev/null; then
 else
   echo "  CAUGHT mutant gate-log-plain-redaction: $(check_logs "$tmp/mut3")"
 fi
+
+echo "--- Check: driver spec acceptance keeps full command output per check ---"
+run_acceptance() {
+  factory="$1"
+  case_dir="$2"
+  repo="$case_dir/repo"
+  mkdir -p "$case_dir/q"
+  make_repo "$repo"
+  echo '{"id":"noop","outcome":"x","constraints":["c"],"verify":["true"],"budgetUsd":0.1}' > "$case_dir/q/001.json"
+  printf '%s\n' '{"items":[{"id":"cmd-fails","kind":"command","run":"i=0; while [ $i -lt 300 ]; do echo acc-line-$i; i=$((i+1)); done; echo ACC_ERR_%s | sed s/%s/ROOTCAUSE/ >&2; exit 4"}]}' > "$case_dir/checklist.json"
+  node "$factory/layers/2-agents/noodle-run.mjs" --queue "$case_dir/q" --repo "$repo" --out "$case_dir/out" --acceptance --acceptance-checklist "$case_dir/checklist.json" --acceptance-rounds 0 > "$case_dir/run.log" 2>&1
+  node "$factory/layers/2-agents/noodle-run.mjs" --queue "$case_dir/q" --repo "$repo" --out "$case_dir/out" --acceptance --acceptance-checklist "$case_dir/checklist.json" --acceptance-rounds 0 > "$case_dir/run2.log" 2>&1
+}
+
+check_acceptance() {
+  a="$1/out/acceptance"
+  l1=$(ls "$a/attempt-1/"gate-*acceptance*.log 2>/dev/null | head -n 1)
+  l2=$(ls "$a/attempt-2/"gate-*acceptance*.log 2>/dev/null | head -n 1)
+  [ -n "$l1" ] && [ -n "$l2" ] || { echo "missing acceptance attempt log"; return 1; }
+  grep -q "exit 4 (FAIL)" "$l1" || { echo "acceptance exit not recorded"; return 1; }
+  grep -q "ACC_ERR_ROOTCAUSE" "$l1" || { echo "acceptance stderr missing"; return 1; }
+  grep -q "acc-line-5$" "$l1" || { echo "acceptance stdout beyond 200 chars missing"; return 1; }
+  grep -q "acc-line-299" "$l1" || { echo "acceptance stdout tail missing"; return 1; }
+  return 0
+}
+
+run_acceptance "$root" "$tmp/acc-head"
+if why=$(check_acceptance "$tmp/acc-head"); then
+  echo "  PASS head: acceptance attempt-1 and attempt-2 logs keep full stdout+stderr and exit code"
+else
+  echo "  FAIL head: $why"; find "$tmp/acc-head/out" -type f | sed 's/^/    /'; fail=1
+fi
+
+mkdir -p "$tmp/mut-acc"
+cp -a "$root/layers" "$tmp/mut-acc/layers"
+ln -s "$root/node_modules" "$tmp/mut-acc/node_modules" 2>/dev/null || true
+mp="$tmp/mut-acc/layers/2-agents/noodle-run.mjs"
+sed -i 's/logRun(runGateContainer(repo, outDir, cmd, "acc" + (++accIdx)/runGateContainer(repo, outDir, cmd, "acc" + (++accIdx)/; s/"acceptance", { external, playwrightCacheDir, timeoutMs }), "acceptance: " + cmd)/"acceptance", { external, playwrightCacheDir, timeoutMs })/' "$mp"
+if grep -q 'logRun(runGateContainer(repo, outDir' "$mp"; then
+  echo "  SURVIVED mutant acceptance-log-not-written: mutant replacement did not apply"; fail=1
+else
+  run_acceptance "$tmp/mut-acc" "$tmp/acc-mut"
+  if check_acceptance "$tmp/acc-mut" >/dev/null; then
+    echo "  SURVIVED mutant acceptance-log-not-written: checks pass although acceptance output was not logged"; fail=1
+  else
+    echo "  CAUGHT mutant acceptance-log-not-written: $(check_acceptance "$tmp/acc-mut")"
+  fi
+fi
 exit $fail

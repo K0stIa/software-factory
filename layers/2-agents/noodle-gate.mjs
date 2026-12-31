@@ -291,7 +291,7 @@ function redactValue(v) {
   return v;
 }
 
-function nextAttemptNumber(ticketOut) {
+export function nextAttemptNumber(ticketOut) {
   let n = 0;
   if (fs.existsSync(ticketOut)) {
     for (const f of fs.readdirSync(ticketOut)) {
@@ -307,7 +307,7 @@ function gateStepFileName(g, i) {
   return "gate-" + step + ".log";
 }
 
-function writeGateStepLog(dir, g, i) {
+export function writeGateStepLog(dir, g, i) {
   fs.mkdirSync(dir, { recursive: true });
   const head = "$ " + g.cmd + String.fromCharCode(10) + "exit " + g.code + " (" + (g.ok ? "PASS" : "FAIL") + ")" + String.fromCharCode(10, 10);
   fs.writeFileSync(path.join(dir, gateStepFileName(g, i)), redactDeep(head + String(g.output ?? "")) + String.fromCharCode(10));
