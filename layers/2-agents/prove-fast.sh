@@ -195,12 +195,12 @@ if [ -d /dev/shm ] && [ -w /dev/shm ]; then
   shm_exec=0
   if (printf '#!/bin/sh\nexit 0\n' > "$shm_probe/probe" && chmod +x "$shm_probe/probe" && "$shm_probe/probe") >/dev/null 2>&1; then shm_exec=1; fi
   rm -rf "$shm_probe"
-  for free in 1024 unavailable 65536; do
+  for free in 1024 unavailable 131072; do
     reset
     echo docs >> README.md
     (unset SF_PROVE_TMPDIR; TEST_DF=$free; export TEST_DF; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
     d=$(cat "$root/scratch")
-    if [ "$free" = 65536 ] && [ "$shm_exec" = 1 ]; then want=/dev/shm/; else want=/tmp/; fi
+    if [ "$free" = 131072 ] && [ "$shm_exec" = 1 ]; then want=/dev/shm/; else want=/tmp/; fi
     case "$d" in "$want"sf-prove-2.*) ;; *) bad "free space $free: unexpected scratch directory $d" ;; esac
     [ ! -e "$d" ] || bad "scratch directory left: $d"
   done
@@ -229,7 +229,7 @@ if [ -d /dev/shm ] && [ -w /dev/shm ]; then
   reset
   echo docs >> README.md
   : > "$root/outside"
-  (unset SF_PROVE_TMPDIR; TEST_DF=65536 TEST_NOEXEC=1; export TEST_DF TEST_NOEXEC; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
+  (unset SF_PROVE_TMPDIR; TEST_DF=131072 TEST_NOEXEC=1; export TEST_DF TEST_NOEXEC; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
   grep -q '^/dev/shm/sf-prove-2\.' "$root/outside" || bad 'noexec simulation did not start on /dev/shm'
   [ -f "$root/noexec-hit" ] || bad 'noexec simulation did not intercept the execution probe'
   d=$(cat "$root/scratch")
@@ -265,9 +265,9 @@ echo docs >> README.md
 (TEST_MKTEMP_FAIL=first; export TEST_MKTEMP_FAIL; expect_stopped 'prove-2: FAIL cannot create scratch directory in')
 (TEST_NOEXEC=all; export TEST_NOEXEC; expect_stopped 'prove-2: FAIL cannot execute scripts in scratch directory')
 if [ -d /dev/shm ] && [ -w /dev/shm ]; then
-  (unset SF_PROVE_TMPDIR; TEST_DF=65536 TEST_NOEXEC=all TEST_MKTEMP_FAIL=fallback; export TEST_DF TEST_NOEXEC TEST_MKTEMP_FAIL
+  (unset SF_PROVE_TMPDIR; TEST_DF=131072 TEST_NOEXEC=all TEST_MKTEMP_FAIL=fallback; export TEST_DF TEST_NOEXEC TEST_MKTEMP_FAIL
    expect_stopped 'prove-2: FAIL cannot create scratch directory in /tmp')
-  (unset SF_PROVE_TMPDIR; TEST_DF=65536 TEST_NOEXEC=all; export TEST_DF TEST_NOEXEC
+  (unset SF_PROVE_TMPDIR; TEST_DF=131072 TEST_NOEXEC=all; export TEST_DF TEST_NOEXEC
    expect_stopped 'prove-2: FAIL cannot execute scripts in scratch directory /tmp/')
   (unset SF_PROVE_TMPDIR; TEST_DF=1024 TEST_NOEXEC=fallback; export TEST_DF TEST_NOEXEC
    expect_stopped 'prove-2: FAIL cannot execute scripts in scratch directory /tmp/')

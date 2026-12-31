@@ -28,11 +28,13 @@ if [ -n "$SF_PROVE_REAL_NPM" ] && [ -z "${SF_PROVE_NO_NPM_CACHE:-}" ]; then
 fi
 # Scratch on tmpfs when available, sufficiently free and executable (override with SF_PROVE_TMPDIR).
 if [ -z "${SF_PROVE_TMPDIR:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
-  # Warm full run peaked at 42 MiB (sampled every 0.5 s); use tmpfs with at least 64 MiB free.
+  # Verifier measured a 58.7 MiB peak of the scratch dir on warm full, cold-npm full and
+  # --fast layer-2 runs: the local clones merge-gate and merge-target (~29 MiB each) coexist.
+  # Use tmpfs only with at least 128 MiB free (~2.2x that peak).
   prove_shm_free=$(df -Pk /dev/shm 2>/dev/null | awk 'END { print $4 }')
   case "$prove_shm_free" in
     ''|*[!0-9]*) ;;
-    *) if [ "$prove_shm_free" -ge 65536 ]; then SF_PROVE_TMPDIR=/dev/shm; fi ;;
+    *) if [ "$prove_shm_free" -ge 131072 ]; then SF_PROVE_TMPDIR=/dev/shm; fi ;;
   esac
 fi
 prove_tmpdir="${SF_PROVE_TMPDIR:-/tmp}"
