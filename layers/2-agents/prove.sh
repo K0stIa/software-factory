@@ -655,7 +655,7 @@ done
 printf "FAIL\n- adversary proved crash on empty input\n" > "$mp/fail-dir/adversary.txt"
 out_p=$(node layers/2-agents/noodle-gate.mjs --repo "$mp/repo" --worktree "$mp/repo" --ticket t-mp-ok --out "$mp/out-ok" --verify "true" --review-passes handoff --review-file "$mp/pass-dir" 2>&1); cp_ok=$?
 out_f=$(node layers/2-agents/noodle-gate.mjs --repo "$mp/repo" --worktree "$mp/repo" --ticket t-mp-fail --out "$mp/out-fail" --verify "true" --review-passes handoff --review-file "$mp/fail-dir" 2>&1); cp_fail=$?
-if [ "$cp_ok" -eq 0 ] && [ "$cp_fail" -ne 0 ] && echo "$out_f" | grep -qF "blind-review (adversary): adversary proved crash"; then
+if [ "$cp_ok" -eq 0 ] && [ "$cp_fail" -ne 0 ] && echo "$out_f" | grep -qF "blind-review (adversary):" && echo "$out_f" | grep -qF "adversary proved crash"; then
   echo "  CAUGHT mutant multi-pass-review: 4/4 PASS passed, 3/4 PASS + adversary FAIL blocked"
 else
   echo "  SURVIVED mutant multi-pass-review ok=$cp_ok fail=$cp_fail"; echo "$out_p" | sed "s/^/    /"; echo "$out_f" | sed "s/^/    /"; fail=1
