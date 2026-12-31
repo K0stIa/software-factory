@@ -96,6 +96,54 @@ function npmCacheDir() {
   return dir;
 }
 
+function playwrightCacheDir() {
+  const dir = path.resolve(process.env.SF_PLAYWRIGHT_CACHE || path.join(os.homedir(), ".cache", "sf-playwright"));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function readTargetChromiumRevisions(worktreeRoot) {
+  const p = path.join(worktreeRoot, "node_modules", "playwright-core", "browsers.json");
+  if (!fs.existsSync(p)) return null;
+  try {
+    const data = JSON.parse(fs.readFileSync(p, "utf8"));
+    const browsers = Array.isArray(data.browsers) ? data.browsers : [];
+    const chrom = browsers.find((b) => b.name === "chromium");
+    const shell = browsers.find((b) => b.name === "chromium-headless-shell");
+    if (!chrom || !chrom.revision) return null;
+    return { chromium: String(chrom.revision), headlessShell: shell && shell.revision ? String(shell.revision) : String(chrom.revision) };
+  } catch {
+    return null;
+  }
+}
+
+function hasBakedBrowser(revs) {
+  const check = spawnSync("podman", [
+    "run", "--rm", "--userns", "keep-id", "--user", "1000:1000",
+    "localhost/sf-factory:local",
+    "sh", "-c", "test -d /ms-playwright/chromium-" + revs.chromium + " && test -d /ms-playwright/chromium_headless_shell-" + revs.headlessShell,
+  ], { encoding: "utf8", timeout: 30000 });
+  return check.status === 0;
+}
+
+export function ensureTargetBrowsers(repoRoot, worktreeRoot, outDir, ticketId, extra = {}) {
+  if (!isExternalTarget(repoRoot)) return { ok: true, skipped: true, playwrightCacheDir: null };
+  const revs = readTargetChromiumRevisions(worktreeRoot);
+  if (!revs) return { ok: true, skipped: true, playwrightCacheDir: null };
+  const cacheDir = playwrightCacheDir();
+  const cachedChrom = fs.existsSync(path.join(cacheDir, "chromium-" + revs.chromium));
+  const cachedShell = fs.existsSync(path.join(cacheDir, "chromium_headless_shell-" + revs.headlessShell));
+  if (cachedChrom && cachedShell) {
+    return { ok: true, skipped: true, playwrightCacheDir: cacheDir };
+  }
+  if (hasBakedBrowser(revs)) {
+    return { ok: true, skipped: true, playwrightCacheDir: null };
+  }
+  const res = runGateContainer(worktreeRoot, outDir, "npx --no-install playwright install chromium", "pw", ticketId, {
+    ...extra, external: true, playwrightCacheDir: cacheDir,
+  });
+  return { ...res, skipped: false, playwrightCacheDir: cacheDir };
+}
 function ensureTargetDeps(repoRoot, worktreeRoot, outDir, ticketId, extra = {}) {
   if (!isExternalTarget(repoRoot)) return { ok: true, skipped: true };
   if (!fs.existsSync(path.join(worktreeRoot, "package-lock.json"))) return { ok: true, skipped: true };
@@ -189,8 +237,23 @@ export async function runGates(opts) {
     }
   }
 
+  let pwCache = null;
+  if (allPass && external) {
+    const pwRes = ensureTargetBrowsers(repoRoot, worktreeRoot, outRoot, opts.ticket);
+    pwCache = pwRes.playwrightCacheDir || null;
+    if (!pwRes.skipped) {
+      gateResults.push(pwRes);
+      console.log("GATE [" + (pwRes.ok ? "PASS" : "FAIL") + "] target-playwright-install");
+      if (!pwRes.ok) {
+        allPass = false;
+        lastFailure = "target-playwright-install (exit " + pwRes.code + "):\n" + pwRes.output.slice(0, 1200);
+        console.log(pwRes.output.slice(0, 800));
+      }
+    }
+  }
+
   for (let i = 0; allPass && i < cmds.length; i++) {
-    const res = runGateContainer(worktreeRoot, outRoot, cmds[i], i, opts.ticket, { external });
+    const res = runGateContainer(worktreeRoot, outRoot, cmds[i], i, opts.ticket, { external, playwrightCacheDir: pwCache });
     gateResults.push(res);
     console.log("GATE [" + (res.ok ? "PASS" : "FAIL") + "] " + res.cmd);
     if (!res.ok) {
