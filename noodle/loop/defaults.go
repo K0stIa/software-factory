@@ -1,0 +1,95 @@
+package loop
+
+import (
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/poteto/noodle/adapter"
+	"github.com/poteto/noodle/config"
+	"github.com/poteto/noodle/dispatcher"
+	"github.com/poteto/noodle/internal/stringx"
+	"github.com/poteto/noodle/mise"
+	"github.com/poteto/noodle/monitor"
+	loopruntime "github.com/poteto/noodle/runtime"
+	"github.com/poteto/noodle/skill"
+	"github.com/poteto/noodle/worktree"
+)
+
+type noOpWorktree struct{}
+
+func (noOpWorktree) Create(string, ...worktree.CreateOpts) error   { return nil }
+func (noOpWorktree) Merge(string, ...worktree.MergeOpts) error     { return nil }
+func (noOpWorktree) MergeRemoteBranch(string) error                { return nil }
+func (noOpWorktree) Cleanup(string, ...worktree.CleanupOpts) error { return nil }
+func (noOpWorktree) HasUnmergedCommits(string) (bool, error)       { return false, nil }
+
+func defaultDependencies(projectDir, runtimeDir, noodleBin string, cfg config.Config, logger *slog.Logger, sink dispatcher.SessionEventSink) Dependencies {
+	resolver := skill.Resolver{SearchPaths: cfg.Skills.Paths}
+	podmanDisp := dispatcher.NewPodmanDispatcher(dispatcher.PodmanDispatcherConfig{
+		ProjectDir:    projectDir,
+		RuntimeDir:    runtimeDir,
+		SkillResolver: resolver,
+		Sink:          sink,
+	})
+	podmanRt := loopruntime.NewDispatcherRuntime("podman", podmanDisp, runtimeDir)
+	podmanRt.SetMaxConcurrent(cfg.Runtime.Process.MaxConcurrent)
+	var processRt loopruntime.Runtime = loopruntime.NewDispatcherRuntime("process", dispatcher.NewHostProcessForbiddenDispatcher(), runtimeDir)
+	runtimes := map[string]loopruntime.Runtime{
+		"podman":  podmanRt,
+		"process": processRt,
+	}
+	if runtimeEnabled(cfg.AvailableRuntimes(), "sprites") {
+		spriteName := strings.TrimSpace(cfg.Runtime.Sprites.SpriteName)
+		if spriteName == "" {
+			logger.Warn("sprites runtime unavailable: sprite_name not set")
+		} else {
+			sd := dispatcher.NewSpritesDispatcher(dispatcher.SpritesDispatcherConfig{
+				ProjectDir:    projectDir,
+				RuntimeDir:    runtimeDir,
+				NoodleBin:     noodleBin,
+				SkillResolver: resolver,
+				SpriteName:    spriteName,
+				Token:         cfg.Runtime.Sprites.Token(),
+				GitToken:      cfg.Runtime.Sprites.GitToken(),
+				Sink:          sink,
+			})
+			r := loopruntime.NewDispatcherRuntime("sprites", sd, runtimeDir)
+			r.SetMaxConcurrent(cfg.Runtime.Sprites.MaxConcurrent)
+			runtimes["sprites"] = r
+		}
+	}
+
+	wtApp, _ := worktree.NewApp()
+	var wt WorktreeManager
+	if wtApp != nil {
+		wtApp.CmdPrefix = "noodle worktree"
+		wtApp.Quiet = true
+		wt = wtApp
+	} else {
+		wt = noOpWorktree{}
+	}
+	return Dependencies{
+		Runtimes:       runtimes,
+		Worktree:       wt,
+		GateRunner:     NewDefaultGateRunner(),
+		Adapter:        adapter.NewRunner(projectDir, cfg),
+		Mise:           mise.NewBuilder(projectDir, cfg),
+		Monitor:        monitor.NewMonitor(runtimeDir),
+		Now:            time.Now,
+		OrdersFile:     filepath.Join(runtimeDir, "orders.json"),
+		OrdersNextFile: filepath.Join(runtimeDir, "orders-next.json"),
+		StatusFile:     filepath.Join(runtimeDir, "status.json"),
+	}
+}
+
+func runtimeEnabled(available []string, kind string) bool {
+	kind = stringx.Normalize(kind)
+	for _, runtime := range available {
+		if stringx.Normalize(runtime) == kind {
+			return true
+		}
+	}
+	return false
+}
