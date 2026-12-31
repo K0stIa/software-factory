@@ -265,7 +265,7 @@ func normalizeParsedValues(config *Config, metadata toml.MetaData, diagnostics *
 	} else {
 		config.Runtime.Default = stringx.Normalize(config.Runtime.Default)
 		switch config.Runtime.Default {
-		case "process", "sprites", "cursor":
+		case "podman", "process", "sprites", "cursor":
 		default:
 			appendNormalizedValueDiagnostic(diagnostics, "runtime.default",
 				fmt.Sprintf("runtime.default %q unsupported; using %q", config.Runtime.Default, defaultRuntimeName),

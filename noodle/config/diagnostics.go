@@ -38,12 +38,12 @@ func Validate(config Config) ValidationResult {
 
 	if rd := stringx.Normalize(config.Runtime.Default); rd != "" {
 		switch rd {
-		case "process", "sprites", "cursor":
+		case "podman", "process", "sprites", "cursor":
 			// Known runtimes — ok.
 		default:
 			result.Diagnostics = append(result.Diagnostics, ConfigDiagnostic{
 				FieldPath: "runtime.default",
-				Message:   fmt.Sprintf("unknown runtime %q (valid: process, sprites, cursor)", config.Runtime.Default),
+				Message:   fmt.Sprintf("unknown runtime %q (valid: podman, process, sprites, cursor)", config.Runtime.Default),
 				Severity:  DiagnosticSeverityWarning,
 				Fix:       "Set runtime.default to \"process\", \"sprites\", or \"cursor\" in .noodle.toml.",
 				Code:      DiagnosticCodeRuntimeDefaultUnknown,
