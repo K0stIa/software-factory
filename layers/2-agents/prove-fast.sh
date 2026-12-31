@@ -18,6 +18,7 @@ trap 'exit 129' HUP
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR SF_PROVE_TMPDIR PROVE_MODE
 export HOME="$root" SF_PROVE_NO_NPM_CACHE=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export TEST_ROOT="$root"
+export TEST_ORIGINAL_PATH="$PATH"
 mkdir -p "$root/bin" "$root/repo/layers/2-agents" "$root/repo/noodle/dispatcher"
 TEST_MKTEMP=$(command -v mktemp)
 TEST_REAL_DF=$(command -v df)
@@ -49,8 +50,8 @@ case " $* " in
   *"/head "*)
     [ -z "${TEST_CHANGE:-}" ] || echo changed >> README.md
     if [ -n "${TEST_SIGNAL:-}" ]; then
-      kill "-$TEST_SIGNAL" "$PPID"
-      exit 1
+      : > "$TEST_ROOT/ready"
+      exec /bin/sleep 30
     fi
     [ -z "${TEST_HEAD_FAIL:-}" ] || exit 1
     exit 0 ;;
@@ -170,11 +171,30 @@ if [ -d /dev/shm ] && [ -w /dev/shm ]; then
   done
 fi
 
-# 5. Signals remove the scratch directory.
-for sig in INT:130 TERM:143 HUP:129; do
-  reset
-  echo docs >> README.md
-  (TEST_SIGNAL=${sig%%:*}; export TEST_SIGNAL; runp "${sig##*:}" 'prove-2 fast: scope=head' --fast)
-  d=$(cat "$root/scratch")
-  [ ! -e "$d" ] || bad "$sig left scratch directory: $d"
-done
+# 5. Signals remove the scratch directory. Signal only the exact child process group.
+REAL_NODE=$(PATH="$TEST_ORIGINAL_PATH" command -v node)
+"$REAL_NODE" --input-type=module - "$root" <<'NODE'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { spawn } from "node:child_process";
+const root = process.argv[2];
+for (const [sig, code] of [["SIGINT",130],["SIGTERM",143],["SIGHUP",129]]) {
+  fs.rmSync(root + "/ready", { force: true });
+  const child = spawn("sh", ["layers/2-agents/prove.sh", "--fast"], {
+    env: { ...process.env, TEST_SIGNAL: "1" }, detached: true, stdio: "ignore"
+  });
+  const done = new Promise(resolve => child.on("close", resolve));
+  try {
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(root + "/ready") && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(root + "/ready"), "did not reach head check");
+    process.kill(-child.pid, sig);
+    assert.equal(await done, code, sig);
+    const scratch = fs.readFileSync(root + "/scratch", "utf8").trim();
+    assert.ok(scratch && !fs.existsSync(scratch), sig + " left scratch directory");
+  } finally {
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  }
+}
+NODE
