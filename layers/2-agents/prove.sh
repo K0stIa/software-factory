@@ -458,5 +458,29 @@ else
   echo "  SURVIVED mutant dropped-plan-flag exit=$code (--plan ignored or planning skipped)"; echo "$out" | sed 's/^/    /'; fail=1
 fi
 
+echo "--- Mutant: acceptance round produces a follow-up ticket for missing deliverables ---"
+af="$tmp/accept-followup"
+mkdir -p "$af/repo/bot" "$af/q" "$af/ro/repo/bot" "$af/ro/q"
+for d in "$af/repo" "$af/ro/repo"; do
+  printf 'services:\n  web:\n    image: x\n' > "$d/compose.yaml"
+  printf 'const commands = ["/start"];\n' > "$d/bot/index.mjs"
+  git -C "$d" init -q
+done
+cp "$acc/checklist.json" "$af/checklist.json"
+echo '{"id":"noop","outcome":"x","constraints":["c"],"verify":["true"],"budgetUsd":0.1}' > "$af/q/001.json"
+cp "$af/q/001.json" "$af/ro/q/001.json"
+out=$(node layers/2-agents/noodle-run.mjs --queue "$af/q" --repo "$af/repo" --out "$af/out" --acceptance --acceptance-checklist "$af/checklist.json" --acceptance-rounds 1 --apply 2>&1); code=$?
+if [ "$code" -ne 0 ] && [ -f "$af/out/followup-acceptance-1.json" ] && echo "$out" | grep -qF "ACCEPTANCE FOLLOW-UP ticket followup-acceptance-1 written" && grep -qF "compose-bot" "$af/out/followup-acceptance-1.json"; then
+  echo "  CAUGHT mutant missing-acceptance-followup exit=$code: followup-acceptance-1.json written for compose-bot"
+else
+  echo "  SURVIVED mutant missing-acceptance-followup exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+out=$(node layers/2-agents/noodle-run.mjs --queue "$af/ro/q" --repo "$af/ro/repo" --out "$af/ro/out" --acceptance --acceptance-checklist "$af/checklist.json" --acceptance-rounds 1 2>&1); code=$?
+if [ "$code" -ne 0 ] && [ ! -f "$af/ro/out/followup-acceptance-1.json" ]; then
+  echo "  PASS without --apply a failed acceptance writes no follow-up and exits $code"
+else
+  echo "  FAIL follow-up ran without --apply exit=$code"; fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
 

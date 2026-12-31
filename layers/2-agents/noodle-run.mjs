@@ -64,7 +64,8 @@ function parseArgs(argv) {
     reviewFile: null,
     acceptance: false,
     acceptanceChecklist: null,
-    acceptanceRounds: 0,
+    acceptanceRounds: 2,
+    apply: false,
     plan: false,
     planFile: null,
     planRounds: 2,
@@ -101,6 +102,7 @@ function parseArgs(argv) {
     else if (a === "--plan-dir") opts.planDir = argv[++i];
     else if (a === "--resume") opts.resume = true;
     else if (a === "--commit") opts.commit = true;
+    else if (a === "--apply") opts.apply = true;
     else throw new Error("Unknown argument: " + a + " (refusing to ignore it)");
   }
   return opts;
@@ -538,6 +540,88 @@ async function runPlanPhase(opts) {
   return { code: 0, queueDir };
 }
 
+// ---- Spec acceptance follow-up rounds (restored from orchestrate.mjs) ----
+
+function runAcceptanceCheck(repo, checklistPath) {
+  const checklist = parseChecklist(fs.readFileSync(checklistPath, "utf8"));
+  const results = checkAcceptance(repo, checklist);
+  for (const r of results) {
+    console.log("  " + (r.ok ? "PASS " : "FAIL ") + r.id + " [" + r.kind + "]" + (r.ok ? "" : ": " + r.reason));
+  }
+  const failed = results.filter((r) => !r.ok);
+  console.log(failed.length === 0
+    ? "ACCEPTANCE: PASS " + results.length + "/" + results.length
+    : "ACCEPTANCE: FAIL " + failed.length + "/" + results.length + " missing: " + failed.map((r) => r.id).join(", "));
+  return { results, failed, total: results.length };
+}
+
+function buildFollowupTicket(round, failed, checklistPath, queueTickets) {
+  const last = queueTickets[queueTickets.length - 1] || {};
+  const verify = [
+    "sh /sf-factory/layers/4-codebase/check.sh",
+    "sh /sf-factory/layers/5-cleanup/check.sh",
+  ];
+  for (const t of queueTickets) for (const v of t.verify || []) {
+    if (/node --test/.test(v) && !verify.includes(v)) verify.push(v);
+    if (/verify-e2e/.test(v) && !verify.includes(v)) verify.push(v);
+  }
+  verify.push("node /sf-factory/layers/2-agents/acceptance.mjs --repo /work --checklist /sf-evidence/acceptance.json");
+  return {
+    id: "followup-acceptance-" + round,
+    outcome: "Spec acceptance failed. Implement every missing deliverable below so the acceptance check passes, without breaking existing behavior:\n"
+      + failed.map((f) => "- " + f.id + " [" + f.kind + "]: " + f.reason).join("\n")
+      + "\nThe checklist is " + checklistPath + ". Read SPEC.md for the intended behavior of each deliverable.",
+    constraints: [
+      "Read SPEC.md and AGENTS.md first; implement only what the missing acceptance items require.",
+      "Keep all existing gates, tests and screens passing.",
+      "Never print, log or commit secrets or tokens.",
+    ],
+    verify,
+    leadCli: last.leadCli || "claude",
+    leadModel: last.leadModel || "claude-sonnet-5-5",
+    cli: last.cli || "claude",
+    model: last.model || "claude-sonnet-5-5",
+    budgetUsd: 4,
+    timeoutMs: 420000,
+    gateTimeoutMs: 300000,
+  };
+}
+
+async function runAcceptancePhase(opts, queueTickets, queueCode) {
+  const repoRoot = path.resolve(opts.repo);
+  const outDir = path.resolve(opts.outDir);
+  const checklistPath = await deriveChecklist(opts, repoRoot, outDir);
+  console.log("ACCEPTANCE CHECK (before follow-up):");
+  let acc = runAcceptanceCheck(repoRoot, checklistPath);
+  const followups = [];
+  let round = 0;
+  const canApply = opts.apply || opts.mode === "demo" || opts.mode === "run";
+  while (acc.failed.length > 0 && queueCode === 0 && canApply && round < opts.acceptanceRounds) {
+    round++;
+    const ticket = buildFollowupTicket(round, acc.failed, checklistPath, queueTickets);
+    const ticketPath = path.join(outDir, ticket.id + ".json");
+    fs.writeFileSync(ticketPath, JSON.stringify(ticket, null, 2) + "\n");
+    console.log("ACCEPTANCE FOLLOW-UP ticket " + ticket.id + " written: " + ticketPath);
+    const res = await runSingleTicket(ticket, opts);
+    followups.push({ id: ticket.id, status: res.status });
+    if (res.status !== "done") break;
+    console.log("ACCEPTANCE CHECK (after " + ticket.id + "):");
+    acc = runAcceptanceCheck(repoRoot, checklistPath);
+  }
+  const ok = queueCode === 0 && acc.failed.length === 0;
+  const summary = {
+    acceptance: acc.failed.length === 0 ? "pass" : "fail",
+    passed: acc.total - acc.failed.length,
+    total: acc.total,
+    missing: acc.failed.map((f) => ({ id: f.id, reason: f.reason })),
+    followups,
+    queueExitCode: queueCode,
+  };
+  fs.writeFileSync(path.join(outDir, "acceptance-summary.json"), JSON.stringify(summary, null, 2) + "\n");
+  console.log(ok ? "RUN STATUS: DONE (queue + spec acceptance passed)" : "RUN STATUS: NOT DONE (spec acceptance or queue failed)");
+  return ok ? 0 : 1;
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   const releaseLock = acquireOutLock(opts.outDir);
@@ -572,21 +656,17 @@ async function runMain(opts) {
     const res = await runSingleTicket(ticket, opts);
     code = res.exitCode;
   }
-  if (code === 0 && opts.acceptance && opts.acceptanceChecklist) {
-    const items = parseChecklist(fs.readFileSync(path.resolve(opts.acceptanceChecklist), "utf8"));
-    const acc = checkAcceptance(path.resolve(opts.repo), items);
-    const accItems = Array.isArray(acc) ? acc : [];
-    const accMissing = accItems.filter((r) => !r.ok);
-    for (const r of accItems) {
-      console.log("  " + (r.ok ? "PASS" : "FAIL") + " " + r.id + " [" + r.kind + "]" + (r.ok ? "" : ": " + r.reason));
-    }
-    if (accMissing.length > 0) {
-      console.log("ACCEPTANCE: FAIL " + accMissing.length + "/" + accItems.length + " missing: " + accMissing.map((m) => m.id).join(", "));
-      console.log("RUN STATUS: NOT DONE (spec acceptance or queue failed)");
+  if (opts.acceptance && opts.queue) {
+    const queueDir = path.resolve(opts.queue);
+    const tickets = fs.readdirSync(queueDir).filter((f) => f.endsWith(".json")).sort()
+      .map((f) => JSON.parse(fs.readFileSync(path.join(queueDir, f), "utf8")));
+    try {
+      process.exitCode = await runAcceptancePhase(opts, tickets, code);
+    } catch (err) {
+      console.error("ACCEPTANCE ERROR: " + (err.message || err));
       process.exitCode = 1;
-      return;
     }
-    console.log("ACCEPTANCE: PASS " + accItems.length + "/" + accItems.length);
+    return;
   }
   process.exitCode = code;
 }
