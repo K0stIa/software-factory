@@ -23,6 +23,7 @@
   "ignoreDependencies": [],
   "ignoreBinaries": [
     "podman",
+    "go",
     "diff",
     "bombadil",
     "lean"
