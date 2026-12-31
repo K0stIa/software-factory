@@ -40,6 +40,7 @@ flowchart TD
 
 ```sh
 make up           # build localhost/sf-factory:local and start sf-factory on network sf
+podman compose -f compose.yaml exec -T factory npm ci   # install npm deps into the mounted repo (required on a fresh clone before make check)
 make image-agent  # build localhost/sf-agent:local (claude, codex, grok + pstack skills)
 make image-math   # build localhost/sf-math:local (TLA+ TLC + Lean 4)
 make sync-auth    # copy access tokens only (no refresh tokens) into gitignored secrets/
