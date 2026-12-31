@@ -11,10 +11,10 @@ Parse cached_input_tokens, clamp it to [0, input_tokens] per turn, and bill it a
 ## Consistency and invariants
 
 - ledger.mjs estimateUsd only receives a token total and keeps billing every token at $0.015 per 1k. That is an upper bound on the new Go estimate, so it never undercounts it. The dispatcher passes the Go-computed --est-usd to the ledger.
-- layers/7-math/lean/Budget.lean models admission (spent + est <= cap) over abstract amounts. It does not model token pricing. The reservation is still the dispatch cap, and the recorded charge can only decrease, so reservation >= charge still holds.
+- layers/7-math/lean/Budget.lean models admission (spent + est <= cap) over abstract amounts. It does not model token pricing. The reservation is still the dispatch cap, and the recorded charge can only decrease, so the recorded charge never increases compared with before.
 
 ## Findings
 
 - Smallest change: one constant and the cached split in one function. No new flags.
 - Generic: no ticket, repo, or model special case.
-- Rate choice: one tenth of the existing conservative rate keeps the same conservatism margin as the full rate and stays above list cached prices (5 to 10 percent of input).
+- Rate choice: one tenth of the existing conservative rate keeps the same conservatism margin as the full rate and stays above published cached prices for current OpenAI models (5 to 10 percent of input).

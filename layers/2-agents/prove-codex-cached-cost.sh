@@ -22,7 +22,9 @@ if ! grep -q 'codexCachedUSDPer1KTokens = 0.015' "$src"; then
   echo "  SURVIVED mutant codex-cached-as-input: mutant replacement did not apply"; fail=1
 elif (cd "$tmp/mutant/noodle" && "$GO_BIN" test ./dispatcher/ -run 'TestCodexCachedInputBilledBelowInputRate' -count=1) > "$tmp/mut.log" 2>&1; then
   echo "  SURVIVED mutant codex-cached-as-input: test passed with cached input billed as input"; fail=1
-else
+elif grep -qF 'cached input must be billed below' "$tmp/mut.log"; then
   echo "  CAUGHT mutant codex-cached-as-input: $(grep -F 'cached input must be billed below' "$tmp/mut.log" | head -n 1 | sed 's/^ *//')"
+else
+  echo "  SURVIVED mutant codex-cached-as-input: mutant failed without the expected assertion"; sed 's/^/    /' "$tmp/mut.log"; fail=1
 fi
 exit $fail
