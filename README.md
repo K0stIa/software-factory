@@ -41,8 +41,6 @@ flowchart TD
 ```sh
 make up           # build localhost/sf-factory:local and start sf-factory on network sf
 podman compose -f compose.yaml exec -T factory npm ci   # install npm deps into the mounted repo (required on a fresh clone before make check)
-
-If `check-4` or `check-5` prints `FAIL native binding missing: <package>`, `npm ci` exited 0 but left out a glibc native binding (seen intermittently, root cause not reproduced in 13 warm and cold runs). Rerun `npm ci`. This check only names the missing package; it does not fix the install.
 make image-agent  # build localhost/sf-agent:local (claude, codex, grok + pstack skills)
 make image-math   # build localhost/sf-math:local (TLA+ TLC + Lean 4)
 make sync-auth    # copy access tokens only (no refresh tokens) into gitignored secrets/
@@ -58,6 +56,8 @@ make demo-2       # end-to-end LLM ticket demo (001-counter-reset) with video in
 make break-6      # fresh agent tries to break the demo app with video in evidence/layer6-break/
 make down         # stop and remove the sf stack
 ```
+
+If `check-4` or `check-5` prints `FAIL native binding missing: <package>`, `npm ci` exited 0 but left out a glibc native binding (seen intermittently, root cause not reproduced in 13 warm and cold runs). Rerun `npm ci`. This check only names the missing package; it does not fix the install.
 
 ## Optional parallel forks
 
