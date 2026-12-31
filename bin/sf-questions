@@ -1,0 +1,77 @@
+#!/usr/bin/env node
+// Host-side collector for pending owner questions from questions.md and parked/*/NOTES.md.
+import fs from "node:fs";
+import path from "node:path";
+
+function parseArgs(argv) {
+  const opts = { out: "evidence/layer2", repo: null, json: false };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--out") opts.out = argv[++i];
+    else if (a === "--repo") opts.repo = argv[++i];
+    else if (a === "--json") opts.json = true;
+    else if (a === "--help" || a === "-h") {
+      console.log("usage: sf-questions --out <evidence-dir> [--repo <repo-dir>] [--json]");
+      process.exit(0);
+    } else {
+      console.error("SF-QUESTIONS ERROR: unknown argument " + a);
+      process.exit(2);
+    }
+  }
+  return opts;
+}
+
+function collectQuestionsFile(filePath, items) {
+  if (!fs.existsSync(filePath)) return;
+  const raw = fs.readFileSync(filePath, "utf8").trim();
+  if (!raw) return;
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  for (const line of lines) {
+    const cleaned = line.replace(/^[-*0-9.)\s]+/, "").trim();
+    if (cleaned) items.push({ source: filePath, kind: "questions.md", ticketId: null, text: cleaned });
+  }
+}
+
+function collectParkedNotes(outDir, items) {
+  const parkedRoot = path.join(outDir, "parked");
+  if (!fs.existsSync(parkedRoot)) return;
+  const entries = fs.readdirSync(parkedRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of entries) {
+    const notesPath = path.join(parkedRoot, ent.name, "NOTES.md");
+    if (!fs.existsSync(notesPath)) continue;
+    const raw = fs.readFileSync(notesPath, "utf8").trim();
+    if (!raw) continue;
+    const reason = (raw.match(/reason[:\s]+([^\n]+)/i) || [])[1] || "parked";
+    const firstLine = raw.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("#")) || reason;
+    items.push({
+      source: notesPath,
+      kind: "parked-notes",
+      ticketId: ent.name,
+      text: ent.name + " (" + reason.trim() + "): " + firstLine.trim(),
+    });
+  }
+}
+
+function main() {
+  const opts = parseArgs(process.argv);
+  const outDir = path.resolve(opts.out);
+  const items = [];
+  const outQ = path.join(outDir, "questions.md");
+  collectQuestionsFile(outQ, items);
+  if (opts.repo) {
+    const repoQ = path.join(path.resolve(opts.repo), "questions.md");
+    if (repoQ !== outQ) collectQuestionsFile(repoQ, items);
+  }
+  collectParkedNotes(outDir, items);
+
+  if (opts.json) {
+    console.log(JSON.stringify({ count: items.length, items }, null, 2));
+    return;
+  }
+  console.log("PENDING QUESTIONS: " + items.length);
+  items.forEach((it, idx) => {
+    console.log("[" + (idx + 1) + "] (" + it.kind + (it.ticketId ? ":" + it.ticketId : "") + ") " + it.text + " [" + it.source + "]");
+  });
+}
+
+main();

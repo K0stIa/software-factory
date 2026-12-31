@@ -22,8 +22,18 @@ func (a *App) Create(name string, opts ...CreateOpts) error {
 	wtPath := WorktreePath(a.Root, name)
 
 	if a.git("check-ignore", "-q", ".worktrees/").Run() != nil {
+		// Use .git/info/exclude, not .gitignore: editing a tracked .gitignore shows up
+		// in the gate diff as a worker change and gets the ticket rejected.
+		exclude := filepath.Join(a.Root, ".git", "info", "exclude")
+		if common, err := a.gitOutput("rev-parse", "--git-common-dir"); err == nil && common != "" {
+			if !filepath.IsAbs(common) {
+				common = filepath.Join(a.Root, common)
+			}
+			exclude = filepath.Join(common, "info", "exclude")
+		}
+		_ = os.MkdirAll(filepath.Dir(exclude), 0o755)
 		f, err := os.OpenFile(
-			filepath.Join(a.Root, ".gitignore"),
+			exclude,
 			os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644,
 		)
 		if err == nil {
