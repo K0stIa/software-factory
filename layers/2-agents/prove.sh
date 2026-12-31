@@ -726,6 +726,23 @@ else
   echo "  SURVIVED mutant unknown-provider exit=$code"; fail=1
 fi
 
+echo "--- Mutant (review-provider): --review-provider overrides --provider for blind review ---"
+out=$(node layers/2-agents/noodle-run.mjs --mode check --review-provider bogus --out "$cx/bogus-rp" 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "Unknown --review-provider: bogus"; then
+  echo "  CAUGHT mutant unknown-review-provider exit=$code"
+else
+  echo "  SURVIVED mutant unknown-review-provider exit=$code"; fail=1
+fi
+rp_repo="$cx/rp-repo"
+mkdir -p "$rp_repo"
+printf '{"id":"t-rp","outcome":"noop","constraints":["noop"],"verify":["true"],"budgetUsd":0.5}\n' > "$cx/t-rp.json"
+out=$(SF_FACTORY_DIR="$PWD" node layers/2-agents/noodle-run.mjs --mode check --repo "$rp_repo" --provider codex --review --review-provider claude --review-model claude-opus-5-5 --ticket "$cx/t-rp.json" --ledger "$cx/ledger-rp.jsonl" --out "$cx/out-rp" 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "provider auth missing: claude auth not staged"; then
+  echo "  CAUGHT mutant review-provider-override exit=$code: $(echo "$out" | grep -F 'claude auth not staged' | head -n 1)"
+else
+  echo "  SURVIVED mutant review-provider-override exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+
 
 echo "--- Mutant (PR #7): gate timeout enforced when verify command exceeds --gate-timeout-ms ---"
 tm="$tmp/gate-timeout"

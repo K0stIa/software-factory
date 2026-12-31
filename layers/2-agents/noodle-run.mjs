@@ -80,6 +80,8 @@ function parseArgs(argv) {
     review: false,
     reviewFile: null,
     reviewPasses: process.env.SF_REVIEW_PASSES || null,
+    reviewProvider: process.env.SF_REVIEW_PROVIDER || null,
+    reviewModel: process.env.SF_REVIEW_MODEL || null,
     acceptance: false,
     acceptanceChecklist: null,
     acceptanceRounds: 2,
@@ -119,6 +121,8 @@ function parseArgs(argv) {
     else if (a === "--review") opts.review = true;
     else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
     else if (a === "--review-passes") { opts.reviewPasses = argv[++i]; opts.review = true; }
+    else if (a === "--review-provider") opts.reviewProvider = argv[++i];
+    else if (a === "--review-model") opts.reviewModel = argv[++i];
     else if (a === "--acceptance") opts.acceptance = true;
     else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
     else if (a === "--acceptance-rounds") opts.acceptanceRounds = Number(argv[++i]) || 0;
@@ -146,12 +150,22 @@ function parseArgs(argv) {
   if (opts.provider !== null && !PROVIDERS.has(opts.provider)) {
     throw new Error("Unknown --provider: " + opts.provider + " (allowed: " + Array.from(PROVIDERS).join(", ") + ")");
   }
+  if (opts.reviewProvider !== null && !PROVIDERS.has(opts.reviewProvider)) {
+    throw new Error("Unknown --review-provider: " + opts.reviewProvider + " (allowed: " + Array.from(PROVIDERS).join(", ") + ")");
+  }
+  const explicitReviewModel = opts.reviewModel;
   if (opts.provider !== null && opts.provider !== "claude") {
     const m = PROVIDER_MODELS[opts.provider];
     opts.acceptCli = opts.provider;
     opts.acceptModel = m.lead;
     opts.reviewCli = opts.provider;
     opts.reviewModel = m.lead;
+  }
+  if (opts.reviewProvider !== null) {
+    opts.reviewCli = opts.reviewProvider;
+    opts.reviewModel = explicitReviewModel || (PROVIDER_MODELS[opts.reviewProvider]?.lead ?? "claude-sonnet-5-5");
+  } else if (explicitReviewModel !== null) {
+    opts.reviewModel = explicitReviewModel;
   }
   return opts;
 }
