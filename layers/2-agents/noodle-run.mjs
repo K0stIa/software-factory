@@ -7,13 +7,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
-import { checkBudget, summarizeLedger, DEFAULT_LEDGER } from "./ledger.mjs";
+import { spawnSync, spawn } from "node:child_process";
+import { checkBudget, summarizeLedger, reserveForks, releaseReservation, refreshReservations, readLedger, DEFAULT_LEDGER } from "./ledger.mjs";
 import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 import { parsePlan, validatePlan } from "./plan.mjs";
-import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName } from "./caps.mjs";
+import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, countDiffStats } from "./caps.mjs";
 import { buildDigest } from "./digest.mjs";
 import { runGates } from "./noodle-gate.mjs";
+import { buildBlindReviewPrompt, parseReviewVerdict } from "./review.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
 const NOODLE_BIN = path.join(FACTORY_DIR, "bin", "noodle");
@@ -79,6 +80,9 @@ function parseArgs(argv) {
     acceptModel: "claude-sonnet-5-5",
     targetBranch: null,
     keepGoing: true,
+    forks: 1,
+    concurrency: 1,
+    concurrencyExplicit: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -106,6 +110,12 @@ function parseArgs(argv) {
     else if (a === "--commit") opts.commit = true;
     else if (a === "--apply") opts.apply = true;
     else if (a === "--branch-prefix") opts.branchPrefix = argv[++i];
+    else if (a === "--forks") {
+      const raw = argv[++i];
+      if (!raw || !/^[1-9][0-9]*$/.test(raw)) throw new Error("--forks must be a positive integer");
+      opts.forks = checkForks(Number(raw));
+    }
+    else if (a === "--concurrency") { opts.concurrency = Math.max(1, Number(argv[++i]) || 1); opts.concurrencyExplicit = true; }
     else if (a === "--retries") opts.retries = Math.max(0, Number(argv[++i]) || 0);
     else throw new Error("Unknown argument: " + a + " (refusing to ignore it)");
   }
@@ -156,6 +166,7 @@ function validateTicket(t) {
   for (const k of ["id", "outcome", "constraints", "verify", "budgetUsd"]) {
     if (t[k] === undefined || t[k] === null) throw new Error("Ticket missing required field: " + k);
   }
+  if (t.forks !== undefined) checkForks(t.forks);
   return t;
 }
 
@@ -186,6 +197,12 @@ function copyRepoIsolated(repoRoot) {
 }
 
 async function runSingleTicket(ticket, opts) {
+  const count = forkCount(ticket, opts);
+  if (count > 1) return runForkedTicket(ticket, opts, count);
+  return runOneTicket(ticket, opts);
+}
+
+async function runOneTicket(ticket, opts) {
   const repoRoot = path.resolve(opts.repo);
   const outRoot = path.resolve(opts.outDir);
   fs.mkdirSync(outRoot, { recursive: true });
@@ -355,6 +372,308 @@ async function runSingleTicket(ticket, opts) {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Optional best-of-N forks (off by default: --forks 1). Each fork gets its own
+// worktree and its own bin/noodle dispatch session that claims one of the N
+// reservations made atomically before any fork starts. Only the winner goes
+// through bin/noodle worktree merge; losing worktrees are cleaned up.
+// ---------------------------------------------------------------------------
+
+function checkForks(n) {
+  if (!Number.isInteger(n) || n < 1) throw new Error("forks must be a positive integer, got " + JSON.stringify(n));
+  return n;
+}
+
+function forkCount(ticket, opts) {
+  return checkForks(ticket.forks !== undefined ? ticket.forks : (opts.forks ?? 1));
+}
+
+function dispatchAgentAsync(args) {
+  return new Promise((resolve) => {
+    const { role, cli, model, workDir, prompt, budgetUsd, name, ledger, timeoutMs, reservation } = args;
+    let noodleBin;
+    try { noodleBin = ensureNoodleBinary(); } catch (err) { resolve({ status: 1, stdout: "", stderr: String(err.message) }); return; }
+    const promptDir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-noodle-prompt-"));
+    const promptFile = path.join(promptDir, "prompt.txt");
+    fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
+    const env = { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger) };
+    if (reservation) env.SF_FORK_RESERVATION = reservation;
+    const child = spawn(noodleBin, [
+      "dispatch", "--role", role, "--provider", cli || "claude", "--model", model || "claude-haiku-5-5",
+      "--worktree", workDir, "--prompt-file", promptFile, "--budget-usd", String(budgetUsd), "--name", String(name),
+    ], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGTERM"); }, timeoutMs || 300000);
+    child.on("error", (err) => { stderr += err.message; });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      fs.rmSync(promptDir, { recursive: true, force: true });
+      resolve({ status: timedOut ? null : (code ?? 1), stdout, stderr, timedOut });
+    });
+  });
+}
+
+// Only gate-passing forks are ranked: smallest net diff, then fastest verification,
+// then lowest cost, then lowest fork number.
+function compareForks(a, b) {
+  const net = (f) => f.diffStats.added - f.diffStats.removed;
+  return net(a) - net(b) || a.gateMs - b.gateMs || a.costUsd - b.costUsd || a.index - b.index;
+}
+
+function forkDiff(repoRoot, workDir, baseSha) {
+  if (baseSha) {
+    spawnSync("git", ["-C", workDir, "add", "-A"], { encoding: "utf8" });
+    return spawnSync("git", ["-C", workDir, "diff", "--cached", baseSha], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).stdout || "";
+  }
+  return spawnSync("diff", ["-ruN", "-x", ".git", "-x", "node_modules", "-x", "secrets", "-x", "evidence", "-x", "bin", "-x", ".noodle", "-x", ".worktrees", repoRoot, workDir], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).stdout || "";
+}
+
+async function reviewFork(ticket, f, opts, round, ledger) {
+  let raw;
+  if (opts.reviewFile) {
+    raw = fs.readFileSync(path.resolve(opts.reviewFile), "utf8");
+  } else {
+    const rr = await dispatchAgentAsync({
+      role: "lead", cli: opts.reviewCli || "claude", model: opts.reviewModel || "claude-sonnet-5-5",
+      workDir: f.workDir, prompt: buildBlindReviewPrompt(ticket, f.diffText),
+      budgetUsd: Math.min(0.5, ticket.budgetUsd), name: ticket.id + "-" + f.id + "-review", ledger, timeoutMs: 180000,
+    });
+    raw = (rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : "");
+  }
+  raw = redactSecrets(raw);
+  fs.writeFileSync(path.join(f.outDir, "review-round-" + round + ".txt"), raw);
+  const parsed = parseReviewVerdict(raw);
+  return { ok: parsed.verdict === "PASS", findings: parsed.findings || [] };
+}
+
+async function runForkedTicket(ticket, opts, count) {
+  const repoRoot = path.resolve(opts.repo);
+  const outRoot = path.resolve(opts.outDir);
+  const ledgerPath = path.resolve(opts.ledger);
+  fs.mkdirSync(outRoot, { recursive: true });
+  const isLive = opts.mode === "demo" || opts.mode === "run";
+  const ticketOut = path.join(outRoot, ticket.id);
+
+  // 1. Reserve every fork (plus the lead brief) atomically, before any container.
+  const leadUsd = isLive ? Math.min(0.1, ticket.budgetUsd) : 0;
+  const pre = checkBudget(ledgerPath, opts.budgetUsd, ticket.budgetUsd * count + leadUsd);
+  let reserved = pre.ok
+    ? reserveForks(ledgerPath, { count, estUsd: ticket.budgetUsd, budgetUsd: opts.budgetUsd, ticket: ticket.id, cli: ticket.cli || "claude", model: ticket.model || "claude-haiku-5-5" })
+    : pre;
+  if (!reserved.ok) {
+    console.error("LEAD REFUSED (BUDGET BLOCKED): " + count + " forks: " + reserved.reason);
+    return { status: "budget_blocked", exitCode: 2 };
+  }
+  console.log("FORKS RESERVED: " + count + " x $" + ticket.budgetUsd + " for ticket " + ticket.id);
+  const group = reserved.forks;
+  const noodleBin = ensureNoodleBinary();
+  const forks = [];
+  try {
+    const ver = spawnSync(noodleBin, ["--version"], { encoding: "utf8" });
+    console.log("NOODLE CORE: " + (ver.stdout || "").trim());
+    verifyReadOnlyLead(repoRoot);
+
+    let leadBrief = "Split: 1 worker ticket (" + ticket.id + ") -> " + ticket.outcome;
+    if (isLive) {
+      const leadPrompt = [
+        "You are the Lead agent. You NEVER write code. Describe only the implementation; the factory runs verification gates and records video proof after the worker exits. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
+        JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
+      ].join("\n");
+      const leadRun = dispatchAgent({
+        role: "lead", cli: ticket.leadCli || ticket.cli || "claude", model: ticket.leadModel || ticket.model || "claude-haiku-5-5",
+        workDir: repoRoot, prompt: leadPrompt, budgetUsd: Math.min(0.25, ticket.budgetUsd), name: ticket.id + "-lead", ledger: ledgerPath, timeoutMs: 300000,
+      });
+      if (leadRun.status !== 0) {
+        console.error("FAIL lead LLM split:", redactSecrets((leadRun.stdout || "") + "\n" + (leadRun.stderr || "")).slice(0, 1200));
+        return { status: "error", exitCode: leadRun.status === 2 ? 2 : 1 };
+      }
+      leadBrief = redactSecrets((leadRun.stdout || "").trim());
+      console.log("LEAD SPLIT:\n" + leadBrief);
+    }
+
+    const forksDir = path.join(ticketOut, "forks");
+    if (fs.existsSync(forksDir)) fs.renameSync(forksDir, path.join(ticketOut, "forks-previous-" + Date.now()));
+    fs.mkdirSync(forksDir, { recursive: true });
+    const useGit = isLive && fs.existsSync(path.join(repoRoot, ".git"));
+    const baseSha = useGit ? spawnSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim() : null;
+
+    // 2. Every fork starts from the same base in its own worktree.
+    for (const g of group) {
+      const f = { ...g, outDir: path.join(forksDir, g.id), wtName: null, workDir: null, allPass: false, workerOk: true, exitCode: 0, gateMs: 0, costUsd: 0, review: null, gates: [], diffText: "", diffStats: { added: 0, removed: 0, total: 0 }, failure: "" };
+      fs.mkdirSync(f.outDir, { recursive: true });
+      if (useGit) {
+        f.wtName = ("sf-" + ticket.id + "-" + g.id + "-" + process.pid).replace(/[^a-zA-Z0-9_-]/g, "-");
+        const cr = spawnSync(noodleBin, ["worktree", "create", f.wtName], { cwd: repoRoot, encoding: "utf8" });
+        if (cr.status !== 0) throw new Error("noodle worktree create failed: " + (cr.stderr || cr.stdout));
+        f.workDir = path.join(repoRoot, ".worktrees", f.wtName);
+        console.log("NOODLE WORKTREE CREATED: " + f.wtName + " (" + f.workDir + ")");
+      } else {
+        f.workDir = copyRepoIsolated(repoRoot);
+      }
+      forks.push(f);
+    }
+
+    const runFork = async (f) => {
+      if (opts.mode === "reject-mutant") {
+        const target = path.join(f.workDir, "app/src/features/counter/Counter.tsx");
+        const orig = fs.readFileSync(target, "utf8");
+        fs.writeFileSync(target, orig
+          .replace('import { useState } from "react";', 'import { useState, useEffect } from "react";')
+          .replace("const [count, setCount] = useState(0);", "const [count, setCount] = useState(0);\n  useEffect(() => {}, [count]);"));
+      } else if (isLive) {
+        const promptParts = [
+          "Before editing, restate the goal and smallest change in 2 lines.",
+          "Ticket " + ticket.id + ": " + ticket.outcome,
+          "Lead brief:\n" + leadBrief,
+          "Constraints:",
+          ...(ticket.constraints || []).map((c) => "- " + c),
+        ];
+        if (Array.isArray(ticket.files) && ticket.files.length > 0) promptParts.push("Target files: " + ticket.files.join(", "));
+        promptParts.push("You are attempt " + f.index + " of " + count + "." + (f.index > 1 ? " Use a different approach from the most obvious one." : ""));
+        promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
+        refreshReservations(ledgerPath, group.map((g) => g.reservationId));
+        const ar = await dispatchAgentAsync({
+          role: "worker", cli: ticket.cli || "claude", model: ticket.model || "claude-haiku-5-5", workDir: f.workDir,
+          prompt: promptParts.join("\n"), budgetUsd: ticket.budgetUsd, name: ticket.id + "-" + f.id, ledger: ledgerPath,
+          timeoutMs: ticket.timeoutMs || 240000, reservation: f.reservationId,
+        });
+        fs.writeFileSync(path.join(f.outDir, "worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
+        f.exitCode = ar.status;
+        if (ar.status !== 0) {
+          f.workerOk = false;
+          f.failure = "worker failed exit=" + ar.status + (ar.timedOut ? " (timeout)" : "");
+          console.error("FORK " + f.id + " WORKER FAILED exit=" + ar.status);
+        } else {
+          console.log("PASS fork " + f.id + " worker finished");
+        }
+      }
+      if (f.workerOk && useGit) {
+        spawnSync("git", ["-C", f.workDir, "add", "-A"], { encoding: "utf8" });
+        const st = spawnSync("git", ["-C", f.workDir, "status", "--porcelain"], { encoding: "utf8" });
+        if ((st.stdout || "").trim()) {
+          spawnSync("git", ["-C", f.workDir, "-c", "user.name=sf-factory", "-c", "user.email=sf-factory@localhost", "commit", "-q", "-m", "feat(noodle): apply ticket " + ticket.id + " " + f.id], { encoding: "utf8" });
+        }
+      }
+      f.diffText = forkDiff(repoRoot, f.workDir, baseSha);
+      f.diffStats = countDiffStats(f.diffText);
+      fs.writeFileSync(path.join(f.outDir, "worker.diff"), redactSecrets(f.diffText));
+      if (f.workerOk) {
+        // Deterministic gates without review: the blind reviewer later checks ranked forks in order.
+        const t0 = Date.now();
+        const code = await runGates({
+          repo: repoRoot, worktree: f.workDir, ticket: ticket.id, outDir: f.outDir,
+          maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
+          review: false, reviewFile: null,
+          verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
+        });
+        f.gateMs = Date.now() - t0;
+        const res = JSON.parse(fs.readFileSync(path.join(f.outDir, ticket.id, "result.json"), "utf8"));
+        f.gates = res.gates || [];
+        f.allPass = code === 0;
+        if (code !== 0) f.failure = res.failure || "gate failed";
+      }
+      f.costUsd = readLedger(ledgerPath)
+        .filter((r) => r.fork === f.id && r.forkRun === f.runId)
+        .reduce((sum, r) => sum + Number(r.estUsd || 0), 0);
+    };
+
+    const limit = opts.concurrencyExplicit ? Math.min(count, Math.max(1, Math.floor(opts.concurrency))) : count;
+    let next = 0;
+    await Promise.all(Array.from({ length: limit }, async () => {
+      while (next < forks.length) await runFork(forks[next++]);
+    }));
+
+    // 3. Rank gate-passing forks; the blind reviewer checks them in ranked order.
+    const ranked = forks.filter((f) => f.allPass).sort(compareForks);
+    let winner = null;
+    let reviewRound = 0;
+    for (const f of ranked) {
+      if (opts.review || opts.reviewFile) {
+        if (reviewRound >= 2) break;
+        reviewRound++;
+        const rev = await reviewFork(ticket, f, opts, reviewRound, ledgerPath);
+        f.gates = [...f.gates, { cmd: "blind-review", ok: rev.ok, code: rev.ok ? 0 : 1 }];
+        f.review = rev.ok ? "PASS" : "FAIL";
+        console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review " + f.id + ": " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
+        if (!rev.ok) { f.allPass = false; f.failure = "blind-review FAIL: " + rev.findings.join("; "); continue; }
+      }
+      winner = f;
+      break;
+    }
+
+    const summary = {
+      winner: winner ? winner.id : null,
+      rule: "gates passed; smallest net diff; fastest verification; lowest cost; lowest fork number; blind review must pass when enabled",
+      forks: forks.map((f) => {
+        const info = {
+          fork: f.id, status: f === winner ? "winner" : f.allPass ? "passed" : "failed",
+          diffStats: f.diffStats, netDiff: f.diffStats.added - f.diffStats.removed,
+          gateMs: Math.round(f.gateMs), costUsd: f.costUsd, review: f.review, gates: f.gates,
+          ...(f.failure ? { failure: redactSecrets(String(f.failure)).slice(0, 600) } : {}),
+        };
+        fs.writeFileSync(path.join(f.outDir, "result.json"), JSON.stringify(info, null, 2) + "\n");
+        return info;
+      }),
+    };
+    fs.writeFileSync(path.join(forksDir, "selection.json"), JSON.stringify(summary, null, 2) + "\n");
+    fs.mkdirSync(ticketOut, { recursive: true });
+    const chosen = winner || ranked[0] || forks[0];
+    fs.writeFileSync(path.join(ticketOut, "result.json"), JSON.stringify({
+      ticketId: ticket.id, status: winner ? "done" : "rejected", diffStats: chosen.diffStats, gates: chosen.gates,
+      ...(winner ? {} : { failure: "all " + count + " forks failed; " + forks.map((f) => f.id + ": " + String(f.failure || "failed").split("\n")[0]).join("; ") }),
+      forks: summary, verifiedAt: new Date().toISOString(),
+    }, null, 2) + "\n");
+    if (fs.existsSync(path.join(chosen.outDir, "worker.diff"))) fs.copyFileSync(path.join(chosen.outDir, "worker.diff"), path.join(ticketOut, "worker.diff"));
+
+    if (!winner) {
+      parkTicket(outRoot, ticket, { reason: "gate_failed", diffText: redactSecrets(chosen.diffText), diffStats: chosen.diffStats, failedGate: "all " + count + " forks failed" });
+      console.error("LEAD STATUS: REJECTED ticket " + ticket.id + " (no fork passed; parked)");
+      return { status: "rejected", exitCode: 1 };
+    }
+    console.log("FORK WINNER: " + winner.id + " (net diff " + (winner.diffStats.added - winner.diffStats.removed) + ", gates " + Math.round(winner.gateMs) + "ms, cost $" + winner.costUsd.toFixed(4) + ")");
+
+    // 4. Only the winner is merged, through the gated bin/noodle worktree merge.
+    if (useGit && winner.wtName) {
+      if (opts.branchPrefix && opts.apply) {
+        const branch = sanitizeBranchName(opts.branchPrefix, ticket.id);
+        const tip = spawnSync("git", ["-C", winner.workDir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+        if (tip !== baseSha) {
+          const br = spawnSync("git", ["-C", repoRoot, "branch", "-f", branch, tip], { encoding: "utf8" });
+          if (br.status !== 0) throw new Error("branch-per-ticket failed: " + (br.stderr || br.stdout));
+        }
+        console.log("BRANCH COMMIT: " + branch + " @ " + (tip !== baseSha ? tip : "no-changes"));
+      } else {
+        const mergeArgs = ["worktree", "merge", winner.wtName];
+        if (opts.targetBranch) mergeArgs.push("--into", opts.targetBranch);
+        const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8" });
+        if (mr.status !== 0) throw new Error("noodle worktree merge failed: " + (mr.stderr || mr.stdout));
+        console.log("NOODLE WORKTREE MERGED: " + winner.wtName + (opts.targetBranch ? " -> " + opts.targetBranch : ""));
+        winner.wtName = null;
+      }
+    } else if (opts.apply && winner.workDir) {
+      for (const entry of fs.readdirSync(winner.workDir)) {
+        if (["node_modules", "evidence", "secrets", ".git", "bin", ".noodle", ".worktrees"].includes(entry)) continue;
+        fs.rmSync(path.join(repoRoot, entry), { recursive: true, force: true });
+        fs.cpSync(path.join(winner.workDir, entry), path.join(repoRoot, entry), { recursive: true });
+      }
+      console.log("FORK WINNER APPLIED: " + winner.id);
+    }
+    console.log("LEAD STATUS: DONE ticket " + ticket.id + " (fork " + winner.id + " passed all gates)");
+    return { status: "done", exitCode: 0 };
+  } finally {
+    for (const f of forks) {
+      if (f.wtName) spawnSync(noodleBin, ["worktree", "cleanup", f.wtName, "--force"], { cwd: repoRoot, encoding: "utf8" });
+      else if (f.workDir && !f.wtName && !f.workDir.startsWith(repoRoot + path.sep)) fs.rmSync(f.workDir, { recursive: true, force: true });
+    }
+    for (const g of group) releaseReservation(ledgerPath, g.reservationId);
+  }
+}
+
 async function runQueue(opts) {
   const queueDir = path.resolve(opts.queue);
   const files = fs.readdirSync(queueDir).filter((f) => f.endsWith(".json")).sort();
@@ -416,7 +735,7 @@ function runPlanFile(opts) {
   const summary = summarizeLedger(opts.ledger, opts.budgetUsd);
   const remainingUsd = Math.max(0, summary.budgetUsd - summary.totalUsd);
   const parsed = parsePlan(raw);
-  const check = validatePlan(parsed, { remainingUsd, checklist });
+  const check = validatePlan(parsed, { remainingUsd, checklist, forks: opts.forks });
   if (!check.ok) {
     console.error("PLAN REFUSED: no valid plan (" + check.errors.join("; ") + ")");
     return 1;
@@ -546,11 +865,11 @@ async function runPlanPhase(opts) {
   let verdict = null;
   if (opts.planFile) {
     tickets = parsePlan(fs.readFileSync(path.resolve(opts.planFile), "utf8"));
-    verdict = validatePlan(tickets, { checklist, remainingUsd });
+    verdict = validatePlan(tickets, { checklist, remainingUsd, forks: opts.forks });
     console.log("PLAN SOURCE: file " + opts.planFile);
   } else if (opts.resume && fs.existsSync(planPath)) {
     tickets = parsePlan(fs.readFileSync(planPath, "utf8"));
-    verdict = validatePlan(tickets, { checklist, remainingUsd });
+    verdict = validatePlan(tickets, { checklist, remainingUsd, forks: opts.forks });
     console.log("PLAN SOURCE: resumed " + planPath);
   } else {
     let errors = [];
@@ -570,7 +889,7 @@ async function runPlanPhase(opts) {
       }
       try {
         tickets = parsePlan(leadRun.stdout);
-        verdict = validatePlan(tickets, { checklist, remainingUsd });
+        verdict = validatePlan(tickets, { checklist, remainingUsd, forks: opts.forks });
       } catch (err) {
         tickets = null;
         verdict = { ok: false, errors: ["plan is not valid JSON: " + err.message], coverage: {}, budgetSum: 0 };

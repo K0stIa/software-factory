@@ -552,6 +552,8 @@ if [ "$code" -ne 0 ] && [ ! -f "$af/ro/out/followup-acceptance-1.json" ]; then
 else
   echo "  FAIL follow-up ran without --apply exit=$code"; fail=1
 fi
+echo "--- Check: optional parallel worker forks (deterministic fixtures) ---"
+node layers/2-agents/prove-forks.mjs || fail=1
 
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
 
