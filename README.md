@@ -92,3 +92,22 @@ node layers/2-agents/noodle-run.mjs \
 ```
 
 The gate container installs target dependencies with `npm ci` (cached in `~/.cache/sf-npm`), installs the target Playwright Chromium revision (cached in `~/.cache/sf-playwright`), and mounts `/tmp` as `tmpfs`.
+
+## Publishing a verified branch and relaying owner questions
+
+Containers hold no GitHub credentials. After `LEAD STATUS: DONE`, the host bot publishes the ticket branch and opens a PR (never forcing and never merging):
+
+```bash
+./bin/sf-publish --repo /path/to/medcheck-web \
+  --branch sf/001-consent-fixes --base claude/exciting-newton-qctxq1 \
+  --title "fix(consent): address review findings" \
+  --verify-table evidence/medcheck/verify-table.txt --dry-run
+```
+
+To collect pending owner questions from `questions.md` and `parked/*/NOTES.md`, relay answers, and resume without redoing finished tickets (persisted in `<out>/queue-state.json`):
+
+```bash
+./bin/sf-questions --out evidence/medcheck --repo /path/to/medcheck-web
+# after recording the owner's answers in the ticket/queue:
+node layers/2-agents/noodle-run.mjs --queue evidence/medcheck/plan --out evidence/medcheck --resume --mode run
+```

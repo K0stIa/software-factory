@@ -738,6 +738,29 @@ async function runForkedTicket(ticket, opts, count) {
   }
 }
 
+function queueStatePath(outDir) {
+  return path.join(path.resolve(outDir), "queue-state.json");
+}
+
+function loadCompletedTickets(outDir) {
+  const p = queueStatePath(outDir);
+  if (!fs.existsSync(p)) return [];
+  try {
+    const data = JSON.parse(fs.readFileSync(p, "utf8"));
+    return Array.isArray(data.completed) ? data.completed.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCompletedTickets(outDir, completed) {
+  const dir = path.resolve(outDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const p = queueStatePath(dir);
+  const tmp = p + ".tmp." + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify({ completed: Array.from(new Set(completed)), updatedAt: new Date().toISOString() }, null, 2) + "\n");
+  fs.renameSync(tmp, p);
+}
 async function runQueue(opts) {
   const queueDir = path.resolve(opts.queue);
   const files = fs.readdirSync(queueDir).filter((f) => f.endsWith(".json")).sort();
@@ -749,6 +772,12 @@ async function runQueue(opts) {
   const parked = new Set();
   const blockedSet = new Set();
   const order = [];
+  if (opts.resume) {
+    const validIds = new Set(tickets.map((t) => t.id));
+    const prev = loadCompletedTickets(opts.outDir).filter((id) => validIds.has(id));
+    for (const id of prev) { done.add(id); order.push(id); }
+    if (prev.length > 0) console.log("RESUME: skipping already-completed tickets: " + prev.join(","));
+  }
   const deadlineMs = parseStopDeadline({ stopAt: opts.stopAt, maxMinutes: opts.maxMinutes });
 
   while (done.size + failed.size + parked.size + blockedSet.size < tickets.length) {
@@ -776,7 +805,7 @@ async function runQueue(opts) {
     }
     const t = ready[0];
     const res = await runSingleTicket(t, opts);
-    if (res.status === "done") { done.add(t.id); order.push(t.id); }
+    if (res.status === "done") { done.add(t.id); order.push(t.id); saveCompletedTickets(opts.outDir, order); }
     else { failed.add(t.id); }
   }
 
