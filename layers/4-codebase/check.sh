@@ -35,7 +35,7 @@ for pkg in @oxlint/binding-linux-x64-gnu @rolldown/binding-linux-x64-gnu; do
     echo "PASS native binding $pkg"
   else
     echo "FAIL native binding missing: $pkg (rerun npm ci in the factory container)"
-    fail=1
+    exit 1
   fi
 done
 step() {

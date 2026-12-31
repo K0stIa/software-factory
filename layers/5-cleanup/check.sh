@@ -22,7 +22,7 @@ if [ -d "$FACTORY_DIR/node_modules/$pkg" ] || [ -d "node_modules/$pkg" ]; then
   echo "PASS native binding $pkg"
 else
   echo "FAIL native binding missing: $pkg (rerun npm ci in the factory container)"
-  fail=1
+  exit 1
 fi
 step() {
   name=$1; shift
