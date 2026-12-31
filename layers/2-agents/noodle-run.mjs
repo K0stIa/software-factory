@@ -858,6 +858,7 @@ async function runQueue(opts) {
   const failed = new Set();
   const parked = new Set();
   const blockedSet = new Set();
+  const escalated = new Set();
   const order = [];
   if (opts.resume) {
     const validIds = new Set(tickets.map((t) => t.id));
@@ -904,7 +905,7 @@ async function runQueue(opts) {
     const t = ready[0];
     const res = await runSingleTicket(t, opts);
     if (res.status === "done") { done.add(t.id); order.push(t.id); saveCompletedTickets(opts.outDir, order); }
-    else if (res.status === "scope_escalation") { parked.add(t.id); }
+    else if (res.status === "scope_escalation") { parked.add(t.id); escalated.add(t.id); }
     else { failed.add(t.id); }
   }
 
@@ -914,7 +915,7 @@ async function runQueue(opts) {
   fs.writeFileSync(path.join(outRoot, "queue-summary.json"), JSON.stringify(summary, null, 2) + "\n");
   buildDigest({ outDir: outRoot, ledgerPath: opts.ledger });
   console.log("QUEUE SUMMARY: done=" + order.join(",") + " failed=" + Array.from(failed).join(",") + " parked=" + Array.from(parked).join(","));
-  return (failed.size === 0 && parked.size === 0) ? 0 : 1;
+  return (failed.size === 0 && escalated.size === 0) ? 0 : 1;
 }
 
 function runPlanFile(opts) {

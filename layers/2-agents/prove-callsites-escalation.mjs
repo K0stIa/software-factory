@@ -94,6 +94,14 @@ try {
   assert.notEqual(cr.status, 0);
   assert.match(cr.stderr, /Queue deadlock: 002-a, 003-b/, "unrelated cycle must still throw Queue deadlock");
   console.log("  CAUGHT mutant escalation-masks-deadlock: parked ticket did not hide unrelated 002-a/003-b cycle");
+  // 2c. Shift-stop parking keeps the pre-existing exit code 0 (only escalation/failure makes the queue exit 1)
+  const stQ = path.join(tmp, "queue-stop");
+  fs.mkdirSync(stQ, { recursive: true });
+  fs.writeFileSync(path.join(stQ, "001-a.json"), JSON.stringify({ id: "001-a", outcome: "A", constraints: [], verify: ["true"], budgetUsd: 0.5 }));
+  const sr = spawnSync("node", [RUN_SCRIPT, "--mode", "check", "--repo", repo, "--queue", stQ, "--out", path.join(tmp, "out-stop"), "--max-minutes", "0"], { encoding: "utf8" });
+  assert.equal(sr.status, 0, "shift-stop parking must keep exit 0: " + sr.stdout + sr.stderr);
+  assert.match(sr.stdout, /SHIFT STOP: deadline reached, parked=001-a/);
+  console.log("  CAUGHT mutant parked-changes-exit-code: shift-stop parking still exits 0, escalation exits 1");
 
   // 3. Behavioral code-mutation checks on callsites.mjs
   const origSrc = fs.readFileSync(path.join(SELF_DIR, "callsites.mjs"), "utf8");
