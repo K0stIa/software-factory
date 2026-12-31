@@ -2,9 +2,80 @@
 # Layer 2 proof: clean head passes; bad worker output is rejected; over-budget, ticket-cap,
 # concurrent budget races, DAG queue ordering, and secret redaction are verified.
 set -u
-tmp=$(mktemp -d /tmp/sf-prove-2.XXXXXX)
+# Modes: full (default) runs every check and mutant. Fast (PROVE_MODE=fast or --fast) is for
+# iteration: checks whose inputs did not change since the last passing full run of this tree
+# are skipped. Final verification (Dn) must use full mode. See layers/2-agents/README.md.
+prove_mode="${PROVE_MODE:-full}"
+for a in "$@"; do
+  case "$a" in
+    --fast) prove_mode=fast ;;
+    --full) prove_mode=full ;;
+    *) echo "prove-2: unknown argument $a (use --fast or --full)"; exit 2 ;;
+  esac
+done
+case "$prove_mode" in full|fast) ;; *) echo "prove-2: PROVE_MODE must be full or fast"; exit 2 ;; esac
+
+# Dependency cache: `noodle worktree create` runs `npm ci`, which unpacks ~360 MB of
+# node_modules into a throwaway worktree. The shim hard-links a cached copy instead.
+prove_root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+SF_PROVE_REAL_NPM=$(command -v npm || true)
+SF_PROVE_NPM_CACHE="${SF_PROVE_NPM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/sf-prove/npm}"
+export SF_PROVE_REAL_NPM SF_PROVE_NPM_CACHE
+if [ -n "$SF_PROVE_REAL_NPM" ] && [ -z "${SF_PROVE_NO_NPM_CACHE:-}" ]; then
+  PATH="$prove_root/layers/2-agents/prove-cache:$PATH"
+  export PATH
+fi
+# Scratch on tmpfs when available (override with SF_PROVE_TMPDIR).
+if [ -z "${SF_PROVE_TMPDIR:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  SF_PROVE_TMPDIR=/dev/shm
+fi
+prove_tmpdir="${SF_PROVE_TMPDIR:-/tmp}"
+tmp=$(mktemp -d "$prove_tmpdir/sf-prove-2.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 fail=0
+
+# Fast-mode stamp: fingerprint of the inputs of prove-2 (tracked and untracked files, HEAD).
+prove_stamp_file="$(git rev-parse --git-common-dir 2>/dev/null || echo .git)/sf-prove-2.full-pass"
+prove_fingerprint() {
+  {
+    git rev-parse HEAD 2>/dev/null
+    git ls-files -co --exclude-standard -z 2>/dev/null | sort -z | xargs -0 -r sha256sum 2>/dev/null
+  } | sha256sum | cut -d' ' -f1
+}
+if [ "$prove_mode" = fast ]; then
+  if [ -f "$prove_stamp_file" ] && [ "$(cat "$prove_stamp_file")" = "$(prove_fingerprint)" ]; then
+    echo "prove-2 fast: inputs unchanged since the last passing full run; nothing to re-prove"
+    echo "prove-2 fast: PASS cached (not a final verification; run full mode for Dn)"
+    exit 0
+  fi
+  echo "prove-2 fast: inputs changed since the last passing full run"
+fi
+# Fast mode scope: compare against the merge base with origin/main (plus uncommitted files).
+prove_changed=""
+if [ "$prove_mode" = fast ]; then
+  mb=$(git merge-base HEAD origin/main 2>/dev/null || true)
+  prove_changed=$( { [ -n "$mb" ] && git diff --name-only "$mb"; git ls-files -mo --exclude-standard; } 2>/dev/null | sort -u)
+  if [ -n "$prove_changed" ] && ! printf '%s\n' "$prove_changed" | grep -qvE '^(docs/|README\.md$|AGENTS\.md$|layers/(0-base|1-intent|3-signals|7-math)/)'; then
+    prove_scope=head
+  elif [ -n "$prove_changed" ] && ! printf '%s\n' "$prove_changed" | grep -qE '^(noodle/|bin/)'; then
+    prove_scope=layer2
+  else
+    prove_scope=all
+  fi
+  echo "prove-2 fast: scope=$prove_scope"
+else
+  prove_scope=all
+fi
+
+if [ "$prove_scope" = head ]; then
+  echo "== head =="
+  if node layers/2-agents/noodle-run.mjs --mode check --out "$tmp/head" > "$tmp/head.log" 2>&1; then
+    sed 's/^/  /' "$tmp/head.log"
+    echo "prove-2 fast: PASS head (only docs or unrelated layers changed; mutants not run, use full mode for final verification)"
+    exit 0
+  fi
+  echo "PROVE FAIL: clean head does not pass"; sed 's/^/  /' "$tmp/head.log"; exit 1
+fi
 
 echo "== head =="
 if node layers/2-agents/noodle-run.mjs --mode check --out "$tmp/head" > "$tmp/head.log" 2>&1; then
@@ -343,6 +414,14 @@ node --input-type=module -e '
 ' "$lr" || { echo "  SURVIVED mutant lander-bisect"; fail=1; }
 
 
+if [ "$prove_scope" = layer2 ]; then
+  if [ "$fail" -eq 0 ]; then
+    echo "prove-2 fast: LAYER2 CHECKS PASSED (noodle/ unchanged, noodle-core mutants skipped; use full mode for final verification)"
+    exit 0
+  fi
+  echo "prove-2: FAIL"; exit 1
+fi
+
 echo "--- Mutant (noodle-core): host process runtime refused (fail-closed) ---"
 GO_BIN="${HOME}/.local/go/bin/go"
 [ -x "$GO_BIN" ] || GO_BIN="go"
@@ -553,5 +632,11 @@ else
   echo "  FAIL follow-up ran without --apply exit=$code"; fail=1
 fi
 
-[ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
+if [ "$fail" -eq 0 ]; then
+  if [ "$prove_scope" = all ]; then prove_fingerprint > "$prove_stamp_file" 2>/dev/null || true; fi
+  echo "prove-2: ALL MUTANTS CAUGHT"
+else
+  rm -f "$prove_stamp_file"
+  echo "prove-2: FAIL"; exit 1
+fi
 
