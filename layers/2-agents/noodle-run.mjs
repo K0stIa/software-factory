@@ -94,6 +94,34 @@ function parseArgs(argv) {
   return opts;
 }
 
+// Single agent dispatch path: bin/noodle dispatch -> PodmanDispatcher, which owns
+// container isolation, the read-only lead mount and the atomic ledger reservation
+// before spawn. The driver never starts an agent container itself.
+function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, ledger, timeoutMs }) {
+  const noodleBin = ensureNoodleBinary();
+  const promptFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sf-noodle-prompt-")), "prompt.txt");
+  fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
+  try {
+    return spawnSync(noodleBin, [
+      "dispatch",
+      "--role", role,
+      "--provider", cli || "claude",
+      "--model", model || "claude-haiku-5-5",
+      "--worktree", workDir,
+      "--prompt-file", promptFile,
+      "--budget-usd", String(budgetUsd),
+      "--name", String(name),
+    ], {
+      encoding: "utf8",
+      timeout: timeoutMs || 300000,
+      maxBuffer: 10 * 1024 * 1024,
+      env: { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger) },
+    });
+  } finally {
+    fs.rmSync(path.dirname(promptFile), { recursive: true, force: true });
+  }
+}
+
 function validateTicket(t) {
   if (!t || typeof t !== "object") throw new Error("Ticket must be a JSON object");
   for (const k of ["id", "outcome", "constraints", "verify", "budgetUsd"]) {
@@ -181,28 +209,17 @@ async function runSingleTicket(ticket, opts) {
       ].join("\n");
       const cli = ticket.cli || "claude";
       const model = ticket.model || "claude-haiku-5-5";
-      const ar = spawnSync("podman", [
-        "run", "--rm", "--name", ("sf-noodle-w-" + ticket.id + "-" + process.pid).slice(0, 56),
-        "--network", "sf", "--userns", "keep-id", "--user", "1000:1000",
-        "-v", workDir + ":/work:Z",
-        "-v", path.join(FACTORY_DIR, "secrets") + ":/sf-secrets:ro,Z",
-        "-v", FACTORY_DIR + ":/sf-factory:ro,Z",
-        "-v", path.dirname(path.resolve(opts.ledger)) + ":/sf-ledger:Z",
-        "-w", "/work",
-        "localhost/sf-agent:local",
-        "node", "/sf-factory/layers/2-agents/run-agent.mjs",
-        "--cli", cli,
-        "--model", model,
-        "--role", "worker",
-        "--ticket", ticket.id,
-        "--secrets", "/sf-secrets",
-        "--allow-write",
-        "--max-budget-usd", String(ticket.budgetUsd),
-        "--ledger", "/sf-ledger/" + path.basename(opts.ledger),
-        "--budget-usd", String(opts.budgetUsd ?? budget.summary.budgetUsd),
-        "--est-usd", String(ticket.budgetUsd),
-        "--prompt", prompt,
-      ], { encoding: "utf8", timeout: ticket.timeoutMs || 240000, maxBuffer: 10 * 1024 * 1024 });
+      const ar = dispatchAgent({
+        role: "worker",
+        cli,
+        model,
+        workDir,
+        prompt,
+        budgetUsd: ticket.budgetUsd,
+        name: ticket.id,
+        ledger: opts.ledger,
+        timeoutMs: ticket.timeoutMs || 240000,
+      });
       fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
       if (ar.status !== 0) {
         console.error("WORKER FAILED exit=" + ar.status);

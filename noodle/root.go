@@ -73,6 +73,7 @@ func NewRootCmd() *cobra.Command {
 		newSchemaCmd(&app),
 		newStatusCmd(&app),
 		newWorktreeCmd(&app),
+		newDispatchCmd(&app),
 		newEventCmd(&app),
 		newResetCmd(&app),
 	)

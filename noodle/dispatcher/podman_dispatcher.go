@@ -180,6 +180,18 @@ func (d *PodmanDispatcher) stageAuth(sessionDir, provider string) ([]string, str
 			}
 			mounts = append(mounts, "-v", dstDir+":/home/node/.codex:Z")
 		}
+	case "grok":
+		src := filepath.Join(d.cfg.SecretsDir, "grok", "auth.json")
+		if data, err := os.ReadFile(src); err == nil {
+			dstDir := filepath.Join(authRoot, ".grok")
+			if err := os.MkdirAll(dstDir, 0o700); err != nil {
+				return nil, authRoot, err
+			}
+			if err := os.WriteFile(filepath.Join(dstDir, "auth.json"), data, 0o600); err != nil {
+				return nil, authRoot, err
+			}
+			mounts = append(mounts, "-v", dstDir+":/home/node/.grok:Z")
+		}
 	}
 	return mounts, authRoot, nil
 }

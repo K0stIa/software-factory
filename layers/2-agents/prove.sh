@@ -366,4 +366,28 @@ else
   echo "  SURVIVED mutant merge-gate-blocks-merge"; fail=1
 fi
 
+echo "--- Mutant (noodle-core): driver dispatches agents only through bin/noodle dispatch (PodmanDispatcher) ---"
+pd="$tmp/podman-path"
+mkdir -p "$pd"
+# Any podman invocation in the driver other than the read-only lead probe is a second dispatch path.
+podman_calls=$(grep -c '"podman"' layers/2-agents/noodle-run.mjs || true)
+if [ "$podman_calls" -eq 1 ] && grep -q 'sf-noodle-lead-' layers/2-agents/noodle-run.mjs && grep -q '"dispatch"' layers/2-agents/noodle-run.mjs && ./bin/noodle dispatch --help 2>&1 | grep -q 'PodmanDispatcher'; then
+  echo "  CAUGHT mutant parallel-podman-dispatch: podman calls in noodle-run.mjs=$podman_calls (read-only lead probe only), agents go through noodle dispatch"
+else
+  echo "  SURVIVED mutant parallel-podman-dispatch: podman calls=$podman_calls"; fail=1
+fi
+# Budget refusal happens inside PodmanDispatcher before any container exists.
+before=$(podman ps -a --format '{{.Names}}' | grep -c '^sf-noodle-' || true)
+cat > "$pd/full.jsonl" <<'JSONL'
+{"ts":"2026-12-31T00:00:00Z","estUsd":100,"cli":"claude"}
+JSONL
+out=$(SF_FACTORY_DIR="$PWD" SF_LEDGER="$pd/full.jsonl" ./bin/noodle dispatch --role worker --provider claude --model claude-haiku-5-5 --worktree "$PWD" --prompt probe --budget-usd 0.5 --name budget-probe 2>&1); code=$?
+after=$(podman ps -a --format '{{.Names}}' | grep -c '^sf-noodle-' || true)
+if [ "$code" -ne 0 ] && echo "$out" | grep -qi 'budget' && [ "$before" -eq "$after" ]; then
+  echo "  CAUGHT mutant dispatch-over-budget exit=$code: $(echo "$out" | grep -i budget | head -n 1)"
+else
+  echo "  SURVIVED mutant dispatch-over-budget exit=$code containers before=$before after=$after"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
+
