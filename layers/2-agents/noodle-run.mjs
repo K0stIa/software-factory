@@ -1087,10 +1087,43 @@ function buildFollowupTicket(round, failed, checklistPath, queueTickets) {
   };
 }
 
+// With --branch-prefix the verified commits live on <prefix><id> and the base branch
+// stays untouched, so acceptance must read that ticket branch, not the base checkout.
+function acceptanceTarget(opts, repoRoot, queueTickets) {
+  const unchanged = { dir: repoRoot, label: null, cleanup() {} };
+  if (!opts.branchPrefix || !opts.apply || queueTickets.length !== 1) return unchanged;
+  const branch = sanitizeBranchName(opts.branchPrefix, queueTickets[0].id);
+  if (spawnSync("git", ["-C", repoRoot, "rev-parse", "--verify", "-q", "refs/heads/" + branch]).status !== 0) return unchanged;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-acceptance-"));
+  const add = spawnSync("git", ["-C", repoRoot, "worktree", "add", "--detach", dir, branch], { encoding: "utf8" });
+  if (add.status !== 0) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw new Error("acceptance: cannot check out " + branch + ": " + (add.stderr || add.stdout));
+  }
+  return {
+    dir,
+    label: branch,
+    cleanup() {
+      spawnSync("git", ["-C", repoRoot, "worktree", "remove", "--force", dir], { encoding: "utf8" });
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
 async function runAcceptancePhase(opts, queueTickets, queueCode) {
   const repoRoot = path.resolve(opts.repo);
+  const target = acceptanceTarget(opts, repoRoot, queueTickets);
+  try {
+    return await runAcceptanceOn(opts, queueTickets, queueCode, target.dir, target.label);
+  } finally {
+    target.cleanup();
+  }
+}
+
+async function runAcceptanceOn(opts, queueTickets, queueCode, repoRoot, branchLabel) {
   const outDir = path.resolve(opts.outDir);
   const checklistPath = await deriveChecklist(opts, repoRoot, outDir);
+  if (branchLabel) console.log("ACCEPTANCE REPO: ticket branch " + branchLabel);
   console.log("ACCEPTANCE CHECK (before follow-up):");
   let acc = runAcceptanceCheck(repoRoot, checklistPath, opts);
   const followups = [];
