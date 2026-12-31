@@ -383,6 +383,7 @@ async function runOneTicket(ticket, opts) {
       reviewPasses: ticket.reviewPasses || opts.reviewPasses || null,
       reviewCli: opts.reviewCli || "claude",
       reviewModel: opts.reviewModel || null,
+      gateTimeoutMs: ticket.gateTimeoutMs || opts.gateTimeoutMs,
       ledger: opts.ledger,
       verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
     });
@@ -635,6 +636,7 @@ async function runForkedTicket(ticket, opts, count) {
           repo: repoRoot, worktree: f.workDir, ticket: ticket.id, outDir: f.outDir,
           maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
           review: false, reviewFile: null,
+          gateTimeoutMs: ticket.gateTimeoutMs || opts.gateTimeoutMs,
           verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
         });
         f.gateMs = Date.now() - t0;

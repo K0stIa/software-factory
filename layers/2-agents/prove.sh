@@ -703,6 +703,17 @@ else
   echo "  SURVIVED mutant gate-timeout exit=$code"; echo "$out" | sed "s/^/    /"; fail=1
 fi
 
+echo "--- Mutant (PR #8 review): noodle-run passes --gate-timeout-ms to the gate it runs itself ---"
+td="$tmp/driver-gate-timeout"
+mkdir -p "$td/repo"
+printf '{"id":"t-drv-timeout","outcome":"x","constraints":["c"],"verify":["sleep 4"],"budgetUsd":0.1}\n' > "$td/ticket.json"
+out=$(node layers/2-agents/noodle-run.mjs --mode check --repo "$td/repo" --ticket "$td/ticket.json" --out "$td/out" --gate-timeout-ms 1500 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "GATE TIMED OUT after 1500ms"; then
+  echo "  CAUGHT mutant driver-gate-timeout exit=$code"
+else
+  echo "  SURVIVED mutant driver-gate-timeout exit=$code"; echo "$out" | sed "s/^/    /"; fail=1
+fi
+
 echo "--- Mutant (PR #7): acceptance command check passes on exit 0 and fails on exit 1 ---"
 ac="$tmp/acc-cmd"
 mkdir -p "$ac/repo"
