@@ -61,8 +61,8 @@ function tailOutput(text, maxChars = 2400) {
 
 function redactSecrets(text) {
   return String(text || "")
-    .replace(/\b\d{8,11}:[A-Za-z0-9_-]{30,50}\b/g, "[REDACTED]")
-    .replace(/\b(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9_-]{20,})\b/g, "[REDACTED]")
+    .replace(/(?:\b|(?<=\\[nrt]))\d{8,11}:[A-Za-z0-9_-]{30,50}\b/g, "[REDACTED]")
+    .replace(/(?:\b|(?<=\\[nrt]))(sk-ant-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9_-]{20,})\b/g, "[REDACTED]")
     .replace(/(Authorization:\s*Bearer\s+)[^\s"']+/gi, "$1[REDACTED]");
 }
 
@@ -265,11 +265,79 @@ export function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId, extra
   };
 }
 
+// Persist the full redacted output of every gate step of this gate run under
+// <out>/<ticket>/attempt-N/, so a failed attempt can be diagnosed later.
+// Redaction runs on decoded JSON string values too, because in JSON text a
+// newline is the two characters backslash-n and \\b does not match after it.
+function redactDeep(text) {
+  const raw = String(text ?? "");
+  return raw.split(String.fromCharCode(10)).map((line) => {
+    const t = line.trim();
+    if (t.startsWith("{") || t.startsWith("[")) {
+      try { return JSON.stringify(redactValue(JSON.parse(t))); } catch {}
+    }
+    return redactSecrets(line);
+  }).join(String.fromCharCode(10));
+}
+
+function redactValue(v) {
+  if (typeof v === "string") return redactSecrets(v);
+  if (Array.isArray(v)) return v.map(redactValue);
+  if (v && typeof v === "object") {
+    const o = {};
+    for (const [k, x] of Object.entries(v)) o[k] = redactValue(x);
+    return o;
+  }
+  return v;
+}
+
+export function nextAttemptNumber(ticketOut) {
+  let n = 0;
+  if (fs.existsSync(ticketOut)) {
+    for (const f of fs.readdirSync(ticketOut)) {
+      const m = /^attempt-(\d+)$/.exec(f);
+      if (m) n = Math.max(n, Number(m[1]));
+    }
+  }
+  return n + 1;
+}
+
+function gateStepFileName(g, i) {
+  const step = String(i + 1).padStart(2, "0") + "-" + redactDeep(String(g.cmd || "step")).replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+  return "gate-" + step + ".log";
+}
+
+export function writeGateStepLog(dir, g, i) {
+  fs.mkdirSync(dir, { recursive: true });
+  const head = "$ " + g.cmd + String.fromCharCode(10) + "exit " + g.code + " (" + (g.ok ? "PASS" : "FAIL") + ")" + String.fromCharCode(10, 10);
+  fs.writeFileSync(path.join(dir, gateStepFileName(g, i)), redactDeep(head + String(g.output ?? "")) + String.fromCharCode(10));
+}
+
+function copyReviewFiles(ticketOut, dir, sinceMs) {
+  if (!fs.existsSync(dir)) return;
+  for (const f of fs.readdirSync(ticketOut)) {
+    if (/^review-(pass-.*|round-1|callsites)\.txt$/.test(f) && fs.statSync(path.join(ticketOut, f)).mtimeMs >= sinceMs) {
+      fs.copyFileSync(path.join(ticketOut, f), path.join(dir, f));
+    }
+  }
+}
+
 export async function runGates(opts) {
   const repoRoot = path.resolve(opts.repo);
   const worktreeRoot = path.resolve(opts.worktree);
   const outRoot = path.resolve(opts.outDir);
   const ticketOut = path.join(outRoot, opts.ticket);
+  const gateRunStartMs = Date.now();
+  const attemptNo = nextAttemptNumber(ticketOut);
+  const attemptDir = path.join(ticketOut, "attempt-" + attemptNo);
+  fs.mkdirSync(attemptDir, { recursive: true });
+  const loggedResults = [];
+  const logStep = (g) => {
+    gateResults.push(g);
+    loggedResults.push(g);
+    writeGateStepLog(attemptDir, g, loggedResults.length - 1);
+    return g;
+  };
   fs.mkdirSync(ticketOut, { recursive: true });
 
   const diffText = computeDiff(repoRoot, worktreeRoot, opts.baseSha || null);
@@ -282,7 +350,7 @@ export async function runGates(opts) {
 
   if (Number.isFinite(opts.maxDiffLines) && opts.maxDiffLines > 0 && diffStats.total > opts.maxDiffLines) {
     const msg = "diff-budget: " + diffStats.total + " changed lines (+" + diffStats.added + "/-" + diffStats.removed + ") exceeds cap " + opts.maxDiffLines;
-    gateResults.push({ cmd: "diff-budget", ok: false, code: 1, output: msg });
+    logStep({ cmd: "diff-budget", ok: false, code: 1, output: msg });
     console.log("GATE [FAIL] diff-budget: " + msg);
     allPass = false;
     lastFailure = msg;
@@ -306,7 +374,7 @@ export async function runGates(opts) {
   if (allPass && external) {
     const depRes = ensureTargetDeps(repoRoot, worktreeRoot, outRoot, opts.ticket, { timeoutMs: gateTimeoutMs });
     if (!depRes.skipped) {
-      gateResults.push(depRes);
+      logStep(depRes);
       console.log("GATE [" + (depRes.ok ? "PASS" : "FAIL") + "] target-npm-ci");
       if (!depRes.ok) {
         allPass = false;
@@ -321,7 +389,7 @@ export async function runGates(opts) {
     const pwRes = ensureTargetBrowsers(repoRoot, worktreeRoot, outRoot, opts.ticket, { timeoutMs: gateTimeoutMs });
     pwCache = pwRes.playwrightCacheDir || null;
     if (!pwRes.skipped) {
-      gateResults.push(pwRes);
+      logStep(pwRes);
       console.log("GATE [" + (pwRes.ok ? "PASS" : "FAIL") + "] target-playwright-install");
       if (!pwRes.ok) {
         allPass = false;
@@ -337,7 +405,7 @@ export async function runGates(opts) {
       res.ok = false;
       res.zeroTests = true;
     }
-    gateResults.push(res);
+    logStep(res);
     console.log("GATE [" + (res.ok ? "PASS" : "FAIL") + "] " + res.cmd + (res.zeroTests ? " (zero tests ran)" : ""));
     if (!res.ok) {
       allPass = false;
@@ -389,6 +457,8 @@ export async function runGates(opts) {
           const advCmd = cmds.join(" && ");
           const advRun = runGateContainer(worktreeRoot, outRoot, advCmd, "adv", opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs: gateTimeoutMs });
           extra = { verifyCode: advRun.code, verifyOutput: advRun.output };
+          loggedResults.push(advRun);
+          writeGateStepLog(attemptDir, { ...advRun, cmd: "adversary-verify: " + advCmd }, loggedResults.length - 1);
         }
         const cli = opts.reviewCli || "claude";
         const model = opts.reviewModel || REVIEW_LEAD_MODELS[cli] || REVIEW_LEAD_MODELS.claude;
@@ -403,7 +473,7 @@ export async function runGates(opts) {
         });
         if (!reviewBudget.ok) {
           console.error(reviewBudget.reason);
-          gateResults.push({ cmd: "blind-review (" + pass + ")", ok: false, code: 2, output: reviewBudget.reason });
+          logStep({ cmd: "blind-review (" + pass + ")", ok: false, code: 2, output: reviewBudget.reason });
           allPass = false;
           lastFailure = reviewBudget.reason;
           budgetStopped = true;
@@ -453,7 +523,7 @@ export async function runGates(opts) {
     const allAdvisories = reviewSummary.advisories;
     fs.writeFileSync(path.join(ticketOut, "review-findings.json"), JSON.stringify(reviewSummary, null, 2) + "\n");
     const reviewOk = overallVerdict === "PASS";
-    gateResults.push({ cmd: "blind-review", ok: reviewOk, code: reviewOk ? 0 : 1, output: reviewOk ? "PASS (" + passes.join(",") + ")" : failFindings.join(" | ") });
+    logStep({ cmd: "blind-review", ok: reviewOk, code: reviewOk ? 0 : 1, output: reviewOk ? "PASS (" + passes.join(",") + ")" : failFindings.join(" | ") });
     console.log("GATE [" + (reviewOk ? "PASS" : overallVerdict) + "] blind-review: " + (reviewOk ? "PASS" + (allAdvisories.length > 0 ? " (" + allAdvisories.length + " advisory)" : "") : failFindings.join(" | ")));
     if (!reviewOk) {
       allPass = false;
@@ -466,12 +536,17 @@ export async function runGates(opts) {
     let accIdx = 0;
     const acc = checkAcceptance(worktreeRoot, items, {
       timeoutMs: gateTimeoutMs,
-      runCommand: (cmd, timeoutMs) => runGateContainer(worktreeRoot, outRoot, cmd, "acc" + (++accIdx), opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs }),
+      runCommand: (cmd, timeoutMs) => {
+        const accRun = runGateContainer(worktreeRoot, outRoot, cmd, "acc" + (++accIdx), opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs });
+        loggedResults.push(accRun);
+        writeGateStepLog(attemptDir, { ...accRun, cmd: "acceptance: " + cmd }, loggedResults.length - 1);
+        return accRun;
+      },
     });
     const accItems = Array.isArray(acc) ? acc : [];
     const accMissing = accItems.filter((r) => !r.ok);
     const ok = accMissing.length === 0;
-    gateResults.push({ cmd: "spec-acceptance", ok, code: ok ? 0 : 1, output: ok ? "PASS" : accMissing.map((m) => m.id + ": " + m.reason).join(" | ") });
+    logStep({ cmd: "spec-acceptance", ok, code: ok ? 0 : 1, output: ok ? "PASS" : accMissing.map((m) => m.id + ": " + m.reason).join(" | ") });
     console.log("ACCEPTANCE: " + (ok ? "PASS " + accItems.length + "/" + accItems.length : "FAIL " + accMissing.length + "/" + accItems.length + " missing: " + accMissing.map((m) => m.id).join(", ")));
     if (!ok) {
       allPass = false;
@@ -490,6 +565,8 @@ export async function runGates(opts) {
     verifiedAt: new Date().toISOString(),
   };
   fs.writeFileSync(path.join(ticketOut, "result.json"), JSON.stringify(result, null, 2) + "\n");
+  copyReviewFiles(ticketOut, attemptDir, gateRunStartMs);
+  console.log("GATE LOGS: " + attemptDir);
 
   if (!allPass) {
     const parkReason = isScopeEscalation ? "scope_escalation" : "gate_failed";

@@ -962,6 +962,9 @@ node layers/2-agents/prove-budget-stop.mjs || fail=1
 echo "--- Check: Codex cached input billed below the input rate ---"
 sh layers/2-agents/prove-codex-cached-cost.sh || fail=1
 
+echo "--- Check: gate step output kept per attempt ---"
+sh layers/2-agents/prove-gate-logs.sh || fail=1
+
 echo "--- Check: merge --into target branch leaves the main clone untouched (other branch, detached HEAD, dirty; single and forks paths) ---"
 node layers/2-agents/prove-merge-target.mjs || fail=1
 

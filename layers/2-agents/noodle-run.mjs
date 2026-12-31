@@ -13,7 +13,7 @@ import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 import { parsePlan, validatePlan, parseSingleTicket, validateReplannedTicket, ownerAnswersPath, hashDecision, loadOwnerAnswers } from "./plan.mjs";
 import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, countDiffStats } from "./caps.mjs";
 import { buildDigest } from "./digest.mjs";
-import { runGates, runGateContainer, ensureTargetDeps, ensureTargetBrowsers, resolveGateTimeoutMs } from "./noodle-gate.mjs";
+import { runGates, runGateContainer, ensureTargetDeps, ensureTargetBrowsers, resolveGateTimeoutMs, nextAttemptNumber, writeGateStepLog } from "./noodle-gate.mjs";
 import { buildBlindReviewPrompt, formatFinding, loadReviewPolicy, parseReviewVerdict } from "./review.mjs";
 import { collectCallSites } from "./callsites.mjs";
 
@@ -202,7 +202,14 @@ function applyProvider(ticket, opts) {
 // Single agent dispatch path: bin/noodle dispatch -> PodmanDispatcher, which owns
 // container isolation, the read-only lead mount and the atomic ledger reservation
 // before spawn. The driver never starts an agent container itself.
-function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, ledger, timeoutMs, runBudgetUsd = null }) {
+// Never overwrite a Codex raw log from an earlier run in the same out dir.
+function nextRawLogPath(dir, base) {
+  let p = path.join(dir, base + ".codex.ndjson");
+  for (let n = 2; fs.existsSync(p); n++) p = path.join(dir, base + ".run" + n + ".codex.ndjson");
+  return p;
+}
+
+function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, ledger, timeoutMs, runBudgetUsd = null, rawLog = null }) {
   const noodleBin = ensureNoodleBinary();
   const promptFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sf-noodle-prompt-")), "prompt.txt");
   fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
@@ -220,7 +227,7 @@ function dispatchAgent({ role, cli, model, workDir, prompt, budgetUsd, name, led
       encoding: "utf8",
       timeout: timeoutMs || 300000,
       maxBuffer: 10 * 1024 * 1024,
-      env: { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger), ...(runBudgetUsd != null ? { SF_BUDGET_USD: String(runBudgetUsd) } : {}) },
+      env: { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger), ...(runBudgetUsd != null ? { SF_BUDGET_USD: String(runBudgetUsd) } : {}), ...(rawLog ? { SF_AGENT_RAW_LOG: rawLog } : {}) },
     });
   } finally {
     fs.rmSync(path.dirname(promptFile), { recursive: true, force: true });
@@ -439,6 +446,7 @@ async function runOneTicket(ticket, opts) {
         ledger: opts.ledger,
         timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000,
         runBudgetUsd: opts.budgetUsd,
+        rawLog: nextRawLogPath(outRoot, ticket.id + "-worker-attempt-" + attempt),
       });
       fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
       if (ar.status !== 0) {
@@ -571,6 +579,7 @@ function dispatchAgentAsync(args) {
     const env = { ...process.env, SF_FACTORY_DIR: FACTORY_DIR, SF_LEDGER: path.resolve(ledger) };
     if (args.runBudgetUsd != null) env.SF_BUDGET_USD = String(args.runBudgetUsd);
     if (reservation) env.SF_FORK_RESERVATION = reservation;
+    if (args.rawLog) env.SF_AGENT_RAW_LOG = args.rawLog;
     const child = spawn(noodleBin, [
       "dispatch", "--role", role, "--provider", cli || "claude", "--model", model || "claude-haiku-5-5",
       "--worktree", workDir, "--prompt-file", promptFile, "--budget-usd", String(budgetUsd), "--name", String(name),
@@ -736,6 +745,7 @@ async function runForkedTicket(ticket, opts, count) {
           prompt: promptParts.join("\n"), budgetUsd: forkBudget, name: ticket.id + "-" + f.id, ledger: ledgerPath,
           timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000, reservation: f.reservationId,
           runBudgetUsd: opts.budgetUsd,
+          rawLog: nextRawLogPath(f.outDir, "worker"),
         });
         fs.writeFileSync(path.join(f.outDir, "worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
         f.exitCode = ar.status;
@@ -1352,14 +1362,27 @@ function runAcceptanceCheck(repo, checklistPath, opts) {
   const outDir = path.resolve(opts.outDir);
   const gateTimeoutMs = resolveGateTimeoutMs(opts.gateTimeoutMs);
   let playwrightCacheDir = null;
+  // Keep the full output of every command of this acceptance check under
+  // <out>/acceptance/attempt-N/, one dir per check, like the gate step logs.
+  const acceptanceOut = path.join(outDir, "acceptance");
+  const attemptDir = path.join(acceptanceOut, "attempt-" + nextAttemptNumber(acceptanceOut));
+  const logged = [];
+  const logRun = (run, label) => {
+    logged.push(run);
+    writeGateStepLog(attemptDir, { ...run, cmd: label }, logged.length - 1);
+    return run;
+  };
   if (external && checklist.items.some((it) => it.kind === "command")) {
-    ensureTargetDeps(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs });
-    playwrightCacheDir = ensureTargetBrowsers(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs }).playwrightCacheDir || null;
+    const depRes = ensureTargetDeps(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs });
+    if (!depRes.skipped) logRun(depRes, "target-npm-ci");
+    const pwRes = ensureTargetBrowsers(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs });
+    if (!pwRes.skipped) logRun(pwRes, "target-playwright-install");
+    playwrightCacheDir = pwRes.playwrightCacheDir || null;
   }
   let accIdx = 0;
   const results = checkAcceptance(repo, checklist, {
     timeoutMs: gateTimeoutMs,
-    runCommand: (cmd, timeoutMs) => runGateContainer(repo, outDir, cmd, "acc" + (++accIdx), "acceptance", { external, playwrightCacheDir, timeoutMs }),
+    runCommand: (cmd, timeoutMs) => logRun(runGateContainer(repo, outDir, cmd, "acc" + (++accIdx), "acceptance", { external, playwrightCacheDir, timeoutMs }), "acceptance: " + cmd),
   });
   for (const r of results) {
     console.log("  " + (r.ok ? "PASS " : "FAIL ") + r.id + " [" + r.kind + "]" + (r.ok ? "" : ": " + r.reason));
