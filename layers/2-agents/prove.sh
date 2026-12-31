@@ -503,12 +503,28 @@ fi
 
 echo "--- Mutant: --plan without --plan-file runs the lead planning phase (never silently ignored) ---"
 lp="$tmp/lead-plan"
-mkdir -p "$lp"
+mkdir -p "$lp/bin"
 cp "$pl/checklist.json" "$lp/checklist.json"
 : > "$lp/ledger.jsonl"
-out=$(node layers/2-agents/noodle-run.mjs --plan --repo "$PWD" --out "$lp/out" --acceptance-checklist "$lp/checklist.json" --ledger "$lp/ledger.jsonl" --budget-usd 60 2>&1); code=$?
-if echo "$out" | grep -qF "PLAN BUDGET:" && ! echo "$out" | grep -qF "LEAD STATUS" && { [ "$code" -eq 0 ] && echo "$out" | grep -qF "PLAN: VALID" || [ "$code" -ne 0 ] && echo "$out" | grep -qF "PLAN REFUSED"; }; then
-  echo "  CAUGHT mutant dropped-plan-flag exit=$code: $(echo "$out" | grep -E 'PLAN ROUND|PLAN: VALID|PLAN REFUSED' | head -n 2 | tr '\n' ' ')"
+# Deterministic planner: this proof must never call a paid model, even with credentials present.
+cat > "$lp/bin/podman" <<'SH'
+#!/bin/sh
+case " $* " in
+  *" --name sf-noodle-lead-"*) echo "PASS lead-readonly write-blocked" ;;
+  *" --name sf-noodle-plan-lead-"*)
+    printf '%s\n' '{"tickets":[{"id":"001-plan","outcome":"Build the web service and bot","constraints":["minimal"],"verify":["true"],"budgetUsd":1,"dependsOn":[],"covers":["compose-web","compose-bot","bot-start"],"cli":"claude","model":"claude-haiku-5-5"}]}' ;;
+  *) echo "unexpected podman call in planning proof" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$lp/bin/podman"
+out=$(PATH="$lp/bin:$PATH" node layers/2-agents/noodle-run.mjs --plan --repo "$PWD" --out "$lp/out" --acceptance-checklist "$lp/checklist.json" --ledger "$lp/ledger.jsonl" --budget-usd 2 2>&1); code=$?
+case "$out" in
+  *"LEAD STATUS"*) plan_ok=0 ;;
+  *"PLAN BUDGET:"*"PLAN ROUND 1: VALID"*"PLAN: VALID"*) plan_ok=1 ;;
+  *) plan_ok=0 ;;
+esac
+if [ "$code" -eq 0 ] && [ "$plan_ok" -eq 1 ] && [ -f "$lp/out/plan/001-plan.json" ]; then
+  echo "  CAUGHT mutant dropped-plan-flag exit=$code: $(echo "$out" | grep -E '^PLAN( ROUND|:)' | tr '\n' ' ')"
 else
   echo "  SURVIVED mutant dropped-plan-flag exit=$code (--plan ignored or planning skipped)"; echo "$out" | sed 's/^/    /'; fail=1
 fi
