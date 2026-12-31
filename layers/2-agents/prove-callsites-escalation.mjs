@@ -134,6 +134,28 @@ try {
   const rMut3 = spawnSync("node", ["-e", "import(" + JSON.stringify("file://" + mutBody) + ").then((m) => { const cs = m.collectCallSites(" + JSON.stringify(bodyRepo) + ", " + JSON.stringify(bodyDiff) + "); process.exit(cs.text.includes('caller.js:3') ? 0 : 1); });"], { encoding: "utf8" });
   assert.notEqual(rMut3.status, 0, "whole-file-scan removal mutant must be caught");
   console.log("  CAUGHT mutant callsites-body-only-skip: caller missed when whole changed-file scan removed");
+  // 5. Whole-file scan must not crowd interfaces changed in the diff out of the target cap
+  const crowdRepo = path.join(tmp, "crowd-repo");
+  fs.mkdirSync(crowdRepo, { recursive: true });
+  const crowdRoutes = Array.from({ length: 15 }, (_, i) => 'app.get("/route' + i + '", () => {});');
+  fs.writeFileSync(path.join(crowdRepo, "server.js"), crowdRoutes.join("\n") + "\nconst serverMode = 2;\n");
+  fs.writeFileSync(path.join(crowdRepo, "util.js"), "export function newName() {}\n");
+  fs.writeFileSync(path.join(crowdRepo, "c.js"), "import { oldName } from './util.js';\noldName();\n");
+  const crowdDiff = [
+    "diff --git a/server.js b/server.js", "--- a/server.js", "+++ b/server.js", "@@ -16,1 +16,1 @@", "-const serverMode = 1;", "+const serverMode = 2;",
+    "diff --git a/util.js b/util.js", "--- a/util.js", "+++ b/util.js", "@@ -1,1 +1,1 @@", "-export function oldName() {}", "+export function newName() {}", "",
+  ].join("\n");
+  const crowdCs = collectCallSites(crowdRepo, crowdDiff);
+  assert.ok(crowdCs.text.includes("c.js:2"), "diff-changed symbol caller must survive whole-file scan: " + JSON.stringify(crowdCs));
+  console.log("  PASS callsites priority: diff-changed symbol caller c.js:2 kept alongside 15 routes from a whole changed file");
+  const priorityOrder = "    ...allTargets.filter((t) => direct[t.kind].has(t.value)),\n    ...allTargets.filter((t) => !direct[t.kind].has(t.value)),";
+  assert.ok(origCs.includes(priorityOrder), "priority order must exist");
+  const mutPriority = path.join(tmp, "callsites-mut-priority.mjs");
+  fs.writeFileSync(mutPriority, origCs.replace(priorityOrder, "    ...allTargets,"));
+  const rMut4 = spawnSync("node", ["-e", "import(" + JSON.stringify("file://" + mutPriority) + ").then((m) => { const cs = m.collectCallSites(" + JSON.stringify(crowdRepo) + ", " + JSON.stringify(crowdDiff) + "); console.log(JSON.stringify(cs.targets)); process.exit(cs.text.includes('c.js:2') ? 0 : 1); });"], { encoding: "utf8" });
+  assert.equal(rMut4.status, 1, "whole-file-first mutant must exit 1: " + rMut4.stderr);
+  assert.ok(rMut4.stdout.includes('"/route14"') && !rMut4.stdout.includes('"oldName"'), "mutant must fail because routes crowded out oldName: " + rMut4.stdout);
+  console.log("  CAUGHT mutant callsites-whole-file-first: 15 routes crowded the diff-changed symbol out of review context");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

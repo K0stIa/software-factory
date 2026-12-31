@@ -125,7 +125,7 @@ func TestCleanupUsesIntegrationBranch(t *testing.T) {
 	}
 }
 
-func TestMergeRejectsWrongBranch(t *testing.T) {
+func TestMergeLandsOnIntegrationBranchFromOtherBranch(t *testing.T) {
 	t.Parallel()
 	skipWorktreeIntegrationShort(t)
 
@@ -197,7 +197,7 @@ func TestMergeIntoTargetBranch(t *testing.T) {
 	}
 }
 
-func TestMergeIntoRejectsWrongCurrentBranch(t *testing.T) {
+func TestMergeIntoTargetFromOtherCurrentBranch(t *testing.T) {
 	t.Parallel()
 	skipWorktreeIntegrationShort(t)
 

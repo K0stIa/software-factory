@@ -138,10 +138,20 @@ export function collectCallSites(repoRoot, diffText, {
     for (const line of content.split(/\r?\n/)) scanInterfaces(line, symbolsInFiles, routesInFiles, messagesInFiles);
   }
 
-  const targets = [
+  const allTargets = [
     ...[...routesInFiles].map((v) => ({ kind: "route", value: v, word: false })),
     ...[...symbolsInFiles].map((v) => ({ kind: "symbol", value: v, word: true })),
     ...[...messagesInFiles].map((v) => ({ kind: "message", value: v, word: false })),
+  ];
+  // Interfaces named in the diff come first, so whole-file results cannot push them past the caps.
+  const direct = {
+    route: new Set(extracted.routes),
+    symbol: new Set(extracted.symbols),
+    message: new Set(extracted.messages),
+  };
+  const targets = [
+    ...allTargets.filter((t) => direct[t.kind].has(t.value)),
+    ...allTargets.filter((t) => !direct[t.kind].has(t.value)),
   ].slice(0, maxTargets);
 
   const matches = [];
