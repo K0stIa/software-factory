@@ -604,7 +604,7 @@ async function reviewFork(ticket, f, opts, round, ledger) {
   if (opts.reviewFile) {
     raw = fs.readFileSync(path.resolve(opts.reviewFile), "utf8");
   } else {
-    const reviewBudget = allowDispatch(ticket, opts, Math.min(0.5, ticket.budgetUsd), true, count);
+    const reviewBudget = allowDispatch(ticket, opts, Math.min(0.5, ticket.budgetUsd), true, forkCount(ticket, opts));
     if (reviewBudget == null) return { ok: false, verdict: "BUDGET_STOP", findings: ["BUDGET STOP"], budgetStop: true };
     const rr = await dispatchAgentAsync({
       role: "lead", cli: opts.reviewCli || "claude", model: opts.reviewModel || "claude-sonnet-5-5",
