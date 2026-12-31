@@ -76,4 +76,4 @@ A ticket can set `"forks": 3` itself. `ticket.forks` overrides `--forks`, so `"f
 
 ## Codex provider
 
-`--provider codex` (or `SF_PROVIDER=codex`) switches the whole run to Codex; see the root README section "Agent provider: Claude or Codex". `--provider claude` (the default) and `--provider grok` select those providers the same way; any other value is an error. `prove-2` checks the Codex arguments, the refusal when Codex auth is not staged, and that `--provider codex` reaches dispatch for one worker and for `--forks 2`.
+`--provider codex` (or `SF_PROVIDER=codex`) switches the whole run to Codex; see the root README section "Agent provider: Claude or Codex". `--provider claude` (the default) and `--provider grok` select those providers the same way; any other value is an error. `prove-2` checks the Codex arguments, the refusal when Codex auth is not staged, and that `--provider codex` reaches dispatch for one worker and for `--forks 2`. Use `--review-provider <claude|codex|grok>` (or `SF_REVIEW_PROVIDER`) and `--review-model <model>` (or `SF_REVIEW_MODEL`) to run blind-review passes on a different provider/model than workers.

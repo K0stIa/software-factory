@@ -18,6 +18,11 @@ export function resolveGateTimeoutMs(explicit) {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_GATE_TIMEOUT_MS;
 }
 
+function tailOutput(text, maxChars = 2400) {
+  const s = String(text || "");
+  return s.length <= maxChars ? s : "...[truncated]...\n" + s.slice(-maxChars);
+}
+
 function redactSecrets(text) {
   return String(text || "")
     .replace(/\b\d{8,11}:[A-Za-z0-9_-]{30,50}\b/g, "[REDACTED]")
@@ -88,9 +93,16 @@ function dispatchBlindReview({ worktree, prompt, cli, model, ledger, name }) {
   }
 }
 
-function computeDiff(repoRoot, worktreeRoot) {
+function computeDiff(repoRoot, worktreeRoot, baseSha = null) {
+  if (baseSha) {
+    // --cached includes staged changes when the factory commit did not land, unlike baseSha..HEAD.
+    // Do not git add here: the driver already staged the worker's files, and adding again
+    // would pull untracked build output (dist/) into the review diff.
+    const gr = spawnSync("git", ["-C", worktreeRoot, "diff", "--cached", baseSha], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+    if (gr.status === 0) return gr.stdout || "";
+  }
   const r = spawnSync("diff", [
-    "-ru", "-x", ".git", "-x", "node_modules", "-x", "secrets", "-x", "evidence", "-x", "bin", "-x", ".noodle", "-x", ".worktrees",
+    "-ru", "-x", ".git", "-x", "node_modules", "-x", "secrets", "-x", "evidence", "-x", "bin", "-x", ".noodle", "-x", ".worktrees", "-x", "dist", "-x", "storybook-static", "-x", ".verify",
     repoRoot, worktreeRoot,
   ], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
   return r.stdout || "";
@@ -219,7 +231,7 @@ export async function runGates(opts) {
   const ticketOut = path.join(outRoot, opts.ticket);
   fs.mkdirSync(ticketOut, { recursive: true });
 
-  const diffText = computeDiff(repoRoot, worktreeRoot);
+  const diffText = computeDiff(repoRoot, worktreeRoot, opts.baseSha || null);
   const diffStats = countDiffStats(diffText);
   fs.writeFileSync(path.join(ticketOut, "worker.diff"), redactSecrets(diffText));
 
@@ -257,8 +269,8 @@ export async function runGates(opts) {
       console.log("GATE [" + (depRes.ok ? "PASS" : "FAIL") + "] target-npm-ci");
       if (!depRes.ok) {
         allPass = false;
-        lastFailure = "target-npm-ci (exit " + depRes.code + "):\n" + depRes.output.slice(0, 1200);
-        console.log(depRes.output.slice(0, 800));
+        lastFailure = "target-npm-ci (exit " + depRes.code + "):\n" + tailOutput(depRes.output, 2400);
+        console.log(tailOutput(depRes.output, 1200));
       }
     }
   }
@@ -272,8 +284,8 @@ export async function runGates(opts) {
       console.log("GATE [" + (pwRes.ok ? "PASS" : "FAIL") + "] target-playwright-install");
       if (!pwRes.ok) {
         allPass = false;
-        lastFailure = "target-playwright-install (exit " + pwRes.code + "):\n" + pwRes.output.slice(0, 1200);
-        console.log(pwRes.output.slice(0, 800));
+        lastFailure = "target-playwright-install (exit " + pwRes.code + "):\n" + tailOutput(pwRes.output, 2400);
+        console.log(tailOutput(pwRes.output, 1200));
       }
     }
   }
@@ -284,8 +296,8 @@ export async function runGates(opts) {
     console.log("GATE [" + (res.ok ? "PASS" : "FAIL") + "] " + res.cmd);
     if (!res.ok) {
       allPass = false;
-      lastFailure = res.cmd + " (exit " + res.code + "):\n" + res.output.slice(0, 1200);
-      console.log(res.output.slice(0, 800));
+      lastFailure = res.cmd + " (exit " + res.code + "):\n" + tailOutput(res.output, 2400);
+      console.log(tailOutput(res.output, 1200));
       break;
     }
   }
@@ -304,7 +316,7 @@ export async function runGates(opts) {
           fileForPass = path.join(resolved, pass + ".txt");
         }
         rev = await runBlindReview({
-          ticket: { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] },
+          ticket: { id: opts.ticket, outcome: opts.ticketOutcome || "Verify worktree diff", constraints: Array.isArray(opts.ticketConstraints) ? opts.ticketConstraints : [] },
           diffText,
           workerCopy: worktreeRoot,
           ticketOutDir: ticketOut,
@@ -323,8 +335,8 @@ export async function runGates(opts) {
         const cli = opts.reviewCli || "claude";
         const model = opts.reviewModel || REVIEW_LEAD_MODELS[cli] || REVIEW_LEAD_MODELS.claude;
         const prompt = pass === "default"
-          ? buildBlindReviewPrompt({ id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText)
-          : buildReviewPassPrompt(pass, { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText, extra);
+          ? buildBlindReviewPrompt({ id: opts.ticket, outcome: opts.ticketOutcome || "Verify worktree diff", constraints: Array.isArray(opts.ticketConstraints) ? opts.ticketConstraints : [] }, diffText)
+          : buildReviewPassPrompt(pass, { id: opts.ticket, outcome: opts.ticketOutcome || "Verify worktree diff", constraints: Array.isArray(opts.ticketConstraints) ? opts.ticketConstraints : [] }, diffText, extra);
         const rr = dispatchBlindReview({
           worktree: worktreeRoot,
           prompt,

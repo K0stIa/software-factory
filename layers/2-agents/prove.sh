@@ -608,6 +608,69 @@ assert.equal(code, 1);
 const result = JSON.parse(fs.readFileSync(path.join(dir, "out", "detail", "result.json"), "utf8"));
 assert.match(result.failure, /specific compiler error on line 42/);
 console.log("  PASS failed gate preserves detailed output: specific compiler error on line 42");
+const tailDir = path.join(process.argv[2], "failure-tail");
+fs.mkdirSync(path.join(tailDir, "repo"), { recursive: true });
+const tailCode = await runGates({
+  repo: path.join(tailDir, "repo"), worktree: path.join(tailDir, "repo"),
+  ticket: "tail", outDir: path.join(tailDir, "out"),
+  verify: ["sh -c 'i=0; while [ $i -lt 80 ]; do echo \"PASS dummy test line $i padding\"; i=$((i+1)); done; echo \"FAIL real assertion error at tail\"; exit 1'"],
+});
+assert.equal(tailCode, 1);
+const tailResult = JSON.parse(fs.readFileSync(path.join(tailDir, "out", "tail", "result.json"), "utf8"));
+assert.match(tailResult.failure, /FAIL real assertion error at tail/);
+console.log("  PASS failed gate preserves tail error beyond 1200 chars: FAIL real assertion error at tail");
+const diffDir = path.join(process.argv[2], "base-sha-diff");
+fs.mkdirSync(path.join(diffDir, "repo", "dist"), { recursive: true });
+fs.writeFileSync(path.join(diffDir, "repo", "dist", "bundle.js"), "untracked build artifact");
+fs.writeFileSync(path.join(diffDir, "repo", "a.txt"), "hello");
+const { spawnSync } = await import("node:child_process");
+spawnSync("git", ["init", "-q"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["config", "user.name", "t"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["config", "user.email", "t@t"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["add", "a.txt"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: path.join(diffDir, "repo") });
+const baseSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: path.join(diffDir, "repo"), encoding: "utf8" }).stdout.trim();
+fs.writeFileSync(path.join(diffDir, "repo", "a.txt"), "hello world");
+spawnSync("git", ["add", "a.txt"], { cwd: path.join(diffDir, "repo") });
+spawnSync("git", ["commit", "-q", "-m", "change"], { cwd: path.join(diffDir, "repo") });
+const dCode = await runGates({ repo: path.join(diffDir, "repo"), worktree: path.join(diffDir, "repo"), baseSha, ticket: "diffcheck", outDir: path.join(diffDir, "out"), verify: ["true"] });
+assert.equal(dCode, 0);
+const wDiff = fs.readFileSync(path.join(diffDir, "out", "diffcheck", "worker.diff"), "utf8");
+assert.ok(wDiff.includes("+hello world"));
+assert.doesNotMatch(wDiff, /bundle.js/);
+console.log("  PASS baseSha git diff excludes untracked dist/ and captures commit diff");
+const stagedDir = path.join(process.argv[2], "staged-diff");
+fs.mkdirSync(path.join(stagedDir, "repo"), { recursive: true });
+const stagedRepo = path.join(stagedDir, "repo");
+fs.writeFileSync(path.join(stagedRepo, "a.txt"), "hello");
+spawnSync("git", ["init", "-q"], { cwd: stagedRepo });
+spawnSync("git", ["add", "a.txt"], { cwd: stagedRepo });
+spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], { cwd: stagedRepo });
+const stagedBase = spawnSync("git", ["rev-parse", "HEAD"], { cwd: stagedRepo, encoding: "utf8" }).stdout.trim();
+fs.writeFileSync(path.join(stagedRepo, "a.txt"), "staged change");
+spawnSync("git", ["add", "-A"], { cwd: stagedRepo });
+const sCode = await runGates({ repo: stagedRepo, worktree: stagedRepo, baseSha: stagedBase, ticket: "staged", outDir: path.join(stagedDir, "out"), verify: ["true"] });
+assert.equal(sCode, 0);
+const sDiff = fs.readFileSync(path.join(stagedDir, "out", "staged", "worker.diff"), "utf8");
+assert.match(sDiff, /\+staged change/);
+console.log("  PASS baseSha diff includes staged changes that were not committed");
+const { buildReviewPassPrompt } = await import("./layers/2-agents/review.mjs");
+const rp = buildReviewPassPrompt("bugs-privacy", { id: "t-beh", outcome: "Allow cancel without consent", constraints: ["No skipped tests"] }, "+expect(status).toBe(200)");
+assert.match(rp, /Allow cancel without consent/);
+assert.match(rp, /behavior change required by the ticket outcome/);
+const gateSrc = fs.readFileSync("./layers/2-agents/noodle-gate.mjs", "utf8");
+assert.match(gateSrc, /opts\.ticketOutcome/);
+const runSrc = fs.readFileSync("./layers/2-agents/noodle-run.mjs", "utf8");
+assert.match(runSrc, /ticketOutcome: ticket\.outcome/);
+assert.match(runSrc, /intentionally changes existing behavior/);
+const { buildBlindReviewPrompt } = await import("./layers/2-agents/review.mjs");
+for (const text of [rp, buildBlindReviewPrompt({ id: "t-beh", outcome: "Allow cancel without consent", constraints: [] }, "-expect(status).toBe(409)")]) {
+  assert.match(text, /block only if assertions are weakened, skipped, or contradict the outcome/);
+  assert.match(text, /weakened/);
+  assert.match(text, /skipped tests/);
+}
+assert.match(runSrc, /GATE \[FAIL\] empty-diff " \+ f\.id/);
+console.log("  PASS behavior-change test contract and ticketOutcome forwarding to blind review");
 NODE
 then :
 else
@@ -724,6 +787,29 @@ if [ "$code" -ne 0 ] && echo "$out" | grep -qF "Unknown --provider: bogus"; then
   echo "  CAUGHT mutant unknown-provider exit=$code"
 else
   echo "  SURVIVED mutant unknown-provider exit=$code"; fail=1
+fi
+
+echo "--- Mutant (review-provider): --review-provider overrides --provider for blind review ---"
+out=$(node layers/2-agents/noodle-run.mjs --mode check --review-provider bogus --out "$cx/bogus-rp" 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "Unknown --review-provider: bogus"; then
+  echo "  CAUGHT mutant unknown-review-provider exit=$code"
+else
+  echo "  SURVIVED mutant unknown-review-provider exit=$code"; fail=1
+fi
+rp_repo="$cx/rp-repo"
+mkdir -p "$rp_repo"
+printf '{"id":"t-rp","outcome":"noop","constraints":["noop"],"verify":["true"],"budgetUsd":0.5}\n' > "$cx/t-rp.json"
+out=$(SF_FACTORY_DIR="$PWD" node layers/2-agents/noodle-run.mjs --mode check --repo "$rp_repo" --provider codex --review --review-provider claude --review-model claude-opus-5-5 --ticket "$cx/t-rp.json" --ledger "$cx/ledger-rp.jsonl" --out "$cx/out-rp" 2>&1); code=$?
+if [ "$code" -ne 0 ] && ! echo "$out" | grep -qF "codex auth not staged" && grep -qF '"cli":"claude"' "$cx/ledger-rp.jsonl" && grep -qF '"model":"claude-opus-5-5"' "$cx/ledger-rp.jsonl"; then
+  echo "  CAUGHT mutant review-provider-claude-override exit=$code (ledger recorded claude / claude-opus-5-5)"
+else
+  echo "  SURVIVED mutant review-provider-claude-override exit=$code"; echo "$out" | sed 's/^/    /'; cat "$cx/ledger-rp.jsonl" 2>/dev/null | sed 's/^/    /'; fail=1
+fi
+out=$(SF_FACTORY_DIR="$PWD" node layers/2-agents/noodle-run.mjs --mode check --repo "$rp_repo" --provider claude --review --review-provider codex --ticket "$cx/t-rp.json" --ledger "$cx/ledger-rp2.jsonl" --out "$cx/out-rp2" 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "provider auth missing: codex auth not staged"; then
+  echo "  CAUGHT mutant review-provider-codex-override exit=$code: $(echo "$out" | grep -F 'codex auth not staged' | head -n 1)"
+else
+  echo "  SURVIVED mutant review-provider-codex-override exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
 fi
 
 

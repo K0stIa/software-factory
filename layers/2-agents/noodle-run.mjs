@@ -80,6 +80,8 @@ function parseArgs(argv) {
     review: false,
     reviewFile: null,
     reviewPasses: process.env.SF_REVIEW_PASSES || null,
+    reviewProvider: process.env.SF_REVIEW_PROVIDER || null,
+    reviewModel: process.env.SF_REVIEW_MODEL || null,
     acceptance: false,
     acceptanceChecklist: null,
     acceptanceRounds: 2,
@@ -119,6 +121,8 @@ function parseArgs(argv) {
     else if (a === "--review") opts.review = true;
     else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
     else if (a === "--review-passes") { opts.reviewPasses = argv[++i]; opts.review = true; }
+    else if (a === "--review-provider") opts.reviewProvider = argv[++i];
+    else if (a === "--review-model") opts.reviewModel = argv[++i];
     else if (a === "--acceptance") opts.acceptance = true;
     else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
     else if (a === "--acceptance-rounds") opts.acceptanceRounds = Number(argv[++i]) || 0;
@@ -146,12 +150,22 @@ function parseArgs(argv) {
   if (opts.provider !== null && !PROVIDERS.has(opts.provider)) {
     throw new Error("Unknown --provider: " + opts.provider + " (allowed: " + Array.from(PROVIDERS).join(", ") + ")");
   }
+  if (opts.reviewProvider !== null && !PROVIDERS.has(opts.reviewProvider)) {
+    throw new Error("Unknown --review-provider: " + opts.reviewProvider + " (allowed: " + Array.from(PROVIDERS).join(", ") + ")");
+  }
+  const explicitReviewModel = opts.reviewModel;
   if (opts.provider !== null && opts.provider !== "claude") {
     const m = PROVIDER_MODELS[opts.provider];
     opts.acceptCli = opts.provider;
     opts.acceptModel = m.lead;
     opts.reviewCli = opts.provider;
     opts.reviewModel = m.lead;
+  }
+  if (opts.reviewProvider !== null) {
+    opts.reviewCli = opts.reviewProvider;
+    opts.reviewModel = explicitReviewModel || (PROVIDER_MODELS[opts.reviewProvider]?.lead ?? "claude-sonnet-5-5");
+  } else if (explicitReviewModel !== null) {
+    opts.reviewModel = explicitReviewModel;
   }
   return opts;
 }
@@ -310,6 +324,7 @@ async function runOneTicket(ticket, opts) {
   const isLive = opts.mode === "demo" || opts.mode === "run";
   let workDir = null;
   let wtName = null;
+  let wtBaseSha = null;
   let leadBrief = "Split: 1 worker ticket (" + ticket.id + ") -> " + ticket.outcome;
   let lastGateFailure = "";
   try {
@@ -323,6 +338,7 @@ async function runOneTicket(ticket, opts) {
       }
       workDir = path.join(repoRoot, ".worktrees", wtName);
       console.log("NOODLE WORKTREE CREATED: " + wtName + " (" + workDir + ")");
+      wtBaseSha = spawnSync("git", ["-C", workDir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim() || null;
     } else {
       workDir = copyRepoIsolated(repoRoot);
     }
@@ -330,7 +346,7 @@ async function runOneTicket(ticket, opts) {
     if (isLive) {
       // Lead brief: the read-only lead restates the goal and writes a 3-bullet worker brief.
       const leadPrompt = [
-        "You are the Lead agent. You NEVER write code. Describe only the implementation; the factory runs verification gates and records video proof after the worker exits. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
+        "You are the Lead agent. You NEVER write code. Describe only the implementation; the factory runs verification gates and records video proof after the worker exits. If the ticket outcome intentionally changes existing behavior, name in the brief any existing tests that encode the old behavior and must be updated to assert the new contract. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
         JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
       ].join("\n");
       const leadRun = dispatchAgent({
@@ -374,6 +390,8 @@ async function runOneTicket(ticket, opts) {
       ];
       if (Array.isArray(ticket.files) && ticket.files.length > 0) promptParts.push("Target files: " + ticket.files.join(", "));
       if (lastGateFailure) promptParts.push("Previous attempt failed verification. Fix the root cause:\n" + lastGateFailure);
+      promptParts.push("When the ticket outcome intentionally changes existing behavior, update existing tests asserting the old behavior to assert the new contract, add regression tests that fail without the fix, and never skip or weaken unrelated assertions.");
+      promptParts.push("Your isolated worktree is mounted at /work (parent .git metadata is intentionally outside the container, so do not run git commands — edit files directly in /work and exit).");
       promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
       const ar = dispatchAgent({
         role: "worker",
@@ -395,7 +413,13 @@ async function runOneTicket(ticket, opts) {
       spawnSync("git", ["-C", workDir, "add", "-A"], { encoding: "utf8" });
       const st = spawnSync("git", ["-C", workDir, "status", "--porcelain"], { encoding: "utf8" });
       if ((st.stdout || "").trim()) {
-        spawnSync("git", ["-C", workDir, "commit", "-m", "feat(noodle): apply ticket " + ticket.id], { encoding: "utf8" });
+        spawnSync("git", ["-C", workDir, "-c", "user.name=sf-factory", "-c", "user.email=sf-factory@localhost", "commit", "-m", "feat(noodle): apply ticket " + ticket.id], { encoding: "utf8" });
+      } else if (wtBaseSha && spawnSync("git", ["-C", workDir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim() === wtBaseSha) {
+        gateCode = 1;
+        lastGateFailure = "Worker made no file changes in /work. Edit the target files directly without running git commands.";
+        console.log("GATE [FAIL] empty-diff: " + lastGateFailure);
+        if (attempt < maxAttempts) console.log("RETRY: attempt " + attempt + "/" + maxAttempts + " produced no diff");
+        continue;
       }
     }
 
@@ -403,7 +427,10 @@ async function runOneTicket(ticket, opts) {
     gateCode = await runGates({
       repo: repoRoot,
       worktree: workDir,
+      baseSha: wtBaseSha,
       ticket: ticket.id,
+      ticketOutcome: ticket.outcome,
+      ticketConstraints: ticket.constraints || [],
       outDir: outRoot,
       maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
       review: opts.review,
@@ -630,6 +657,8 @@ async function runForkedTicket(ticket, opts, count) {
         ];
         if (Array.isArray(ticket.files) && ticket.files.length > 0) promptParts.push("Target files: " + ticket.files.join(", "));
         promptParts.push("You are attempt " + f.index + " of " + count + "." + (f.index > 1 ? " Use a different approach from the most obvious one." : ""));
+        promptParts.push("When the ticket outcome intentionally changes existing behavior, update existing tests asserting the old behavior to assert the new contract, add regression tests that fail without the fix, and never skip or weaken unrelated assertions.");
+        promptParts.push("Your isolated worktree is mounted at /work (parent .git metadata is intentionally outside the container, so do not run git commands — edit files directly in /work and exit).");
         promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
         refreshReservations(ledgerPath, group.map((g) => g.reservationId));
         const ar = await dispatchAgentAsync({
@@ -655,13 +684,19 @@ async function runForkedTicket(ticket, opts, count) {
         }
       }
       f.diffText = forkDiff(repoRoot, f.workDir, baseSha);
+      if (isLive && f.workerOk && !f.diffText.trim()) {
+        f.workerOk = false;
+        f.failure = "Worker made no file changes in /work. Edit the target files directly without running git commands.";
+        console.log("GATE [FAIL] empty-diff " + f.id + ": " + f.failure);
+      }
       f.diffStats = countDiffStats(f.diffText);
       fs.writeFileSync(path.join(f.outDir, "worker.diff"), redactSecrets(f.diffText));
       if (f.workerOk) {
         // Deterministic gates without review: the blind reviewer later checks ranked forks in order.
         const t0 = Date.now();
         const code = await runGates({
-          repo: repoRoot, worktree: f.workDir, ticket: ticket.id, outDir: f.outDir,
+          repo: repoRoot, worktree: f.workDir, baseSha, ticket: ticket.id, outDir: f.outDir,
+          ticketOutcome: ticket.outcome, ticketConstraints: ticket.constraints || [],
           maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
           review: false, reviewFile: null,
           gateTimeoutMs: ticket.gateTimeoutMs || opts.gateTimeoutMs,
@@ -928,6 +963,7 @@ function planLeadPrompt(checklist, errors, previous) {
     "Rules: ids are unique slugs like 001-name; dependsOn lists ticket ids that must finish first; the DAG must be acyclic.",
     "Each ticket needs a non-empty constraints array, a non-empty verify array of shell commands run inside the gate container (the factory is mounted at /sf-factory, the repo at /work), and a positive budgetUsd.",
     "covers lists the ids of acceptance checklist items that the ticket delivers. EVERY checklist item below must be covered by at least one ticket (in covers, outcome, constraints or verify).",
+    "When a ticket outcome intentionally changes existing behavior, list existing test files asserting the old behavior in files and note that they must be updated to assert the new contract without weakening unrelated assertions.",
     "The last ticket must verify the whole product end to end. Keep the total budgetUsd small and realistic.",
     "Acceptance checklist:",
     JSON.stringify(checklist.items),
