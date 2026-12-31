@@ -105,11 +105,13 @@ func newDispatchCmd(_ *App) *cobra.Command {
 }
 
 // extractAgentText returns the final assistant text from Claude stream-json
-// output; for other providers it returns the raw output unchanged.
+// output or from Codex --json events; for other providers it returns the raw
+// output unchanged.
 func extractAgentText(raw string) string {
 	sawJSON := false
 	result := ""
 	var texts []string
+	var codexTexts []string
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "{") {
@@ -139,9 +141,24 @@ func extractAgentText(raw string) string {
 				}
 			}
 		}
+		if obj.Type == "item.completed" {
+			var item struct {
+				Item struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"item"`
+			}
+			if json.Unmarshal([]byte(line), &item) == nil && item.Item.Type == "agent_message" {
+				codexTexts = append(codexTexts, item.Item.Text)
+			}
+		}
 	}
 	if !sawJSON {
 		return raw
+	}
+	if result == "" && len(codexTexts) > 0 {
+		// The last agent message is the final answer.
+		result = codexTexts[len(codexTexts)-1]
 	}
 	if result == "" {
 		result = strings.Join(texts, "\n")
