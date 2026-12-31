@@ -32,6 +32,22 @@ function goBinary() {
   return "go";
 }
 
+function resolveMergeTargetBranch(repoRoot, explicit) {
+  if (explicit) return explicit;
+  const cur = spawnSync("git", ["-C", repoRoot, "branch", "--show-current"], { encoding: "utf8" });
+  const name = (cur.stdout || "").trim();
+  return name || null;
+}
+
+function buildMergeGateEnv(ticket, opts) {
+  const env = { ...process.env };
+  const gto = ticket.gateTimeoutMs || opts.gateTimeoutMs;
+  if (Number.isFinite(gto) && gto > 0) env.SF_GATE_TIMEOUT_MS = String(Math.floor(gto));
+  if (Array.isArray(ticket.verify) && ticket.verify.length > 0) {
+    env.SF_VERIFY_CMDS = JSON.stringify(ticket.verify);
+  }
+  return env;
+}
 function ensureNoodleBinary() {
   if (fs.existsSync(NOODLE_BIN)) return NOODLE_BIN;
   fs.mkdirSync(path.dirname(NOODLE_BIN), { recursive: true });
@@ -269,7 +285,9 @@ async function runOneTicket(ticket, opts) {
   try {
     if (isLive && fs.existsSync(path.join(repoRoot, ".git"))) {
       wtName = "sf-" + ticket.id.replace(/[^a-zA-Z0-9_-]/g, "-") + "-" + process.pid;
-      const cr = spawnSync(noodleBin, ["worktree", "create", wtName], { cwd: repoRoot, encoding: "utf8" });
+      const createArgs = ["worktree", "create", wtName];
+      if (opts.targetBranch) createArgs.push("--from", opts.targetBranch);
+      const cr = spawnSync(noodleBin, createArgs, { cwd: repoRoot, encoding: "utf8" });
       if (cr.status !== 0) {
         throw new Error("noodle worktree create failed: " + (cr.stderr || cr.stdout));
       }
@@ -393,9 +411,10 @@ async function runOneTicket(ticket, opts) {
     } else
     // 5. Merge verified worktree via bin/noodle worktree merge (into target branch if specified)
     if (isLive && wtName) {
+      const mergeTarget = resolveMergeTargetBranch(repoRoot, opts.targetBranch);
       const mergeArgs = ["worktree", "merge", wtName];
-      if (opts.targetBranch) mergeArgs.push("--into", opts.targetBranch);
-      const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8" });
+      if (mergeTarget) mergeArgs.push("--into", mergeTarget);
+      const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8", env: buildMergeGateEnv(ticket, opts) });
       if (mr.status !== 0) {
         throw new Error("noodle worktree merge failed: " + (mr.stderr || mr.stdout));
       }
@@ -550,7 +569,9 @@ async function runForkedTicket(ticket, opts, count) {
       fs.mkdirSync(f.outDir, { recursive: true });
       if (useGit) {
         f.wtName = ("sf-" + ticket.id + "-" + g.id + "-" + process.pid).replace(/[^a-zA-Z0-9_-]/g, "-");
-        const cr = spawnSync(noodleBin, ["worktree", "create", f.wtName], { cwd: repoRoot, encoding: "utf8" });
+        const createArgs = ["worktree", "create", f.wtName];
+        if (opts.targetBranch) createArgs.push("--from", opts.targetBranch);
+        const cr = spawnSync(noodleBin, createArgs, { cwd: repoRoot, encoding: "utf8" });
         if (cr.status !== 0) throw new Error("noodle worktree create failed: " + (cr.stderr || cr.stdout));
         f.workDir = path.join(repoRoot, ".worktrees", f.wtName);
         console.log("NOODLE WORKTREE CREATED: " + f.wtName + " (" + f.workDir + ")");
@@ -690,9 +711,10 @@ async function runForkedTicket(ticket, opts, count) {
         }
         console.log("BRANCH COMMIT: " + branch + " @ " + (tip !== baseSha ? tip : "no-changes"));
       } else {
+        const mergeTarget = resolveMergeTargetBranch(repoRoot, opts.targetBranch);
         const mergeArgs = ["worktree", "merge", winner.wtName];
-        if (opts.targetBranch) mergeArgs.push("--into", opts.targetBranch);
-        const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8" });
+        if (mergeTarget) mergeArgs.push("--into", mergeTarget);
+        const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8", env: buildMergeGateEnv(ticket, opts) });
         if (mr.status !== 0) throw new Error("noodle worktree merge failed: " + (mr.stderr || mr.stdout));
         console.log("NOODLE WORKTREE MERGED: " + winner.wtName + (opts.targetBranch ? " -> " + opts.targetBranch : ""));
         winner.wtName = null;

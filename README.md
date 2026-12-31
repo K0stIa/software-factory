@@ -74,3 +74,21 @@ node layers/2-agents/noodle-run.mjs --mode run --ticket path/to/ticket.json --pr
 ```
 
 `--provider codex` overrides the ticket's `cli`, `leadCli` and models for the lead brief, the worker, every fork, the blind reviewer, and the planning and acceptance leads. A ticket model that is not a `gpt-*` model is replaced by `gpt-6.2-sol` for lead roles and `gpt-6-luna` for workers. Without the flag, a ticket can still pick Codex with `"cli": "codex"`. Codex runs as `codex exec --json` inside the agent container. It reports tokens, not dollars, so the ledger records the tokens and an `estimated: true` cost ($0.015 per 1k tokens, $0.05 minimum). If `secrets/codex/auth.json` is missing, dispatch refuses before starting a container.
+
+## External target repo on a non-main branch
+
+Run a ticket against an external checkout on a non-main base branch (for example `claude/exciting-newton-qctxq1`) using `--target-branch` to base worktrees on that branch and `--branch-prefix` to keep each ticket on its own branch ready for `bin/sf-publish`:
+
+```bash
+node layers/2-agents/noodle-run.mjs \
+  --repo /path/to/medcheck-web \
+  --target-branch claude/exciting-newton-qctxq1 \
+  --branch-prefix sf/ \
+  --apply --mode run --provider codex \
+  --gate-timeout-ms 900000 \
+  --review --review-passes bugs-privacy,structure,comments,adversary \
+  --ticket /path/to/ticket.json \
+  --out evidence/medcheck
+```
+
+The gate container installs target dependencies with `npm ci` (cached in `~/.cache/sf-npm`), installs the target Playwright Chromium revision (cached in `~/.cache/sf-playwright`), and mounts `/tmp` as `tmpfs`.

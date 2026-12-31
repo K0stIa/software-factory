@@ -233,11 +233,18 @@ export async function runGates(opts) {
     lastFailure = msg;
   }
 
-  const cmds = opts.verify && opts.verify.length > 0 ? opts.verify : [
+  let envVerify = null;
+  if ((!opts.verify || opts.verify.length === 0) && process.env.SF_VERIFY_CMDS) {
+    try {
+      const parsed = JSON.parse(process.env.SF_VERIFY_CMDS);
+      if (Array.isArray(parsed) && parsed.length > 0) envVerify = parsed.map(String);
+    } catch {}
+  }
+  const cmds = (opts.verify && opts.verify.length > 0) ? opts.verify : (envVerify || [
     "sh layers/4-codebase/check.sh",
     "sh layers/5-cleanup/check.sh",
     "node layers/6-proof/control.mjs --out /sf-evidence/layer2-gate",
-  ];
+  ]);
 
   const external = isExternalTarget(repoRoot);
   const gateTimeoutMs = resolveGateTimeoutMs(opts.gateTimeoutMs);
