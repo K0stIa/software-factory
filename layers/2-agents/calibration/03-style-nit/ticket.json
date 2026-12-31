@@ -1,0 +1,10 @@
+{
+  "id": "cal-03-style-nit",
+  "outcome": "Format greeting with trimmed name",
+  "constraints": [
+    "Minimal change"
+  ],
+  "files": [
+    "src/greet.js"
+  ]
+}

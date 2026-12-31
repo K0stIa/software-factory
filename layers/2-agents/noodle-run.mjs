@@ -14,7 +14,7 @@ import { parsePlan, validatePlan } from "./plan.mjs";
 import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, countDiffStats } from "./caps.mjs";
 import { buildDigest } from "./digest.mjs";
 import { runGates, runGateContainer, ensureTargetDeps, ensureTargetBrowsers, resolveGateTimeoutMs } from "./noodle-gate.mjs";
-import { buildBlindReviewPrompt, parseReviewVerdict } from "./review.mjs";
+import { buildBlindReviewPrompt, formatFinding, loadReviewPolicy, parseReviewVerdict } from "./review.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
 const NOODLE_BIN = path.join(FACTORY_DIR, "bin", "noodle");
@@ -80,6 +80,7 @@ function parseArgs(argv) {
     review: false,
     reviewFile: null,
     reviewPasses: process.env.SF_REVIEW_PASSES || null,
+    reviewPolicy: process.env.SF_REVIEW_POLICY || null,
     reviewProvider: process.env.SF_REVIEW_PROVIDER || null,
     reviewModel: process.env.SF_REVIEW_MODEL || null,
     acceptance: false,
@@ -121,6 +122,7 @@ function parseArgs(argv) {
     else if (a === "--review") opts.review = true;
     else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
     else if (a === "--review-passes") { opts.reviewPasses = argv[++i]; opts.review = true; }
+    else if (a === "--review-policy") { opts.reviewPolicy = argv[++i]; }
     else if (a === "--review-provider") opts.reviewProvider = argv[++i];
     else if (a === "--review-model") opts.reviewModel = argv[++i];
     else if (a === "--acceptance") opts.acceptance = true;
@@ -435,7 +437,9 @@ async function runOneTicket(ticket, opts) {
       maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
       review: opts.review,
       reviewFile: opts.reviewFile,
+      ticketFiles: ticket.files || [],
       reviewPasses: ticket.reviewPasses || opts.reviewPasses || null,
+      reviewPolicy: opts.reviewPolicy || null,
       reviewCli: opts.reviewCli || "claude",
       reviewModel: opts.reviewModel || null,
       gateTimeoutMs: ticket.gateTimeoutMs || opts.gateTimeoutMs,
@@ -567,8 +571,13 @@ async function reviewFork(ticket, f, opts, round, ledger) {
   }
   raw = redactSecrets(raw);
   fs.writeFileSync(path.join(f.outDir, "review-round-" + round + ".txt"), raw);
-  const parsed = parseReviewVerdict(raw);
-  return { ok: parsed.verdict === "PASS", findings: parsed.findings || [] };
+  const policy = loadReviewPolicy({ repoRoot: opts.repo, policyPath: opts.reviewPolicy });
+  const parsed = parseReviewVerdict(raw, policy);
+  for (const adv of parsed.advisories || []) {
+    console.log("ADVISORY [blind-review/" + f.id + "] " + formatFinding(adv));
+  }
+  fs.writeFileSync(path.join(f.outDir, "review-findings.json"), JSON.stringify({ verdict: parsed.verdict, policy, blocking: parsed.blocking, advisories: parsed.advisories, escalations: parsed.escalations }, null, 2) + "\n");
+  return { ok: parsed.verdict === "PASS", verdict: parsed.verdict, findings: parsed.findings || [], advisories: parsed.advisories || [], escalations: parsed.escalations || [] };
 }
 
 async function runForkedTicket(ticket, opts, count) {

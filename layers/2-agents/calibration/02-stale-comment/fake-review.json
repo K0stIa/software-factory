@@ -1,0 +1,11 @@
+{
+  "findings": [
+    {
+      "category": "stale",
+      "severity": "medium",
+      "file": "src/user.js",
+      "line": 1,
+      "message": "Untouched comment still claims 3 retries on 5xx, which the diff removed."
+    }
+  ]
+}

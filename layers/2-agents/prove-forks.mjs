@@ -36,10 +36,11 @@ function fakePodman(args) {
       const rd = path.join(root, "ledger.jsonl.reservations");
       return fs.existsSync(rd) ? fs.readdirSync(rd).filter((f) => f.endsWith(".json")).length : 0;
     })();
-    if (prompt.startsWith("You are a blind code reviewer.")) {
+    if (prompt.startsWith("You are a blind code reviewer")) {
       log({ type: "review", work: mounts["/work"], content: fs.readFileSync(path.join(mounts["/work"], "result.txt"), "utf8") });
       const reject = scenario().rejectReview;
-      console.log(JSON.stringify({ type: "result", result: reject && prompt.includes(reject) ? "FAIL\n- result.txt:1 fixture rejection" : "PASS", total_cost_usd: 0.01 }));
+      const payload = reject && prompt.includes(reject) ? { findings: [{ category: "correctness", severity: "high", file: "result.txt", line: 1, message: "fixture rejection" }] } : { findings: [] };
+      console.log(JSON.stringify({ type: "result", result: JSON.stringify(payload), total_cost_usd: 0.01 }));
       return 0;
     }
     if (args.includes("plan")) {
