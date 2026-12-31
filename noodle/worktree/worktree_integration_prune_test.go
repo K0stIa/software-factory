@@ -142,12 +142,15 @@ func TestMergeRejectsWrongBranch(t *testing.T) {
 		t.Fatalf("Create failed: %v", err)
 	}
 
-	err := app.Merge("wrong-branch")
-	if err == nil {
-		t.Fatal("expected error when not on integration branch")
+	commitFileIn(t, WorktreePath(dir, "wrong-branch"), "wrong-branch.txt", "landed")
+	if err := app.Merge("wrong-branch"); err != nil {
+		t.Fatalf("merge into develop while on main must succeed: %v", err)
 	}
-	if !strings.Contains(err.Error(), "not on develop branch") {
-		t.Errorf("error should mention 'not on develop branch', got: %s", err)
+	if got := gitOutputIn(t, dir, "branch", "--show-current"); got != "main" {
+		t.Errorf("root checkout moved to %q, expected main", got)
+	}
+	if !branchHasFile(t, dir, "develop", "wrong-branch.txt") {
+		t.Error("wrong-branch.txt not landed on develop")
 	}
 }
 
@@ -209,13 +212,87 @@ func TestMergeIntoRejectsWrongCurrentBranch(t *testing.T) {
 		t.Fatalf("Create failed: %v", err)
 	}
 
-	// Try to merge into lead-work while on main — should fail.
-	err := app.Merge("sub-work-2", MergeOpts{Into: "lead-work"})
-	if err == nil {
-		t.Fatal("expected error when not on target branch")
+	// Merge into lead-work while on main: lands on lead-work, main checkout untouched.
+	commitFileIn(t, WorktreePath(dir, "sub-work-2"), "sub-2.txt", "landed")
+	if err := app.Merge("sub-work-2", MergeOpts{Into: "lead-work"}); err != nil {
+		t.Fatalf("merge --into lead-work while on main must succeed: %v", err)
 	}
-	if !strings.Contains(err.Error(), "not on lead-work branch") {
-		t.Errorf("error should mention 'not on lead-work branch', got: %s", err)
+	if got := gitOutputIn(t, dir, "branch", "--show-current"); got != "main" {
+		t.Errorf("root checkout moved to %q, expected main", got)
+	}
+	if !branchHasFile(t, dir, "lead-work", "sub-2.txt") {
+		t.Error("sub-2.txt not landed on lead-work")
+	}
+	if branchHasFile(t, dir, "main", "sub-2.txt") {
+		t.Error("sub-2.txt leaked into main")
+	}
+}
+
+func commitFileIn(t *testing.T, dir, name, content string) {
+	t.Helper()
+	writeFile(t, filepath.Join(dir, name), content)
+	runGitIn(t, dir, "add", name)
+	runGitIn(t, dir, "commit", "-m", "add "+name)
+}
+
+func branchHasFile(t *testing.T, dir, branch, name string) bool {
+	t.Helper()
+	cmd := exec.Command("git", "cat-file", "-e", branch+":"+name)
+	cmd.Dir = dir
+	return cmd.Run() == nil
+}
+
+// TestMergeIntoTargetLeavesRootUntouched: the root checkout is on another branch, on a
+// detached HEAD, or dirty; merge --into must land on the target and leave the root
+// HEAD, branch, and working tree exactly as they were.
+func TestMergeIntoTargetLeavesRootUntouched(t *testing.T) {
+	for _, start := range []string{"other-branch", "detached", "dirty"} {
+		t.Run(start, func(t *testing.T) {
+			t.Parallel()
+			skipWorktreeIntegrationShort(t)
+			dir := setupTestRepo(t)
+			app := &App{Root: dir, Quiet: true}
+			runGitIn(t, dir, "branch", "sf-target")
+			switch start {
+			case "other-branch":
+				runGitIn(t, dir, "checkout", "-b", "other")
+			case "detached":
+				runGitIn(t, dir, "checkout", "--detach")
+			case "dirty":
+				runGitIn(t, dir, "checkout", "-b", "other")
+			}
+			if err := app.Create("feature"); err != nil {
+				t.Fatalf("Create failed: %v", err)
+			}
+			commitFileIn(t, WorktreePath(dir, "feature"), "feature.txt", "feature")
+			if start == "dirty" {
+				writeFile(t, filepath.Join(dir, "local-edit.txt"), "uncommitted")
+				runGitIn(t, dir, "add", "local-edit.txt")
+				writeFile(t, filepath.Join(dir, "README.md"), "dirty edit\n")
+			}
+			headBefore := gitOutputIn(t, dir, "rev-parse", "HEAD")
+			branchBefore := gitOutputIn(t, dir, "branch", "--show-current")
+			statusBefore := gitOutputIn(t, dir, "status", "--porcelain")
+
+			if err := app.Merge("feature", MergeOpts{Into: "sf-target"}); err != nil {
+				t.Fatalf("merge --into sf-target (%s) failed: %v", start, err)
+			}
+			if !branchHasFile(t, dir, "sf-target", "feature.txt") {
+				t.Error("feature.txt not landed on sf-target")
+			}
+			if got := gitOutputIn(t, dir, "rev-parse", "HEAD"); got != headBefore {
+				t.Errorf("root HEAD changed: %s -> %s", headBefore, got)
+			}
+			if got := gitOutputIn(t, dir, "branch", "--show-current"); got != branchBefore {
+				t.Errorf("root branch changed: %q -> %q", branchBefore, got)
+			}
+			if got := gitOutputIn(t, dir, "status", "--porcelain"); got != statusBefore {
+				t.Errorf("root working tree changed:\n%s\nwas:\n%s", got, statusBefore)
+			}
+			if fileExists(WorktreePath(dir, "feature")) {
+				t.Error("feature worktree not cleaned up")
+			}
+		})
 	}
 }
 
