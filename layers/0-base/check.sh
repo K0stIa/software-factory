@@ -23,12 +23,16 @@ extra=$(awk '$5 != "/" && $5 !~ /^\/(proc|sys|dev|etc\/hosts|etc\/hostname|etc\/
 if [ -n "$extra" ]; then bad "unexpected mounts: $extra"; else ok "only the repo is mounted at /work"; fi
 
 # secrets must be ignored both as a directory and as a symlink (secrets/ matches only a directory).
-if [ -e /work/secrets ] || [ -L /work/secrets ]; then
-  if git -C /work check-ignore -q secrets; then ok "secrets ignored (already present)"; else bad "secrets is not gitignored"; fi
+ignore_tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$ignore_tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+if git -C "$ignore_tmp" init -q &&
+   cp /work/.gitignore "$ignore_tmp/.gitignore" &&
+   ln -s /nonexistent-secrets-target "$ignore_tmp/secrets" &&
+   git -C "$ignore_tmp" check-ignore -q secrets; then
+  ok "secrets symlink is gitignored"
 else
-  ln -s /nonexistent-secrets-target /work/secrets
-  if git -C /work check-ignore -q secrets; then ok "secrets symlink is gitignored"; else bad "secrets symlink is not gitignored (use /secrets in .gitignore)"; fi
-  rm -f /work/secrets
+  bad "secrets symlink is not gitignored (use /secrets in .gitignore)"
 fi
 
 nets=$(ls /sys/class/net | tr '\n' ' ')
