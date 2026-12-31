@@ -639,6 +639,16 @@ const wDiff = fs.readFileSync(path.join(diffDir, "out", "diffcheck", "worker.dif
 assert.ok(wDiff.includes("+hello world"));
 assert.doesNotMatch(wDiff, /bundle.js/);
 console.log("  PASS baseSha git diff excludes untracked dist/ and captures commit diff");
+const { buildReviewPassPrompt } = await import("./layers/2-agents/review.mjs");
+const rp = buildReviewPassPrompt("bugs-privacy", { id: "t-beh", outcome: "Allow cancel without consent", constraints: ["No skipped tests"] }, "+expect(status).toBe(200)");
+assert.match(rp, /Allow cancel without consent/);
+assert.match(rp, /behavior change required by the ticket outcome/);
+const gateSrc = fs.readFileSync("./layers/2-agents/noodle-gate.mjs", "utf8");
+assert.match(gateSrc, /opts\.ticketOutcome/);
+const runSrc = fs.readFileSync("./layers/2-agents/noodle-run.mjs", "utf8");
+assert.match(runSrc, /ticketOutcome: ticket\.outcome/);
+assert.match(runSrc, /intentionally changes existing behavior/);
+console.log("  PASS behavior-change test contract and ticketOutcome forwarding to blind review");
 NODE
 then :
 else

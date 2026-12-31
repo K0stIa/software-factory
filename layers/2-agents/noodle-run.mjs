@@ -346,7 +346,7 @@ async function runOneTicket(ticket, opts) {
     if (isLive) {
       // Lead brief: the read-only lead restates the goal and writes a 3-bullet worker brief.
       const leadPrompt = [
-        "You are the Lead agent. You NEVER write code. Describe only the implementation; the factory runs verification gates and records video proof after the worker exits. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
+        "You are the Lead agent. You NEVER write code. Describe only the implementation; the factory runs verification gates and records video proof after the worker exits. If the ticket outcome intentionally changes existing behavior, name in the brief any existing tests that encode the old behavior and must be updated to assert the new contract. Restate the goal in 1 sentence and output a 3-bullet worker brief for this ticket:",
         JSON.stringify({ id: ticket.id, outcome: ticket.outcome, constraints: ticket.constraints, files: ticket.files || [] }),
       ].join("\n");
       const leadRun = dispatchAgent({
@@ -390,6 +390,7 @@ async function runOneTicket(ticket, opts) {
       ];
       if (Array.isArray(ticket.files) && ticket.files.length > 0) promptParts.push("Target files: " + ticket.files.join(", "));
       if (lastGateFailure) promptParts.push("Previous attempt failed verification. Fix the root cause:\n" + lastGateFailure);
+      promptParts.push("When the ticket outcome intentionally changes existing behavior, update existing tests asserting the old behavior to assert the new contract, add regression tests that fail without the fix, and never skip or weaken unrelated assertions.");
       promptParts.push("Your isolated worktree is mounted at /work (parent .git metadata is intentionally outside the container, so do not run git commands — edit files directly in /work and exit).");
       promptParts.push("Implement the minimal clean change now and exit. The factory runs verification gates and records any video proof after you exit; do not install browsers or other tools.");
       const ar = dispatchAgent({
@@ -428,6 +429,8 @@ async function runOneTicket(ticket, opts) {
       worktree: workDir,
       baseSha: wtBaseSha,
       ticket: ticket.id,
+      ticketOutcome: ticket.outcome,
+      ticketConstraints: ticket.constraints || [],
       outDir: outRoot,
       maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
       review: opts.review,
@@ -952,6 +955,7 @@ function planLeadPrompt(checklist, errors, previous) {
     "Rules: ids are unique slugs like 001-name; dependsOn lists ticket ids that must finish first; the DAG must be acyclic.",
     "Each ticket needs a non-empty constraints array, a non-empty verify array of shell commands run inside the gate container (the factory is mounted at /sf-factory, the repo at /work), and a positive budgetUsd.",
     "covers lists the ids of acceptance checklist items that the ticket delivers. EVERY checklist item below must be covered by at least one ticket (in covers, outcome, constraints or verify).",
+    "When a ticket outcome intentionally changes existing behavior, list existing test files asserting the old behavior in files and note that they must be updated to assert the new contract without weakening unrelated assertions.",
     "The last ticket must verify the whole product end to end. Keep the total budgetUsd small and realistic.",
     "Acceptance checklist:",
     JSON.stringify(checklist.items),

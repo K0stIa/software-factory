@@ -313,7 +313,7 @@ export async function runGates(opts) {
           fileForPass = path.join(resolved, pass + ".txt");
         }
         rev = await runBlindReview({
-          ticket: { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] },
+          ticket: { id: opts.ticket, outcome: opts.ticketOutcome || "Verify worktree diff", constraints: Array.isArray(opts.ticketConstraints) ? opts.ticketConstraints : [] },
           diffText,
           workerCopy: worktreeRoot,
           ticketOutDir: ticketOut,
@@ -332,8 +332,8 @@ export async function runGates(opts) {
         const cli = opts.reviewCli || "claude";
         const model = opts.reviewModel || REVIEW_LEAD_MODELS[cli] || REVIEW_LEAD_MODELS.claude;
         const prompt = pass === "default"
-          ? buildBlindReviewPrompt({ id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText)
-          : buildReviewPassPrompt(pass, { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText, extra);
+          ? buildBlindReviewPrompt({ id: opts.ticket, outcome: opts.ticketOutcome || "Verify worktree diff", constraints: Array.isArray(opts.ticketConstraints) ? opts.ticketConstraints : [] }, diffText)
+          : buildReviewPassPrompt(pass, { id: opts.ticket, outcome: opts.ticketOutcome || "Verify worktree diff", constraints: Array.isArray(opts.ticketConstraints) ? opts.ticketConstraints : [] }, diffText, extra);
         const rr = dispatchBlindReview({
           worktree: worktreeRoot,
           prompt,
