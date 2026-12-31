@@ -737,10 +737,16 @@ rp_repo="$cx/rp-repo"
 mkdir -p "$rp_repo"
 printf '{"id":"t-rp","outcome":"noop","constraints":["noop"],"verify":["true"],"budgetUsd":0.5}\n' > "$cx/t-rp.json"
 out=$(SF_FACTORY_DIR="$PWD" node layers/2-agents/noodle-run.mjs --mode check --repo "$rp_repo" --provider codex --review --review-provider claude --review-model claude-opus-5-5 --ticket "$cx/t-rp.json" --ledger "$cx/ledger-rp.jsonl" --out "$cx/out-rp" 2>&1); code=$?
-if [ "$code" -ne 0 ] && echo "$out" | grep -qF "provider auth missing: claude auth not staged"; then
-  echo "  CAUGHT mutant review-provider-override exit=$code: $(echo "$out" | grep -F 'claude auth not staged' | head -n 1)"
+if [ "$code" -ne 0 ] && ! echo "$out" | grep -qF "codex auth not staged" && grep -qF '"cli":"claude"' "$cx/ledger-rp.jsonl" && grep -qF '"model":"claude-opus-5-5"' "$cx/ledger-rp.jsonl"; then
+  echo "  CAUGHT mutant review-provider-claude-override exit=$code (ledger recorded claude / claude-opus-5-5)"
 else
-  echo "  SURVIVED mutant review-provider-override exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+  echo "  SURVIVED mutant review-provider-claude-override exit=$code"; echo "$out" | sed 's/^/    /'; cat "$cx/ledger-rp.jsonl" 2>/dev/null | sed 's/^/    /'; fail=1
+fi
+out=$(SF_FACTORY_DIR="$PWD" node layers/2-agents/noodle-run.mjs --mode check --repo "$rp_repo" --provider claude --review --review-provider codex --ticket "$cx/t-rp.json" --ledger "$cx/ledger-rp2.jsonl" --out "$cx/out-rp2" 2>&1); code=$?
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "provider auth missing: codex auth not staged"; then
+  echo "  CAUGHT mutant review-provider-codex-override exit=$code: $(echo "$out" | grep -F 'codex auth not staged' | head -n 1)"
+else
+  echo "  SURVIVED mutant review-provider-codex-override exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
 fi
 
 
