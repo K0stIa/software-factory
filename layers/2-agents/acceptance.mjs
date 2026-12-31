@@ -95,7 +95,7 @@ function dirContains(dir, text) {
 
 function runCommandInContainer(repo, cmd, timeoutMs) {
   const name = ("sf-acc-" + process.pid + "-" + Date.now()).slice(0, 56);
-  const r = spawnSync("podman", [
+  let r = spawnSync("podman", [
     "run", "--rm", "--name", name, "--network", "sf",
     "--userns", "keep-id", "--user", "1000:1000",
     "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
@@ -104,6 +104,10 @@ function runCommandInContainer(repo, cmd, timeoutMs) {
     "localhost/sf-factory:local",
     "sh", "-c", cmd,
   ], { encoding: "utf8", timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 });
+  // Inside a gate container there is no podman: the command already runs isolated, so run it directly.
+  if (r.error && r.error.code === "ENOENT") {
+    r = spawnSync("sh", ["-c", cmd], { cwd: path.resolve(repo), encoding: "utf8", timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 });
+  }
   const timedOut = Boolean(r.error && r.error.code === "ETIMEDOUT");
   if (timedOut) spawnSync("podman", ["rm", "-f", name], { encoding: "utf8", timeout: 15000 });
   return { code: timedOut ? 124 : (r.status ?? 1), timedOut, output: ((r.stdout || "") + "\n" + (r.stderr || "")).trim() };

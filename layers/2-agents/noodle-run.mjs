@@ -13,7 +13,7 @@ import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 import { parsePlan, validatePlan } from "./plan.mjs";
 import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, countDiffStats } from "./caps.mjs";
 import { buildDigest } from "./digest.mjs";
-import { runGates } from "./noodle-gate.mjs";
+import { runGates, runGateContainer, ensureTargetDeps, ensureTargetBrowsers, resolveGateTimeoutMs } from "./noodle-gate.mjs";
 import { buildBlindReviewPrompt, parseReviewVerdict } from "./review.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
@@ -1028,9 +1028,23 @@ async function runPlanPhase(opts) {
 
 // ---- Spec acceptance follow-up rounds (restored from orchestrate.mjs) ----
 
-function runAcceptanceCheck(repo, checklistPath) {
+// Post-queue acceptance runs on the host, outside the gate. A "command" item gets the
+// same container as the gate: target npm ci, target Playwright cache, gate timeout.
+function runAcceptanceCheck(repo, checklistPath, opts) {
   const checklist = parseChecklist(fs.readFileSync(checklistPath, "utf8"));
-  const results = checkAcceptance(repo, checklist, { timeoutMs: Number(process.env.SF_GATE_TIMEOUT_MS) || 900000 });
+  const external = path.resolve(repo) !== FACTORY_DIR;
+  const outDir = path.resolve(opts.outDir);
+  const gateTimeoutMs = resolveGateTimeoutMs(opts.gateTimeoutMs);
+  let playwrightCacheDir = null;
+  if (external && checklist.items.some((it) => it.kind === "command")) {
+    ensureTargetDeps(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs });
+    playwrightCacheDir = ensureTargetBrowsers(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs }).playwrightCacheDir || null;
+  }
+  let accIdx = 0;
+  const results = checkAcceptance(repo, checklist, {
+    timeoutMs: gateTimeoutMs,
+    runCommand: (cmd, timeoutMs) => runGateContainer(repo, outDir, cmd, "acc" + (++accIdx), "acceptance", { external, playwrightCacheDir, timeoutMs }),
+  });
   for (const r of results) {
     console.log("  " + (r.ok ? "PASS " : "FAIL ") + r.id + " [" + r.kind + "]" + (r.ok ? "" : ": " + r.reason));
   }
@@ -1078,7 +1092,7 @@ async function runAcceptancePhase(opts, queueTickets, queueCode) {
   const outDir = path.resolve(opts.outDir);
   const checklistPath = await deriveChecklist(opts, repoRoot, outDir);
   console.log("ACCEPTANCE CHECK (before follow-up):");
-  let acc = runAcceptanceCheck(repoRoot, checklistPath);
+  let acc = runAcceptanceCheck(repoRoot, checklistPath, opts);
   const followups = [];
   let round = 0;
   const canApply = opts.apply || opts.mode === "demo" || opts.mode === "run";
@@ -1092,7 +1106,7 @@ async function runAcceptancePhase(opts, queueTickets, queueCode) {
     followups.push({ id: ticket.id, status: res.status });
     if (res.status !== "done") break;
     console.log("ACCEPTANCE CHECK (after " + ticket.id + "):");
-    acc = runAcceptanceCheck(repoRoot, checklistPath);
+    acc = runAcceptanceCheck(repoRoot, checklistPath, opts);
   }
   const ok = queueCode === 0 && acc.failed.length === 0;
   const summary = {

@@ -154,7 +154,7 @@ export function ensureTargetBrowsers(repoRoot, worktreeRoot, outDir, ticketId, e
   });
   return { ...res, skipped: false, playwrightCacheDir: cacheDir };
 }
-function ensureTargetDeps(repoRoot, worktreeRoot, outDir, ticketId, extra = {}) {
+export function ensureTargetDeps(repoRoot, worktreeRoot, outDir, ticketId, extra = {}) {
   if (!isExternalTarget(repoRoot)) return { ok: true, skipped: true };
   if (!fs.existsSync(path.join(worktreeRoot, "package-lock.json"))) return { ok: true, skipped: true };
   if (fs.existsSync(path.join(worktreeRoot, "node_modules", ".bin"))) return { ok: true, skipped: true };
