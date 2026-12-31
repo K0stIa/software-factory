@@ -7,10 +7,16 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { countDiffStats, parkTicket } from "./caps.mjs";
-import { buildBlindReviewPrompt, parseReviewVerdict, runBlindReview } from "./review.mjs";
+import { buildBlindReviewPrompt, buildReviewPassPrompt, parseReviewPasses, parseReviewVerdict, runBlindReview } from "./review.mjs";
 import { checkAcceptance, parseChecklist } from "./acceptance.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+export const DEFAULT_GATE_TIMEOUT_MS = 900000;
+
+export function resolveGateTimeoutMs(explicit) {
+  const n = Number(explicit ?? process.env.SF_GATE_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_GATE_TIMEOUT_MS;
+}
 
 function redactSecrets(text) {
   return String(text || "")
@@ -30,9 +36,11 @@ function parseArgs(argv) {
     reviewFile: null,
     reviewCli: "claude",
     reviewModel: null,
+    reviewPasses: null,
     ledger: null,
     acceptanceChecklist: null,
     verify: null,
+    gateTimeoutMs: null,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -45,8 +53,10 @@ function parseArgs(argv) {
     else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
     else if (a === "--review-cli") opts.reviewCli = argv[++i];
     else if (a === "--review-model") opts.reviewModel = argv[++i];
+    else if (a === "--review-passes") { opts.reviewPasses = argv[++i]; opts.review = true; }
     else if (a === "--ledger") opts.ledger = argv[++i];
     else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
+    else if (a === "--gate-timeout-ms") opts.gateTimeoutMs = Number(argv[++i]);
     else if (a === "--verify") {
       opts.verify = opts.verify || [];
       opts.verify.push(argv[++i]);
@@ -86,32 +96,119 @@ function computeDiff(repoRoot, worktreeRoot) {
   return r.stdout || "";
 }
 
-function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId) {
+function isExternalTarget(repoRoot) {
+  return path.resolve(repoRoot) !== FACTORY_DIR;
+}
+
+function npmCacheDir() {
+  const dir = path.resolve(process.env.SF_NPM_CACHE || path.join(os.homedir(), ".cache", "sf-npm"));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function playwrightCacheDir() {
+  const dir = path.resolve(process.env.SF_PLAYWRIGHT_CACHE || path.join(os.homedir(), ".cache", "sf-playwright"));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function readTargetChromiumRevisions(worktreeRoot) {
+  const p = path.join(worktreeRoot, "node_modules", "playwright-core", "browsers.json");
+  if (!fs.existsSync(p)) return null;
+  try {
+    const data = JSON.parse(fs.readFileSync(p, "utf8"));
+    const browsers = Array.isArray(data.browsers) ? data.browsers : [];
+    const chrom = browsers.find((b) => b.name === "chromium");
+    const shell = browsers.find((b) => b.name === "chromium-headless-shell");
+    if (!chrom || !chrom.revision) return null;
+    return { chromium: String(chrom.revision), headlessShell: shell && shell.revision ? String(shell.revision) : String(chrom.revision) };
+  } catch {
+    return null;
+  }
+}
+
+function hasBakedBrowser(revs) {
+  const check = spawnSync("podman", [
+    "run", "--rm", "--userns", "keep-id", "--user", "1000:1000",
+    "localhost/sf-factory:local",
+    "sh", "-c", "test -d /ms-playwright/chromium-" + revs.chromium + " && test -d /ms-playwright/chromium_headless_shell-" + revs.headlessShell,
+  ], { encoding: "utf8", timeout: 30000 });
+  return check.status === 0;
+}
+
+export function ensureTargetBrowsers(repoRoot, worktreeRoot, outDir, ticketId, extra = {}) {
+  if (!isExternalTarget(repoRoot)) return { ok: true, skipped: true, playwrightCacheDir: null };
+  const revs = readTargetChromiumRevisions(worktreeRoot);
+  if (!revs) return { ok: true, skipped: true, playwrightCacheDir: null };
+  const cacheDir = playwrightCacheDir();
+  const cachedChrom = fs.existsSync(path.join(cacheDir, "chromium-" + revs.chromium));
+  const cachedShell = fs.existsSync(path.join(cacheDir, "chromium_headless_shell-" + revs.headlessShell));
+  if (cachedChrom && cachedShell) {
+    return { ok: true, skipped: true, playwrightCacheDir: cacheDir };
+  }
+  if (hasBakedBrowser(revs)) {
+    return { ok: true, skipped: true, playwrightCacheDir: null };
+  }
+  const res = runGateContainer(worktreeRoot, outDir, "npx --no-install playwright install chromium", "pw", ticketId, {
+    ...extra, external: true, playwrightCacheDir: cacheDir,
+  });
+  return { ...res, skipped: false, playwrightCacheDir: cacheDir };
+}
+export function ensureTargetDeps(repoRoot, worktreeRoot, outDir, ticketId, extra = {}) {
+  if (!isExternalTarget(repoRoot)) return { ok: true, skipped: true };
+  if (!fs.existsSync(path.join(worktreeRoot, "package-lock.json"))) return { ok: true, skipped: true };
+  if (fs.existsSync(path.join(worktreeRoot, "node_modules", ".bin"))) return { ok: true, skipped: true };
+  return runGateContainer(worktreeRoot, outDir, "npm ci --no-audit --no-fund", "deps", ticketId, { ...extra, external: true });
+}
+
+export function runGateContainer(worktreeRoot, outDir, cmd, idx, ticketId, extra = {}) {
+  const external = Boolean(extra.external);
   const name = ("sf-ngate-" + idx + "-" + ticketId.replace(/[^a-zA-Z0-9_.-]/g, "-") + "-" + process.pid).slice(0, 56);
+  const cacheDir = npmCacheDir();
   const mounts = [
     "-v", worktreeRoot + ":/work:Z",
     "-v", FACTORY_DIR + ":/sf-factory:ro,Z",
     "-v", outDir + ":/sf-evidence:Z",
+    "-v", cacheDir + ":/sf-npm-cache:Z",
   ];
-  const nmPath = path.join(FACTORY_DIR, "node_modules");
-  if (!fs.existsSync(path.join(worktreeRoot, "node_modules", ".bin")) && fs.existsSync(nmPath)) {
-    fs.mkdirSync(path.join(worktreeRoot, "node_modules"), { recursive: true });
-    mounts.push("-v", nmPath + ":/work/node_modules:ro,Z");
+  const envFlags = [
+    "-e", "SF_FACTORY_DIR=/sf-factory",
+    "-e", "npm_config_cache=/sf-npm-cache",
+  ];
+  if (extra.playwrightCacheDir) {
+    mounts.push("-v", extra.playwrightCacheDir + ":/ms-playwright-cache:Z");
+    envFlags.push("-e", "PLAYWRIGHT_BROWSERS_PATH=/ms-playwright-cache");
   }
+  if (!external) {
+    envFlags.push("-e", "NODE_PATH=/sf-factory/node_modules");
+    const nmPath = path.join(FACTORY_DIR, "node_modules");
+    if (!fs.existsSync(path.join(worktreeRoot, "node_modules", ".bin")) && fs.existsSync(nmPath)) {
+      fs.mkdirSync(path.join(worktreeRoot, "node_modules"), { recursive: true });
+      mounts.push("-v", nmPath + ":/work/node_modules:ro,Z");
+    }
+  }
+  const timeoutMs = resolveGateTimeoutMs(extra.timeoutMs);
   const r = spawnSync("podman", [
     "run", "--rm", "--name", name, "--network", "sf",
     "--userns", "keep-id", "--user", "1000:1000",
-    "-e", "SF_FACTORY_DIR=/sf-factory", "-e", "NODE_PATH=/sf-factory/node_modules",
+    "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g",
+    ...envFlags,
     ...mounts,
     "-w", "/work",
     "localhost/sf-factory:local",
     "sh", "-c", cmd,
-  ], { encoding: "utf8", timeout: 240000, maxBuffer: 10 * 1024 * 1024 });
+  ], { encoding: "utf8", timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 });
+  const timedOut = Boolean(r.error && r.error.code === "ETIMEDOUT");
+  if (timedOut) {
+    spawnSync("podman", ["rm", "-f", name], { encoding: "utf8", timeout: 15000 });
+  }
+  const rawOut = redactSecrets(((r.stdout || "") + "\n" + (r.stderr || "")).trim());
   return {
     cmd,
-    ok: r.status === 0,
-    code: r.status ?? 1,
-    output: redactSecrets(((r.stdout || "") + "\n" + (r.stderr || "")).trim()),
+    ok: !timedOut && r.status === 0,
+    code: timedOut ? 124 : (r.status ?? 1),
+    timedOut,
+    output: timedOut ? ("GATE TIMED OUT after " + timeoutMs + "ms" + (rawOut ? "\n" + rawOut : "")) : rawOut,
   };
 }
 
@@ -138,14 +235,51 @@ export async function runGates(opts) {
     lastFailure = msg;
   }
 
-  const cmds = opts.verify && opts.verify.length > 0 ? opts.verify : [
+  let envVerify = null;
+  if ((!opts.verify || opts.verify.length === 0) && process.env.SF_VERIFY_CMDS) {
+    try {
+      const parsed = JSON.parse(process.env.SF_VERIFY_CMDS);
+      if (Array.isArray(parsed) && parsed.length > 0) envVerify = parsed.map(String);
+    } catch {}
+  }
+  const cmds = (opts.verify && opts.verify.length > 0) ? opts.verify : (envVerify || [
     "sh layers/4-codebase/check.sh",
     "sh layers/5-cleanup/check.sh",
     "node layers/6-proof/control.mjs --out /sf-evidence/layer2-gate",
-  ];
+  ]);
+
+  const external = isExternalTarget(repoRoot);
+  const gateTimeoutMs = resolveGateTimeoutMs(opts.gateTimeoutMs);
+  if (allPass && external) {
+    const depRes = ensureTargetDeps(repoRoot, worktreeRoot, outRoot, opts.ticket, { timeoutMs: gateTimeoutMs });
+    if (!depRes.skipped) {
+      gateResults.push(depRes);
+      console.log("GATE [" + (depRes.ok ? "PASS" : "FAIL") + "] target-npm-ci");
+      if (!depRes.ok) {
+        allPass = false;
+        lastFailure = "target-npm-ci (exit " + depRes.code + "):\n" + depRes.output.slice(0, 1200);
+        console.log(depRes.output.slice(0, 800));
+      }
+    }
+  }
+
+  let pwCache = null;
+  if (allPass && external) {
+    const pwRes = ensureTargetBrowsers(repoRoot, worktreeRoot, outRoot, opts.ticket, { timeoutMs: gateTimeoutMs });
+    pwCache = pwRes.playwrightCacheDir || null;
+    if (!pwRes.skipped) {
+      gateResults.push(pwRes);
+      console.log("GATE [" + (pwRes.ok ? "PASS" : "FAIL") + "] target-playwright-install");
+      if (!pwRes.ok) {
+        allPass = false;
+        lastFailure = "target-playwright-install (exit " + pwRes.code + "):\n" + pwRes.output.slice(0, 1200);
+        console.log(pwRes.output.slice(0, 800));
+      }
+    }
+  }
 
   for (let i = 0; allPass && i < cmds.length; i++) {
-    const res = runGateContainer(worktreeRoot, outRoot, cmds[i], i, opts.ticket);
+    const res = runGateContainer(worktreeRoot, outRoot, cmds[i], i, opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs: gateTimeoutMs });
     gateResults.push(res);
     console.log("GATE [" + (res.ok ? "PASS" : "FAIL") + "] " + res.cmd);
     if (!res.ok) {
@@ -157,41 +291,74 @@ export async function runGates(opts) {
   }
 
   if (allPass && (opts.review || opts.reviewFile)) {
-    let rev;
-    if (opts.reviewFile) {
-      rev = await runBlindReview({
-        ticket: { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] },
-        diffText,
-        workerCopy: worktreeRoot,
-        ticketOutDir: ticketOut,
-        round: 1,
-        reviewFile: opts.reviewFile,
-        redactSecrets,
-      });
-    } else {
-      const cli = opts.reviewCli || "claude";
-      const model = opts.reviewModel || REVIEW_LEAD_MODELS[cli] || REVIEW_LEAD_MODELS.claude;
-      const rr = dispatchBlindReview({
-        worktree: worktreeRoot,
-        prompt: buildBlindReviewPrompt({ id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText),
-        cli, model, ledger: opts.ledger, name: opts.ticket + "-review",
-      });
-      const raw = redactSecrets((rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : ""));
-      fs.writeFileSync(path.join(ticketOut, "review-round-1.txt"), raw);
-      const parsed = rr.status === 0 ? parseReviewVerdict(raw) : { verdict: "FAIL", findings: ["reviewer dispatch failed (exit " + rr.status + "): " + raw.slice(0, 300)] };
-      rev = { ok: parsed.verdict === "PASS", ...parsed };
+    const passes = parseReviewPasses(opts.reviewPasses || process.env.SF_REVIEW_PASSES);
+    const reviewFiles = opts.reviewFile ? String(opts.reviewFile).split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const failFindings = [];
+    for (let pi = 0; pi < passes.length; pi++) {
+      const pass = passes[pi];
+      let rev;
+      if (reviewFiles.length > 0) {
+        let fileForPass = reviewFiles[Math.min(pi, reviewFiles.length - 1)];
+        const resolved = path.resolve(fileForPass);
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+          fileForPass = path.join(resolved, pass + ".txt");
+        }
+        rev = await runBlindReview({
+          ticket: { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] },
+          diffText,
+          workerCopy: worktreeRoot,
+          ticketOutDir: ticketOut,
+          round: pi + 1,
+          reviewFile: fileForPass,
+          redactSecrets,
+        });
+        fs.writeFileSync(path.join(ticketOut, "review-pass-" + pass + ".txt"), rev.raw || "");
+      } else {
+        let extra = {};
+        if (pass === "adversary") {
+          const advCmd = cmds.join(" && ");
+          const advRun = runGateContainer(worktreeRoot, outRoot, advCmd, "adv", opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs: gateTimeoutMs });
+          extra = { verifyCode: advRun.code, verifyOutput: advRun.output };
+        }
+        const cli = opts.reviewCli || "claude";
+        const model = opts.reviewModel || REVIEW_LEAD_MODELS[cli] || REVIEW_LEAD_MODELS.claude;
+        const prompt = pass === "default"
+          ? buildBlindReviewPrompt({ id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText)
+          : buildReviewPassPrompt(pass, { id: opts.ticket, outcome: "Verify worktree diff", constraints: [] }, diffText, extra);
+        const rr = dispatchBlindReview({
+          worktree: worktreeRoot,
+          prompt,
+          cli, model, ledger: opts.ledger, name: opts.ticket + "-review-" + pass,
+        });
+        const raw = redactSecrets((rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : ""));
+        fs.writeFileSync(path.join(ticketOut, "review-pass-" + pass + ".txt"), raw);
+        if (pi === 0) fs.writeFileSync(path.join(ticketOut, "review-round-1.txt"), raw);
+        const parsed = rr.status === 0 ? parseReviewVerdict(raw) : { verdict: "FAIL", findings: ["reviewer dispatch failed (exit " + rr.status + "): " + raw.slice(0, 300)] };
+        rev = { ok: parsed.verdict === "PASS", ...parsed };
+      }
+      if (passes.length > 1) {
+        console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review (" + pass + "): " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
+      }
+      if (!rev.ok) {
+        failFindings.push("[" + pass + "] " + rev.findings.join(" | "));
+      }
     }
-    gateResults.push({ cmd: "blind-review", ok: rev.ok, code: rev.ok ? 0 : 1, output: rev.ok ? "PASS" : rev.findings.join(" | ") });
-    console.log("GATE [" + (rev.ok ? "PASS" : "FAIL") + "] blind-review: " + (rev.ok ? "PASS" : rev.findings.join(" | ")));
-    if (!rev.ok) {
+    const reviewOk = failFindings.length === 0;
+    gateResults.push({ cmd: "blind-review", ok: reviewOk, code: reviewOk ? 0 : 1, output: reviewOk ? "PASS (" + passes.join(",") + ")" : failFindings.join(" | ") });
+    console.log("GATE [" + (reviewOk ? "PASS" : "FAIL") + "] blind-review: " + (reviewOk ? "PASS" : failFindings.join(" | ")));
+    if (!reviewOk) {
       allPass = false;
-      lastFailure = "blind-review FAIL: " + rev.findings.join("; ");
+      lastFailure = "blind-review FAIL: " + failFindings.join("; ");
     }
   }
 
   if (allPass && opts.acceptanceChecklist) {
     const items = parseChecklist(fs.readFileSync(path.resolve(opts.acceptanceChecklist), "utf8"));
-    const acc = checkAcceptance(worktreeRoot, items);
+    let accIdx = 0;
+    const acc = checkAcceptance(worktreeRoot, items, {
+      timeoutMs: gateTimeoutMs,
+      runCommand: (cmd, timeoutMs) => runGateContainer(worktreeRoot, outRoot, cmd, "acc" + (++accIdx), opts.ticket, { external, playwrightCacheDir: pwCache, timeoutMs }),
+    });
     const accItems = Array.isArray(acc) ? acc : [];
     const accMissing = accItems.filter((r) => !r.ok);
     const ok = accMissing.length === 0;

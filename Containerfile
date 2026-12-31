@@ -14,6 +14,9 @@ RUN node -e 'const fs=require("node:fs"); (async()=>{ const r=await fetch("https
 
 # Non-root. compose runs with userns keep-id, so uid 1000 here is the host user
 # and can write the mounted repo, while the host home stays invisible.
+# Upgrade npm to v12 so npm ci installs optional platform bindings (e.g. rolldown) cleanly.
+RUN npm install -g npm@12 && rm -rf /root/.npm
+
 USER node
 WORKDIR /work
 ENV npm_config_cache=/tmp/npm-cache

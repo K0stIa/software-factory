@@ -5,6 +5,62 @@ import path from "node:path";
  * Build a blind diff review prompt.
  * Sees ONLY the ticket contract and the unified git diff -- never worker logs or reasoning.
  */
+export const REVIEW_PASS_PRESETS = {
+  handoff: ["bugs-privacy", "structure", "comments", "adversary"],
+  "4-pass": ["bugs-privacy", "structure", "comments", "adversary"],
+};
+
+export const REVIEW_PASS_LENSES = {
+  default: "Block ONLY on reproducible bugs, weakened/skipped tests, security holes, or violated constraints.",
+  "bugs-privacy": "Focus on reproducible bugs, privacy leaks, PII or secret exposure, consent/data-handling violations, and weakened or skipped tests.",
+  structure: "Focus on code structure, modularity, domain boundaries, dead code, and unnecessary complexity or abstractions.",
+  comments: "Focus on misleading, stale, redundant, or missing invariant comments.",
+  adversary: "Act as an adversary trying to break this change. Use the real verification run output below and report ONLY reproducible failures or regressions proved by the run or diff.",
+};
+
+export function parseReviewPasses(raw) {
+  if (!raw) return ["default"];
+  const list = Array.isArray(raw) ? raw : String(raw).split(",");
+  const out = [];
+  for (const entry of list) {
+    const token = String(entry || "").trim().toLowerCase();
+    if (!token) continue;
+    if (REVIEW_PASS_PRESETS[token]) {
+      for (const p of REVIEW_PASS_PRESETS[token]) if (!out.includes(p)) out.push(p);
+    } else if (REVIEW_PASS_LENSES[token]) {
+      if (!out.includes(token)) out.push(token);
+    } else {
+      throw new Error("Unknown review pass: " + token + " (expected: " + Object.keys(REVIEW_PASS_LENSES).join(", ") + ", or preset: handoff)");
+    }
+  }
+  return out.length > 0 ? out : ["default"];
+}
+
+export function buildReviewPassPrompt(passName, ticket, diffText, extra = {}) {
+  const lens = REVIEW_PASS_LENSES[passName] || REVIEW_PASS_LENSES.default;
+  const maxDiffChars = 24000;
+  const clipped = String(diffText || "").slice(0, maxDiffChars);
+  const truncNote = String(diffText || "").length > maxDiffChars ? "\n...[diff truncated]..." : "";
+  const parts = [
+    "You are a blind code reviewer (pass: " + passName + "). You did NOT write this code and you have NO worker logs.",
+    "Review ONLY the ticket contract and the unified diff below.",
+    lens,
+    "Reply with EXACTLY one of:",
+    "1) PASS  (on line 1, nothing else)",
+    "2) FAIL  (on line 1, followed by at most 5 concise bullet points naming file and reproducible finding)",
+    "",
+    "Ticket ID: " + ticket.id,
+    "Outcome: " + ticket.outcome,
+    "Constraints: " + (ticket.constraints || []).join("; "),
+    "",
+    "Unified Diff:",
+    clipped + truncNote,
+  ];
+  if (passName === "adversary" && extra.verifyOutput) {
+    parts.push("", "Verification run output (exit " + (extra.verifyCode ?? 0) + "):", String(extra.verifyOutput).slice(0, 8000));
+  }
+  return parts.join("\n");
+}
 export function buildBlindReviewPrompt(ticket, diffText) {
   const maxDiffChars = 24000;
   const clipped = String(diffText || "").slice(0, maxDiffChars);

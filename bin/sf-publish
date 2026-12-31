@@ -1,0 +1,132 @@
+#!/usr/bin/env node
+// Host-side publisher for Software Factory ticket branches.
+// Pushes a verified ticket branch (never force, never main/master/base) and opens
+// a GitHub pull request via gh. NEVER merges.
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+const FORBIDDEN_FORCE = new Set(["--force", "-f", "--force-with-lease", "--force-if-includes"]);
+const FORBIDDEN_MERGE = new Set(["--merge", "merge", "--auto", "--squash", "--rebase"]);
+const BT = String.fromCharCode(96);
+const FENCE = BT + BT + BT;
+
+function fail(msg, code = 2) {
+  console.error("SF-PUBLISH REFUSED: " + msg);
+  process.exit(code);
+}
+
+function parseArgs(argv) {
+  const opts = {
+    repo: process.cwd(),
+    branch: null,
+    base: null,
+    title: null,
+    remote: "origin",
+    verifyTable: null,
+    bodyFile: null,
+    dryRun: false,
+  };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (FORBIDDEN_FORCE.has(a) || a.startsWith("--force")) {
+      fail("force-push flag is forbidden (" + a + ")");
+    }
+    if (FORBIDDEN_MERGE.has(a)) {
+      fail("sf-publish never merges (" + a + ")");
+    }
+    if (a === "--repo") opts.repo = argv[++i];
+    else if (a === "--branch") opts.branch = argv[++i];
+    else if (a === "--base") opts.base = argv[++i];
+    else if (a === "--title") opts.title = argv[++i];
+    else if (a === "--remote") opts.remote = argv[++i];
+    else if (a === "--verify-table" || a === "--verify-log") opts.verifyTable = argv[++i];
+    else if (a === "--body-file") opts.bodyFile = argv[++i];
+    else if (a === "--dry-run") opts.dryRun = true;
+    else if (a === "--help" || a === "-h") {
+      console.log("usage: sf-publish --repo <dir> --branch <ticket-branch> --base <base-branch> --title <title> [--verify-table <file>] [--body-file <file>] [--remote origin] [--dry-run]");
+      process.exit(0);
+    } else {
+      fail("unknown argument: " + a);
+    }
+  }
+  return opts;
+}
+
+function git(repo, args) {
+  return spawnSync("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+}
+
+function main() {
+  const opts = parseArgs(process.argv);
+  if (!opts.branch) fail("--branch is required");
+  if (!opts.base) fail("--base is required");
+  if (!opts.title) fail("--title is required");
+
+  const branch = opts.branch.trim();
+  const base = opts.base.trim();
+  if (!branch || !base) fail("--branch and --base must be non-empty");
+  if (branch === "main" || branch === "master") {
+    fail("refusing to push protected branch directly: " + branch);
+  }
+  if (branch === base) {
+    fail("refusing to push base branch directly: " + branch);
+  }
+
+  const repo = path.resolve(opts.repo);
+  if (git(repo, ["rev-parse", "--git-dir"]).status !== 0) {
+    fail("not a git repository: " + repo);
+  }
+  if (git(repo, ["rev-parse", "--verify", "refs/heads/" + branch]).status !== 0) {
+    fail("local branch does not exist: " + branch);
+  }
+  const baseRef = git(repo, ["rev-parse", "--verify", "refs/heads/" + base]).status === 0
+    ? base
+    : (git(repo, ["rev-parse", "--verify", "refs/remotes/" + opts.remote + "/" + base]).status === 0 ? opts.remote + "/" + base : null);
+  if (!baseRef) {
+    fail("base branch not found locally or on " + opts.remote + ": " + base);
+  }
+  const countRes = git(repo, ["rev-list", "--count", baseRef + ".." + branch]);
+  const ahead = Number((countRes.stdout || "").trim());
+  if (!Number.isFinite(ahead) || ahead <= 0) {
+    fail("no commits on " + branch + " ahead of " + baseRef);
+  }
+
+  const parts = [];
+  if (opts.bodyFile) {
+    parts.push(fs.readFileSync(path.resolve(opts.bodyFile), "utf8").trim());
+  } else {
+    parts.push("## Summary\n\nVerified ticket branch " + BT + branch + BT + " (" + ahead + " commit(s) ahead of " + BT + base + BT + ").");
+  }
+  if (opts.verifyTable) {
+    const tbl = fs.readFileSync(path.resolve(opts.verifyTable), "utf8").trim();
+    parts.push("## Verification\n\n" + FENCE + "\n" + tbl + "\n" + FENCE);
+  }
+  parts.push("_Opened by " + BT + "sf-publish" + BT + ". Never auto-merged; merge requires explicit owner approval._");
+  const body = parts.join("\n\n") + "\n";
+
+  const pushArgs = ["push", "-u", opts.remote, branch];
+  const prArgs = ["pr", "create", "--base", base, "--head", branch, "--title", opts.title, "--body", body];
+
+  if (opts.dryRun) {
+    console.log("DRY-RUN PUSH: git -C " + repo + " " + pushArgs.join(" "));
+    console.log("DRY-RUN PR: gh pr create --base " + base + " --head " + branch + " --title " + JSON.stringify(opts.title));
+    console.log("DRY-RUN AHEAD: " + ahead + " commit(s) (" + baseRef + ".." + branch + ")");
+    console.log("DRY-RUN BODY:\n" + body);
+    process.exit(0);
+  }
+
+  const pr = git(repo, pushArgs);
+  if (pr.status !== 0) {
+    fail("git push failed: " + ((pr.stderr || pr.stdout || "").trim()), 1);
+  }
+  console.log("PUSHED: " + opts.remote + "/" + branch);
+
+  const gh = spawnSync("gh", prArgs, { cwd: repo, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+  if (gh.status !== 0) {
+    fail("gh pr create failed: " + ((gh.stderr || gh.stdout || "").trim()), 1);
+  }
+  console.log("PR OPENED: " + (gh.stdout || "").trim());
+}
+
+main();

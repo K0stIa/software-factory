@@ -13,7 +13,7 @@ import { parseChecklist, checkAcceptance } from "./acceptance.mjs";
 import { parsePlan, validatePlan } from "./plan.mjs";
 import { parseStopDeadline, isPastDeadline, parkTicket, sanitizeBranchName, countDiffStats } from "./caps.mjs";
 import { buildDigest } from "./digest.mjs";
-import { runGates } from "./noodle-gate.mjs";
+import { runGates, runGateContainer, ensureTargetDeps, ensureTargetBrowsers, resolveGateTimeoutMs } from "./noodle-gate.mjs";
 import { buildBlindReviewPrompt, parseReviewVerdict } from "./review.mjs";
 
 const FACTORY_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
@@ -32,6 +32,22 @@ function goBinary() {
   return "go";
 }
 
+function resolveMergeTargetBranch(repoRoot, explicit) {
+  if (explicit) return explicit;
+  const cur = spawnSync("git", ["-C", repoRoot, "branch", "--show-current"], { encoding: "utf8" });
+  const name = (cur.stdout || "").trim();
+  return name || null;
+}
+
+function buildMergeGateEnv(ticket, opts) {
+  const env = { ...process.env };
+  const gto = ticket.gateTimeoutMs || opts.gateTimeoutMs;
+  if (Number.isFinite(gto) && gto > 0) env.SF_GATE_TIMEOUT_MS = String(Math.floor(gto));
+  if (Array.isArray(ticket.verify) && ticket.verify.length > 0) {
+    env.SF_VERIFY_CMDS = JSON.stringify(ticket.verify);
+  }
+  return env;
+}
 function ensureNoodleBinary() {
   if (fs.existsSync(NOODLE_BIN)) return NOODLE_BIN;
   fs.mkdirSync(path.dirname(NOODLE_BIN), { recursive: true });
@@ -63,6 +79,7 @@ function parseArgs(argv) {
     maxMinutes: null,
     review: false,
     reviewFile: null,
+    reviewPasses: process.env.SF_REVIEW_PASSES || null,
     acceptance: false,
     acceptanceChecklist: null,
     acceptanceRounds: 2,
@@ -84,6 +101,8 @@ function parseArgs(argv) {
     provider: process.env.SF_PROVIDER || null,
     concurrency: 1,
     concurrencyExplicit: false,
+    gateTimeoutMs: process.env.SF_GATE_TIMEOUT_MS ? Number(process.env.SF_GATE_TIMEOUT_MS) : null,
+    workerTimeoutMs: process.env.SF_WORKER_TIMEOUT_MS ? Number(process.env.SF_WORKER_TIMEOUT_MS) : null,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -99,12 +118,15 @@ function parseArgs(argv) {
     else if (a === "--max-minutes") opts.maxMinutes = Number(argv[++i]);
     else if (a === "--review") opts.review = true;
     else if (a === "--review-file") { opts.reviewFile = argv[++i]; opts.review = true; }
+    else if (a === "--review-passes") { opts.reviewPasses = argv[++i]; opts.review = true; }
     else if (a === "--acceptance") opts.acceptance = true;
     else if (a === "--acceptance-checklist") opts.acceptanceChecklist = argv[++i];
     else if (a === "--acceptance-rounds") opts.acceptanceRounds = Number(argv[++i]) || 0;
     else if (a === "--plan") opts.plan = true;
     else if (a === "--plan-file") opts.planFile = argv[++i];
     else if (a === "--target-branch") opts.targetBranch = argv[++i];
+    else if (a === "--gate-timeout-ms") opts.gateTimeoutMs = Number(argv[++i]);
+    else if (a === "--worker-timeout-ms") opts.workerTimeoutMs = Number(argv[++i]);
     else if (a === "--plan-rounds") opts.planRounds = Math.max(0, Number(argv[++i]) || 0);
     else if (a === "--plan-dir") opts.planDir = argv[++i];
     else if (a === "--resume") opts.resume = true;
@@ -293,7 +315,9 @@ async function runOneTicket(ticket, opts) {
   try {
     if (isLive && fs.existsSync(path.join(repoRoot, ".git"))) {
       wtName = "sf-" + ticket.id.replace(/[^a-zA-Z0-9_-]/g, "-") + "-" + process.pid;
-      const cr = spawnSync(noodleBin, ["worktree", "create", wtName], { cwd: repoRoot, encoding: "utf8" });
+      const createArgs = ["worktree", "create", wtName];
+      if (opts.targetBranch) createArgs.push("--from", opts.targetBranch);
+      const cr = spawnSync(noodleBin, createArgs, { cwd: repoRoot, encoding: "utf8" });
       if (cr.status !== 0) {
         throw new Error("noodle worktree create failed: " + (cr.stderr || cr.stdout));
       }
@@ -360,7 +384,7 @@ async function runOneTicket(ticket, opts) {
         budgetUsd: ticket.budgetUsd,
         name: ticket.id,
         ledger: opts.ledger,
-        timeoutMs: ticket.timeoutMs || 240000,
+        timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000,
       });
       fs.writeFileSync(path.join(outRoot, ticket.id + "-worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
       if (ar.status !== 0) {
@@ -384,8 +408,10 @@ async function runOneTicket(ticket, opts) {
       maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
       review: opts.review,
       reviewFile: opts.reviewFile,
+      reviewPasses: ticket.reviewPasses || opts.reviewPasses || null,
       reviewCli: opts.reviewCli || "claude",
       reviewModel: opts.reviewModel || null,
+      gateTimeoutMs: ticket.gateTimeoutMs || opts.gateTimeoutMs,
       ledger: opts.ledger,
       verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
     });
@@ -417,9 +443,10 @@ async function runOneTicket(ticket, opts) {
     } else
     // 5. Merge verified worktree via bin/noodle worktree merge (into target branch if specified)
     if (isLive && wtName) {
+      const mergeTarget = resolveMergeTargetBranch(repoRoot, opts.targetBranch);
       const mergeArgs = ["worktree", "merge", wtName];
-      if (opts.targetBranch) mergeArgs.push("--into", opts.targetBranch);
-      const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8" });
+      if (mergeTarget) mergeArgs.push("--into", mergeTarget);
+      const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8", env: buildMergeGateEnv(ticket, opts) });
       if (mr.status !== 0) {
         throw new Error("noodle worktree merge failed: " + (mr.stderr || mr.stdout));
       }
@@ -574,7 +601,9 @@ async function runForkedTicket(ticket, opts, count) {
       fs.mkdirSync(f.outDir, { recursive: true });
       if (useGit) {
         f.wtName = ("sf-" + ticket.id + "-" + g.id + "-" + process.pid).replace(/[^a-zA-Z0-9_-]/g, "-");
-        const cr = spawnSync(noodleBin, ["worktree", "create", f.wtName], { cwd: repoRoot, encoding: "utf8" });
+        const createArgs = ["worktree", "create", f.wtName];
+        if (opts.targetBranch) createArgs.push("--from", opts.targetBranch);
+        const cr = spawnSync(noodleBin, createArgs, { cwd: repoRoot, encoding: "utf8" });
         if (cr.status !== 0) throw new Error("noodle worktree create failed: " + (cr.stderr || cr.stdout));
         f.workDir = path.join(repoRoot, ".worktrees", f.wtName);
         console.log("NOODLE WORKTREE CREATED: " + f.wtName + " (" + f.workDir + ")");
@@ -606,7 +635,7 @@ async function runForkedTicket(ticket, opts, count) {
         const ar = await dispatchAgentAsync({
           role: "worker", cli: ticket.cli || "claude", model: ticket.model || "claude-haiku-5-5", workDir: f.workDir,
           prompt: promptParts.join("\n"), budgetUsd: ticket.budgetUsd, name: ticket.id + "-" + f.id, ledger: ledgerPath,
-          timeoutMs: ticket.timeoutMs || 240000, reservation: f.reservationId,
+          timeoutMs: ticket.timeoutMs || opts.workerTimeoutMs || 600000, reservation: f.reservationId,
         });
         fs.writeFileSync(path.join(f.outDir, "worker.log"), redactSecrets((ar.stdout || "") + "\n" + (ar.stderr || "")));
         f.exitCode = ar.status;
@@ -635,6 +664,7 @@ async function runForkedTicket(ticket, opts, count) {
           repo: repoRoot, worktree: f.workDir, ticket: ticket.id, outDir: f.outDir,
           maxDiffLines: Number.isFinite(ticket.maxDiffLines) ? ticket.maxDiffLines : opts.maxDiffLines,
           review: false, reviewFile: null,
+          gateTimeoutMs: ticket.gateTimeoutMs || opts.gateTimeoutMs,
           verify: (isLive || !fs.existsSync(path.join(repoRoot, "layers/4-codebase/check.sh"))) ? ticket.verify : null,
         });
         f.gateMs = Date.now() - t0;
@@ -714,9 +744,10 @@ async function runForkedTicket(ticket, opts, count) {
         }
         console.log("BRANCH COMMIT: " + branch + " @ " + (tip !== baseSha ? tip : "no-changes"));
       } else {
+        const mergeTarget = resolveMergeTargetBranch(repoRoot, opts.targetBranch);
         const mergeArgs = ["worktree", "merge", winner.wtName];
-        if (opts.targetBranch) mergeArgs.push("--into", opts.targetBranch);
-        const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8" });
+        if (mergeTarget) mergeArgs.push("--into", mergeTarget);
+        const mr = spawnSync(noodleBin, mergeArgs, { cwd: repoRoot, encoding: "utf8", env: buildMergeGateEnv(ticket, opts) });
         if (mr.status !== 0) throw new Error("noodle worktree merge failed: " + (mr.stderr || mr.stdout));
         console.log("NOODLE WORKTREE MERGED: " + winner.wtName + (opts.targetBranch ? " -> " + opts.targetBranch : ""));
         winner.wtName = null;
@@ -740,6 +771,29 @@ async function runForkedTicket(ticket, opts, count) {
   }
 }
 
+function queueStatePath(outDir) {
+  return path.join(path.resolve(outDir), "queue-state.json");
+}
+
+function loadCompletedTickets(outDir) {
+  const p = queueStatePath(outDir);
+  if (!fs.existsSync(p)) return [];
+  try {
+    const data = JSON.parse(fs.readFileSync(p, "utf8"));
+    return Array.isArray(data.completed) ? data.completed.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCompletedTickets(outDir, completed) {
+  const dir = path.resolve(outDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const p = queueStatePath(dir);
+  const tmp = p + ".tmp." + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify({ completed: Array.from(new Set(completed)), updatedAt: new Date().toISOString() }, null, 2) + "\n");
+  fs.renameSync(tmp, p);
+}
 async function runQueue(opts) {
   const queueDir = path.resolve(opts.queue);
   const files = fs.readdirSync(queueDir).filter((f) => f.endsWith(".json")).sort();
@@ -751,6 +805,12 @@ async function runQueue(opts) {
   const parked = new Set();
   const blockedSet = new Set();
   const order = [];
+  if (opts.resume) {
+    const validIds = new Set(tickets.map((t) => t.id));
+    const prev = loadCompletedTickets(opts.outDir).filter((id) => validIds.has(id));
+    for (const id of prev) { done.add(id); order.push(id); }
+    if (prev.length > 0) console.log("RESUME: skipping already-completed tickets: " + prev.join(","));
+  }
   const deadlineMs = parseStopDeadline({ stopAt: opts.stopAt, maxMinutes: opts.maxMinutes });
 
   while (done.size + failed.size + parked.size + blockedSet.size < tickets.length) {
@@ -778,7 +838,7 @@ async function runQueue(opts) {
     }
     const t = ready[0];
     const res = await runSingleTicket(t, opts);
-    if (res.status === "done") { done.add(t.id); order.push(t.id); }
+    if (res.status === "done") { done.add(t.id); order.push(t.id); saveCompletedTickets(opts.outDir, order); }
     else { failed.add(t.id); }
   }
 
@@ -996,9 +1056,23 @@ async function runPlanPhase(opts) {
 
 // ---- Spec acceptance follow-up rounds (restored from orchestrate.mjs) ----
 
-function runAcceptanceCheck(repo, checklistPath) {
+// Post-queue acceptance runs on the host, outside the gate. A "command" item gets the
+// same container as the gate: target npm ci, target Playwright cache, gate timeout.
+function runAcceptanceCheck(repo, checklistPath, opts) {
   const checklist = parseChecklist(fs.readFileSync(checklistPath, "utf8"));
-  const results = checkAcceptance(repo, checklist);
+  const external = path.resolve(repo) !== FACTORY_DIR;
+  const outDir = path.resolve(opts.outDir);
+  const gateTimeoutMs = resolveGateTimeoutMs(opts.gateTimeoutMs);
+  let playwrightCacheDir = null;
+  if (external && checklist.items.some((it) => it.kind === "command")) {
+    ensureTargetDeps(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs });
+    playwrightCacheDir = ensureTargetBrowsers(repo, repo, outDir, "acceptance", { timeoutMs: gateTimeoutMs }).playwrightCacheDir || null;
+  }
+  let accIdx = 0;
+  const results = checkAcceptance(repo, checklist, {
+    timeoutMs: gateTimeoutMs,
+    runCommand: (cmd, timeoutMs) => runGateContainer(repo, outDir, cmd, "acc" + (++accIdx), "acceptance", { external, playwrightCacheDir, timeoutMs }),
+  });
   for (const r of results) {
     console.log("  " + (r.ok ? "PASS " : "FAIL ") + r.id + " [" + r.kind + "]" + (r.ok ? "" : ": " + r.reason));
   }
@@ -1041,12 +1115,45 @@ function buildFollowupTicket(round, failed, checklistPath, queueTickets) {
   };
 }
 
+// With --branch-prefix the verified commits live on <prefix><id> and the base branch
+// stays untouched, so acceptance must read that ticket branch, not the base checkout.
+function acceptanceTarget(opts, repoRoot, queueTickets) {
+  const unchanged = { dir: repoRoot, label: null, cleanup() {} };
+  if (!opts.branchPrefix || !opts.apply || queueTickets.length !== 1) return unchanged;
+  const branch = sanitizeBranchName(opts.branchPrefix, queueTickets[0].id);
+  if (spawnSync("git", ["-C", repoRoot, "rev-parse", "--verify", "-q", "refs/heads/" + branch]).status !== 0) return unchanged;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-acceptance-"));
+  const add = spawnSync("git", ["-C", repoRoot, "worktree", "add", "--detach", dir, branch], { encoding: "utf8" });
+  if (add.status !== 0) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw new Error("acceptance: cannot check out " + branch + ": " + (add.stderr || add.stdout));
+  }
+  return {
+    dir,
+    label: branch,
+    cleanup() {
+      spawnSync("git", ["-C", repoRoot, "worktree", "remove", "--force", dir], { encoding: "utf8" });
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
 async function runAcceptancePhase(opts, queueTickets, queueCode) {
   const repoRoot = path.resolve(opts.repo);
+  const target = acceptanceTarget(opts, repoRoot, queueTickets);
+  try {
+    return await runAcceptanceOn(opts, queueTickets, queueCode, target.dir, target.label);
+  } finally {
+    target.cleanup();
+  }
+}
+
+async function runAcceptanceOn(opts, queueTickets, queueCode, repoRoot, branchLabel) {
   const outDir = path.resolve(opts.outDir);
   const checklistPath = await deriveChecklist(opts, repoRoot, outDir);
+  if (branchLabel) console.log("ACCEPTANCE REPO: ticket branch " + branchLabel);
   console.log("ACCEPTANCE CHECK (before follow-up):");
-  let acc = runAcceptanceCheck(repoRoot, checklistPath);
+  let acc = runAcceptanceCheck(repoRoot, checklistPath, opts);
   const followups = [];
   let round = 0;
   const canApply = opts.apply || opts.mode === "demo" || opts.mode === "run";
@@ -1060,7 +1167,7 @@ async function runAcceptancePhase(opts, queueTickets, queueCode) {
     followups.push({ id: ticket.id, status: res.status });
     if (res.status !== "done") break;
     console.log("ACCEPTANCE CHECK (after " + ticket.id + "):");
-    acc = runAcceptanceCheck(repoRoot, checklistPath);
+    acc = runAcceptanceCheck(repoRoot, checklistPath, opts);
   }
   const ok = queueCode === 0 && acc.failed.length === 0;
   const summary = {
