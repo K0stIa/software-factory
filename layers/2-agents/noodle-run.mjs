@@ -348,10 +348,48 @@ function runPlanFile(opts) {
   return 0;
 }
 
+function acquireOutLock(outDir) {
+  const dir = path.resolve(outDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = path.join(dir, ".orchestrate.lock");
+  for (let i = 0; i < 2; i++) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+      fs.closeSync(fd);
+      return () => { try { fs.rmSync(lockPath, { force: true }); } catch {} };
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      let alive = false;
+      try {
+        const rec = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+        if (rec && Number.isInteger(rec.pid)) {
+          try { process.kill(rec.pid, 0); alive = true; } catch {}
+        }
+      } catch {}
+      if (alive) {
+        throw new Error("Another orchestrator is already running for outDir: " + dir);
+      }
+      fs.rmSync(lockPath, { force: true });
+    }
+  }
+  throw new Error("Could not acquire orchestrator lock: " + lockPath);
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
+  const releaseLock = acquireOutLock(opts.outDir);
+  try {
+    await runMain(opts);
+  } finally {
+    releaseLock();
+  }
+}
+
+async function runMain(opts) {
   if (opts.planFile) {
-    process.exit(runPlanFile(opts));
+    process.exitCode = runPlanFile(opts);
+    return;
   }
   let code = 0;
   if (opts.queue) {
@@ -372,11 +410,12 @@ async function main() {
     if (accMissing.length > 0) {
       console.log("ACCEPTANCE: FAIL " + accMissing.length + "/" + accItems.length + " missing: " + accMissing.map((m) => m.id).join(", "));
       console.log("RUN STATUS: NOT DONE (spec acceptance or queue failed)");
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     console.log("ACCEPTANCE: PASS " + accItems.length + "/" + accItems.length);
   }
-  process.exit(code);
+  process.exitCode = code;
 }
 
 if (import.meta.url === "file://" + process.argv[1]) {

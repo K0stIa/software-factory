@@ -425,5 +425,26 @@ else
   echo "  SURVIVED mutant unknown-flag exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
 fi
 
+echo "--- Mutant: second orchestrator on the same out-dir is refused by the lock ---"
+lk="$tmp/lock"
+mkdir -p "$lk/out"
+sleep 300 &
+holder=$!
+printf '{"pid":%s,"ts":0}' "$holder" > "$lk/out/.orchestrate.lock"
+out=$(node layers/2-agents/noodle-run.mjs --mode check --out "$lk/out" 2>&1); code=$?
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+if [ "$code" -ne 0 ] && echo "$out" | grep -qF "Another orchestrator is already running"; then
+  echo "  CAUGHT mutant out-dir-lock exit=$code: $(echo "$out" | grep -F 'Another orchestrator' | head -n 1)"
+else
+  echo "  SURVIVED mutant out-dir-lock exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+printf '{"pid":%s,"ts":0}' "$holder" > "$lk/out/.orchestrate.lock"
+out=$(node layers/2-agents/noodle-run.mjs --mode check --out "$lk/out" 2>&1); code=$?
+if [ "$code" -eq 0 ] && [ ! -f "$lk/out/.orchestrate.lock" ]; then
+  echo "  PASS stale lock of a dead pid is reclaimed and released at exit"
+else
+  echo "  FAIL stale lock handling exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
+fi
+
 [ "$fail" -eq 0 ] && echo "prove-2: ALL MUTANTS CAUGHT" || { echo "prove-2: FAIL"; exit 1; }
 
