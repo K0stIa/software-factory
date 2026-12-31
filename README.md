@@ -39,6 +39,9 @@ flowchart TD
 ## Run
 
 ```sh
+npm run verify:clean [-- <ref>]  # THE verify command: clean clone of <ref> (default HEAD) on a named branch,
+                  # shared lock /tmp/sf-verify.lock, sync-auth, make up, npm ci, make check,
+                  # make prove-1..7, gitleaks, make down; one PASS/FAIL line per step, full logs in .verify/
 make up           # build localhost/sf-factory:local and start sf-factory on network sf
 podman compose -f compose.yaml exec -T factory npm ci   # install npm deps into the mounted repo (required on a fresh clone before make check)
 make image-agent  # build localhost/sf-agent:local (claude, codex, grok + pstack skills)
