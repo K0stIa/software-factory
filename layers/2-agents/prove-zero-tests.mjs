@@ -32,9 +32,14 @@ try {
   assert.equal(reportsZeroTests("      Tests  129 passed (129)"), false);
   assert.equal(reportsZeroTests("Tests: 0 failed, 12 passed"), false);
   assert.equal(reportsZeroTests("\u001b[31m0 passing\u001b[0m"), true);
-  assert.equal(reportsZeroTests("ok  \tpkg\t[no test files]"), true);
+  assert.equal(reportsZeroTests("?   \tpkg\t[no test files]"), true);
   assert.equal(reportsZeroTests("running 0 tests"), true);
   assert.equal(reportsZeroTests("12 passing"), false);
+  assert.equal(reportsZeroTests("?   \tx/cmd\t[no test files]\nok  \tx/core\t0.012s\n"), false);
+  assert.equal(reportsZeroTests("running 12 tests\ntest result: ok. 12 passed; 0 failed\n\nDoc-tests app\nrunning 0 tests\n"), false);
+  assert.equal(reportsZeroTests("?   \tx/cmd\t[no test files]\n"), true);
+  assert.equal(reportsZeroTests("running 0 tests\n"), true);
+  assert.equal(reportsZeroTests("Tests  129 passed (129)\nNo stories changed, so no tests ran.\n"), true);
 
   const r1 = gate(GATE, repo, "sb", storybookSkip);
   assert.notEqual(r1.code, 0, "storybook zero-test output must fail the gate: " + r1.text);
@@ -58,6 +63,20 @@ try {
   const rm = gate(path.join(mutDir, "noodle-gate.mjs"), repo, "mut", storybookSkip);
   assert.equal(rm.code, 0, "mutant without the zero-test check must let the skipped run pass: " + rm.text);
   console.log("  CAUGHT mutant zero-tests-pass: without the check, 'No stories changed, so no tests ran.' exits 0 and the gate passes");
+
+  const mixed = "?   \tx/cmd\t[no test files]\nok  \tx/core\t0.012s\n";
+  const mutMixedDir = path.join(tmp, "mut-mixed");
+  fs.mkdirSync(mutMixedDir, { recursive: true });
+  for (const name of fs.readdirSync(SELF_DIR)) {
+    if (name.endsWith(".mjs") || name.endsWith(".json")) fs.copyFileSync(path.join(SELF_DIR, name), path.join(mutMixedDir, name));
+  }
+  const mixedSrc = fs.readFileSync(path.join(mutMixedDir, "noodle-gate.mjs"), "utf8");
+  const mixedMut = mixedSrc.replace("return !reportsPositiveTests(text);", "return true;");
+  assert.notEqual(mixedMut, mixedSrc, "mixed mutant replacement must apply");
+  fs.writeFileSync(path.join(mutMixedDir, "noodle-gate.mjs"), mixedMut);
+  const mixedMod = await import(path.join(mutMixedDir, "noodle-gate.mjs"));
+  assert.equal(mixedMod.reportsZeroTests(mixed), true, "mutant without the positive-test check must treat a mixed go run as zero tests");
+  console.log("  CAUGHT mutant mixed-zero-tests: without the positive-test check, a passing go run that also prints [no test files] is treated as zero tests");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

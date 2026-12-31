@@ -103,7 +103,7 @@ export function readReservations(filePath = DEFAULT_LEDGER) {
 }
 
 export function summarizeLedger(filePath = DEFAULT_LEDGER, budgetUsdOverride = null) {
-  const rows = readLedger(filePath);
+  const rows = readLedger(filePath).filter((r) => r.kind !== "run-start");
   const reservations = readReservations(filePath);
   let committedMicro = 0;
   let totalTokens = 0;
@@ -328,10 +328,22 @@ if (import.meta.url === "file://" + process.argv[1]) {
   if ((doCheck || doReserve) && !res.ok) process.exit(2);
 }
 
+export function markLedgerRun(filePath, resume = false) {
+  if (resume) return;
+  const full = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  withLedgerLock(full, () => { fs.appendFileSync(full, JSON.stringify({ kind: "run-start", ts: new Date().toISOString() }) + "\n"); });
+}
+
 export function spendForTicket(filePath, ticketId) {
   const id = String(ticketId || "");
+  const rows = readLedger(filePath);
+  let start = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i] && rows[i].kind === "run-start") start = i + 1;
+  }
   let sum = 0;
-  for (const r of readLedger(filePath)) {
+  for (const r of rows.slice(start)) {
     const t = String(r.ticket || "");
     const forkSuffix = t.startsWith(id + "-") ? t.slice(id.length + 1) : "";
     if (t === id || t === id + "-lead" || t === "replan-" + id || t.startsWith(id + "-review-") || forkSuffix.startsWith("fork-")) {
