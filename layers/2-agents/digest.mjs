@@ -50,6 +50,7 @@ export function buildDigest({ outDir, ledgerPath = null, maxLines = 25 }) {
       removed: stats.removed || 0,
       totalLines: stats.total || 0,
       cents: costs.byTicket[id] || 0,
+      ...(r.forks && r.forks.winner ? { winner: r.forks.winner, forks: r.forks.forks.length } : {}),
     };
   }).sort((a, b) => b.totalLines - a.totalLines);
 
@@ -88,7 +89,7 @@ export function buildDigest({ outDir, ledgerPath = null, maxLines = 25 }) {
   } else {
     for (const it of readyItems) {
       const ref = it.branch ? " [" + it.branch + "]" : (it.commitSha ? " @" + it.commitSha : "");
-      lines.push("- " + it.id + ref + ": +" + it.added + "/-" + it.removed + " (" + it.cents + "c)");
+      lines.push("- " + it.id + ref + ": +" + it.added + "/-" + it.removed + " (" + it.cents + "c)" + (it.winner ? "; winner " + it.winner + " of " + it.forks : ""));
     }
   }
 

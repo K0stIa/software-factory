@@ -631,6 +631,8 @@ if [ "$code" -ne 0 ] && [ ! -f "$af/ro/out/followup-acceptance-1.json" ]; then
 else
   echo "  FAIL follow-up ran without --apply exit=$code"; fail=1
 fi
+echo "--- Check: optional parallel worker forks (deterministic fixtures) ---"
+node layers/2-agents/prove-forks.mjs || fail=1
 
 if [ "$fail" -eq 0 ]; then
   if [ "$prove_scope" = all ]; then prove_fingerprint > "$prove_stamp_file" 2>/dev/null || true; fi

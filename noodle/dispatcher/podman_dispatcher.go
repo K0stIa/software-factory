@@ -98,6 +98,21 @@ func (d *PodmanDispatcher) reserveBudget(ctx context.Context, req DispatchReques
 	if _, err := os.Stat(ledgerScript); err != nil {
 		return "", fmt.Errorf("ledger script missing at %s: %w", ledgerScript, err)
 	}
+	// A fork run pre-reserves every fork atomically; the session claims its own
+	// reservation instead of reserving again.
+	if claim := strings.TrimSpace(os.Getenv("SF_FORK_RESERVATION")); claim != "" {
+		out, err := exec.CommandContext(ctx, "node", ledgerScript, "--ledger", d.cfg.LedgerPath, "--claim", claim).CombinedOutput()
+		var claimed ledgerReserveResponse
+		_ = json.Unmarshal(bytes.TrimSpace(out), &claimed)
+		if err != nil || !claimed.OK {
+			reason := strings.TrimSpace(claimed.Reason)
+			if reason == "" {
+				reason = strings.TrimSpace(string(out))
+			}
+			return "", fmt.Errorf("%w: %s", ErrBudgetExceeded, reason)
+		}
+		return claim, nil
+	}
 	args := []string{
 		ledgerScript,
 		"--ledger", d.cfg.LedgerPath,

@@ -55,3 +55,21 @@ Restored `orchestrate.mjs` behavior:
 - The lead brief: on live runs the read-only lead writes a worker brief that goes into the worker prompt.
 - `--retries <N>`: a live ticket that fails gates is retried up to N more times with the failure in the prompt; it stops early when the same gate fails with the same output.
 - `--apply --branch-prefix night/` commits each verified live ticket to its own branch `night/<id>` and leaves the base branch untouched.
+## Optional best-of-N forks
+
+Forks are off by default: each ticket runs one worker (`--forks 1`). To try three alternatives for a hard ticket:
+
+```sh
+node layers/2-agents/noodle-run.mjs --mode run --ticket path/to/ticket.json --forks 3 --apply
+```
+
+A ticket can set `"forks": 3` itself. `ticket.forks` overrides `--forks`, so `"forks": 1` keeps one ticket on a single worker in a forked run. N is a positive integer.
+
+- The driver atomically reserves `ticket.budgetUsd` for every fork before starting any container. If all N reservations do not fit, it refuses the ticket. `ticket.budgetUsd` is per fork. Each live worker run records its cost in the ledger with `fork` (`fork-1`, `fork-2`, …) and `forkRun`.
+- All forks receive the same lead brief and start from separate git worktrees of the same repository (isolated copies when the target is not a git repo). Fork 1 takes the obvious approach; later forks are asked for a different approach. Each fork runs the ticket's gates.
+- With an explicit `--concurrency C`, at most C workers run at a time. Without it, `--forks N` starts the N forks of one ticket in parallel.
+- Winner: discard forks that failed a gate or whose worker exited with an error. Rank the rest by smallest net diff (added minus removed lines), then fastest verification, then lowest cost, then lowest fork number. If `--review` is enabled, the blind reviewer reads the first-ranked fork; if it fails, the next fork is reviewed, up to 2 review rounds. Only a fork that passes review can win.
+- Only the winner goes through `bin/noodle worktree merge` (or gets its own branch with `--apply --branch-prefix`). Losing worktrees are cleaned up, and every fork's diff, log, and result remain in `<ticket out>/forks/fork-<n>/`, with the selection in `<ticket out>/forks/selection.json`.
+- If no fork wins, the ticket is parked in `<out>/parked/<id>/`.
+- Each fork session claims its own pre-made reservation through `bin/noodle dispatch` (`SF_FORK_RESERVATION`), so the ledger records one row per fork with `fork` and `forkRun`. With `--forks 1` (default) the driver takes exactly the single-worker path.
+- `--retries` applies to the single-worker path; a forked ticket runs each fork once.
