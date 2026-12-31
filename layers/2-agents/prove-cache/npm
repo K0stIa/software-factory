@@ -1,0 +1,39 @@
+#!/bin/sh
+# npm shim used only by layers/2-agents/prove.sh (put first on PATH there).
+# `npm ci` in a directory whose package-lock.json matches the factory lockfile is served
+# from a persistent cache by hard-linking node_modules instead of unpacking ~360 MB again.
+# Anything else, and any cache problem, falls through to the real npm unchanged.
+set -u
+real="${SF_PROVE_REAL_NPM:-}"
+if [ -z "$real" ] || [ "${1:-}" != "ci" ] || [ "$#" -ne 1 ] || [ ! -f package-lock.json ] || [ -e node_modules ]; then
+  [ -n "$real" ] && exec "$real" "$@"
+  exit 127
+fi
+cache="${SF_PROVE_NPM_CACHE:-}"
+lock=$(sha256sum package-lock.json 2>/dev/null | cut -d' ' -f1)
+if [ -n "$cache" ] && [ -n "$lock" ]; then
+  dir="$cache/$lock"
+  mkdir -p "$cache"
+  # Hard links cannot cross filesystems (e.g. /dev/shm).
+  if [ "$(stat -c %d .)" != "$(stat -c %d "$cache")" ]; then exec "$real" "$@"; fi
+  if [ ! -f "$dir/.ready" ]; then
+    mkdir -p "$cache"
+    tmp="$cache/.build-$lock-$$"
+    rm -rf "$tmp"; mkdir -p "$tmp"
+    cp package-lock.json "$tmp/package-lock.json"
+    [ -f package.json ] && cp package.json "$tmp/package.json"
+    if (cd "$tmp" && "$real" ci --prefer-offline --no-audit --no-fund >/dev/null 2>&1) && [ -d "$tmp/node_modules" ]; then
+      touch "$tmp/.ready"
+      rm -rf "$dir"
+      mv "$tmp" "$dir" 2>/dev/null || rm -rf "$tmp"
+    else
+      rm -rf "$tmp"
+    fi
+  fi
+  if [ -f "$dir/.ready" ] && cp -al "$dir/node_modules" ./node_modules 2>/dev/null; then
+    echo "added packages from prove cache (hard-linked node_modules)"
+    exit 0
+  fi
+  rm -rf ./node_modules
+fi
+exec "$real" ci

@@ -1,0 +1,223 @@
+#!/bin/sh
+# Isolated regression checks for prove.sh --fast. Usage: sh layers/2-agents/prove-fast.sh "$tmp"
+set -eu
+src=$(CDPATH= cd -- "$(dirname "$0")" && pwd)/prove.sh
+root=$(mktemp -d "$1/fast-regression.XXXXXX")
+cleanup() {
+  if [ -f "$root/outside" ]; then
+    while IFS= read -r d; do
+      case "$d" in /tmp/sf-prove-2.*|/dev/shm/sf-prove-2.*) rm -rf "$d" ;; esac
+    done < "$root/outside"
+  fi
+  rm -rf "$root"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR SF_PROVE_TMPDIR PROVE_MODE
+export HOME="$root" SF_PROVE_NO_NPM_CACHE=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export TEST_ROOT="$root"
+export TEST_ORIGINAL_PATH="$PATH"
+mkdir -p "$root/bin" "$root/repo/layers/2-agents" "$root/repo/noodle/dispatcher"
+TEST_MKTEMP=$(command -v mktemp)
+TEST_REAL_DF=$(command -v df)
+export TEST_MKTEMP TEST_REAL_DF
+
+cat > "$root/bin/mktemp" <<'SH'
+#!/bin/sh
+d=$("$TEST_MKTEMP" "$@") || exit 1
+echo "$d" > "$TEST_ROOT/scratch"
+case "$d" in "$TEST_ROOT"/*) ;; *) echo "$d" >> "$TEST_ROOT/outside" ;; esac
+echo "$d"
+SH
+cat > "$root/bin/df" <<'SH'
+#!/bin/sh
+if [ -n "${TEST_DF:-}" ]; then
+  echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+  echo "tmpfs 2000000 0 $TEST_DF 0% /dev/shm"
+else
+  exec "$TEST_REAL_DF" "$@"
+fi
+SH
+cat > "$root/bin/node" <<'SH'
+#!/bin/sh
+case " $* " in
+  *" --no-such-flag "*) echo 'no such flag'; exit 2 ;;
+esac
+if [ "${1:-}" = --input-type=module ] && [ "${2:-}" = - ]; then cat >/dev/null; fi
+case " $* " in
+  *"/head "*)
+    [ -z "${TEST_CHANGE:-}" ] || echo changed >> README.md
+    if [ -n "${TEST_SIGNAL:-}" ]; then
+      : > "$TEST_ROOT/ready"
+      exec /bin/sleep 30
+    fi
+    [ -z "${TEST_HEAD_FAIL:-}" ] || exit 1
+    exit 0 ;;
+esac
+exit 1
+SH
+for c in go podman sleep; do printf '#!/bin/sh\nexit 1\n' > "$root/bin/$c"; done
+chmod +x "$root/bin/"*
+export PATH="$root/bin:$PATH"
+
+cd "$root/repo"
+g() { git -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null -c commit.gpgsign=false "$@"; }
+cp "$src" layers/2-agents/prove.sh
+: > layers/2-agents/noodle-run.mjs
+echo readme > README.md
+echo 'package dispatcher' > noodle/dispatcher/a.go
+g init -q -b main
+g add -A
+g commit -q -m base
+base=$(git rev-parse HEAD)
+stamp=.git/sf-prove-2.full-pass
+
+reset() {
+  g reset -q --hard "$base"
+  g clean -qfd
+  g update-ref refs/remotes/origin/main "$base"
+  rm -f "$stamp"
+}
+bad() {
+  echo "prove-fast: FAIL: $1" >&2
+  [ ! -f "$root/out" ] || cat "$root/out" >&2
+  exit 1
+}
+runp() {
+  want=$1; text=$2; shift 2
+  code=0
+  sh layers/2-agents/prove.sh "$@" > "$root/out" 2>&1 || code=$?
+  [ "$code" -eq "$want" ] || bad "$*: expected exit $want, got $code"
+  grep -qF -- "$text" "$root/out" || bad "$*: expected output: $text"
+}
+fingerprint() {
+  { git rev-parse HEAD; git ls-files -co --exclude-standard -z | sort -z | xargs -0 -r sha256sum; } | sha256sum | cut -d' ' -f1
+}
+
+export SF_PROVE_TMPDIR="$root" TEST_HEAD_FAIL=1
+
+# 1. Missing base, unrelated base, and a rename out of noodle/ => all checks.
+reset
+echo invalid > noodle/dispatcher/zz_broken.go
+g add -A
+g commit -q -m broken
+echo docs >> README.md
+g update-ref -d refs/remotes/origin/main
+runp 1 'prove-2 fast: scope=all' --fast
+unrelated=$(g commit-tree 'HEAD^{tree}' -m unrelated)
+g update-ref refs/remotes/origin/main "$unrelated"
+runp 1 'prove-2 fast: scope=all' --fast
+
+reset
+mkdir docs
+g mv noodle/dispatcher/a.go docs/a.go
+g commit -q -m move
+runp 1 'prove-2 fast: scope=all' --fast
+
+# Positive controls.
+reset
+echo docs >> README.md
+(TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
+reset
+echo '// change' >> noodle/dispatcher/a.go
+runp 1 'prove-2 fast: scope=all' --fast
+
+# 2. Layer-2 changes run every check, including both checks from the r2 reproduction.
+reset
+echo '// "podman"' >> layers/2-agents/noodle-run.mjs
+echo 'throw new Error("dispatch canceled");' > layers/2-agents/prove-dispatch-cancel.mjs
+(TEST_HEAD_FAIL=; runp 1 'SURVIVED mutant unknown-flag' --fast)
+grep -qF 'prove-2 fast: scope=all' "$root/out" || bad 'expected all checks for a layer-2 change'
+for text in '--- Mutant (noodle-core)' 'SURVIVED mutant parallel-podman-dispatch' 'FAIL canceled dispatch cleanup' '--- Check: optional parallel worker forks'; do
+  grep -qF -- "$text" "$root/out" || bad "layer-2 change skipped check: $text"
+done
+[ ! -e "$stamp" ] || bad 'failed layer-2 run wrote a pass stamp'
+
+# 3. Early full failure invalidates the previous pass.
+reset
+fingerprint > "$stamp"
+runp 0 'prove-2 fast: PASS cached' --fast
+runp 1 'PROVE FAIL: clean head does not pass' --full
+[ ! -e "$stamp" ] || bad 'early full failure left a pass stamp'
+runp 1 'prove-2 fast: scope=all' --fast
+
+# Keep the real entry, final checks and final-result logic, omitting the expensive checks between them.
+reset
+awk '/^# Isolated regression checks for fast mode/ { tail=1 }
+     tail { print > (ENVIRON["TEST_ROOT"] "/tail"); next }
+     /^echo "== mutant bad-worker-gate-fail =="$/ { skip=1; next }
+     !skip { print }' "$src" > layers/2-agents/prove.sh
+cat "$root/tail" >> layers/2-agents/prove.sh
+sh -n layers/2-agents/prove.sh
+cat > layers/2-agents/prove-fast.sh <<'STUB'
+if [ -n "${TEST_REGRESSION_FAIL:-}" ]; then echo 'stub regression failure'; exit 1; fi
+exit 0
+STUB
+# Make the reduced fixture the comparison base so later changes determine the scope.
+g add -A
+g commit -q -m reduced-fixture
+g update-ref refs/remotes/origin/main HEAD
+before=$(fingerprint)
+(TEST_HEAD_FAIL=; TEST_CHANGE=1; export TEST_CHANGE; runp 0 'prove-2: ALL MUTANTS CAUGHT' --full)
+[ "$(cat "$stamp")" = "$before" ] || bad 'stamp does not record the inputs before the tests'
+rm -f "$stamp"
+g checkout -q -- README.md
+echo '// change' >> noodle/dispatcher/a.go
+(TEST_HEAD_FAIL=; runp 0 'prove-2: ALL MUTANTS CAUGHT' --fast)
+[ ! -e "$stamp" ] || bad 'fast run wrote a full-pass stamp'
+
+# Only a successful full run writes a pass stamp.
+g checkout -q -- noodle/dispatcher/a.go
+(TEST_HEAD_FAIL=1; runp 1 'PROVE FAIL: clean head does not pass' --full)
+[ ! -e "$stamp" ] || bad 'failed full run wrote a pass stamp'
+(TEST_HEAD_FAIL=; TEST_REGRESSION_FAIL=1; export TEST_REGRESSION_FAIL; runp 1 'FAIL fast-mode regression checks' --full)
+grep -qF 'stub regression failure' "$root/out" || bad 'regression failure output missing'
+if grep -qF 'prove-2: ALL MUTANTS CAUGHT' "$root/out"; then bad 'ignored regression failure'; fi
+[ ! -e "$stamp" ] || bad 'failed regression check wrote a pass stamp'
+echo docs >> README.md
+(TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
+[ ! -e "$stamp" ] || bad 'head-scope run wrote a pass stamp'
+reset
+
+# 4. Insufficient or unknown tmpfs space falls back to disk.
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  for free in 1024 unavailable 614400; do
+    reset
+    echo docs >> README.md
+    (unset SF_PROVE_TMPDIR; TEST_DF=$free; export TEST_DF; TEST_HEAD_FAIL=; runp 0 'prove-2 fast: PASS head' --fast)
+    d=$(cat "$root/scratch")
+    if [ "$free" = 614400 ]; then want=/dev/shm/; else want=/tmp/; fi
+    case "$d" in "$want"sf-prove-2.*) ;; *) bad "free space $free: unexpected scratch directory $d" ;; esac
+    [ ! -e "$d" ] || bad "scratch directory left: $d"
+  done
+fi
+
+# 5. Signals remove the scratch directory. Signal only the exact child process group.
+REAL_NODE=$(PATH="$TEST_ORIGINAL_PATH" command -v node)
+"$REAL_NODE" --input-type=module - "$root" <<'NODE'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { spawn } from "node:child_process";
+const root = process.argv[2];
+for (const [sig, code] of [["SIGINT",130],["SIGTERM",143],["SIGHUP",129]]) {
+  fs.rmSync(root + "/ready", { force: true });
+  const child = spawn("sh", ["layers/2-agents/prove.sh", "--fast"], {
+    env: { ...process.env, TEST_SIGNAL: "1" }, detached: true, stdio: "ignore"
+  });
+  const done = new Promise(resolve => child.on("close", resolve));
+  try {
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(root + "/ready") && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(fs.existsSync(root + "/ready"), "did not reach head check");
+    process.kill(-child.pid, sig);
+    assert.equal(await done, code, sig);
+    const scratch = fs.readFileSync(root + "/scratch", "utf8").trim();
+    assert.ok(scratch && !fs.existsSync(scratch), sig + " left scratch directory");
+  } finally {
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  }
+}
+NODE

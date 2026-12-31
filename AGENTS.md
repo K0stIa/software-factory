@@ -26,3 +26,7 @@ A task is done only with evidence: the command and its real output, a link, or a
 - No secrets in the repo. Auth tokens live only in `secrets/` (gitignored, access token only, never refresh tokens).
 - Do not mount host paths other than this repo.
 - Do not push or deploy without the owner's word.
+
+## Test runs
+
+While iterating, use sh layers/2-agents/prove.sh --fast. Run the full sh layers/2-agents/prove.sh for the final verification before review. Fast mode reuses the last passing full run when inputs are unchanged, runs only the head check when only docs or unrelated layers changed, and otherwise runs every check. Only a passing default full run records a cached PASS.
