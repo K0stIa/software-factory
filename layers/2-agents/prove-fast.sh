@@ -310,3 +310,120 @@ for (const [sig, code] of [["SIGINT",130],["SIGTERM",143],["SIGHUP",129]]) {
   }
 }
 NODE
+
+# 6. Isolated copies omit Git-ignored files but keep tracked and untracked working files.
+"$REAL_NODE" --input-type=module - "$(dirname "$src")/noodle-run.mjs" "$root" <<'NODE'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+const [driver, root] = process.argv.slice(2);
+const source = fs.readFileSync(driver, "utf8");
+const start = source.indexOf("function copyRepoIsolated(");
+const end = source.indexOf("async function runSingleTicket(", start);
+assert.ok(start >= 0 && end > start, "copyRepoIsolated not found");
+const tmpRoot = path.join(root, "copy-test");
+fs.mkdirSync(tmpRoot);
+const copy = new Function("fs", "os", "path", "spawnSync",
+  source.slice(start, end) + "\nreturn copyRepoIsolated;")(
+  fs, { tmpdir: () => tmpRoot }, path, spawnSync);
+const repo = path.join(tmpRoot, "repo");
+function put(base, name, content = name) {
+  fs.mkdirSync(path.dirname(path.join(base, name)), { recursive: true });
+  fs.writeFileSync(path.join(base, name), content);
+}
+function git(...args) {
+  const r = spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t",
+    "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+}
+put(repo, ".gitignore", "dist/\n*.log\nnode_modules/\n");
+put(repo, "tracked.txt", "original");
+put(repo, "deleted.txt");
+put(repo, "tracked.log", "tracked despite ignore rule");
+put(repo, "bin/skip");
+git("init", "-q", "-b", "main");
+git("add", "-A");
+git("add", "-f", "tracked.log");
+git("commit", "-q", "-m", "base");
+put(repo, "tracked.txt", "modified");
+fs.unlinkSync(path.join(repo, "deleted.txt"));
+put(repo, "new dir/new file.txt");
+put(repo, "run.sh", "#!/bin/sh\n");
+fs.chmodSync(path.join(repo, "run.sh"), 0o755);
+fs.symlinkSync("tracked.txt", path.join(repo, "link"));
+put(repo, "dist/tracked.txt");
+git("add", "-f", "dist/tracked.txt");
+put(repo, "dist/large.bin", "");
+fs.truncateSync(path.join(repo, "dist/large.bin"), 8 * 1024 * 1024);
+put(repo, "nested/output.log");
+put(repo, "app/node_modules/pkg/index.js");
+put(repo, "node_modules/pkg/index.js");
+
+const linked = path.join(tmpRoot, "linked");
+git("worktree", "add", "-q", "--detach", linked);
+put(linked, "dist/ignored.bin");
+put(linked, "untracked-linked.txt");
+
+for (const dir of [repo, linked]) {
+  const copied = copy(dir);
+  try {
+    assert.equal(fs.readFileSync(path.join(copied, "tracked.log"), "utf8"), "tracked despite ignore rule");
+    assert.ok(!fs.existsSync(path.join(copied, "dist/large.bin")), "ignored large file was copied");
+    assert.ok(!fs.existsSync(path.join(copied, "dist/ignored.bin")), "ignored file in linked worktree was copied");
+    assert.ok(!fs.existsSync(path.join(copied, "bin")), "previously excluded top-level entry was copied");
+    if (dir === repo) {
+      assert.equal(fs.readFileSync(path.join(copied, "tracked.txt"), "utf8"), "modified");
+      assert.equal(fs.readFileSync(path.join(copied, "new dir/new file.txt"), "utf8"), "new dir/new file.txt");
+      assert.ok(fs.existsSync(path.join(copied, "dist/tracked.txt")));
+      assert.ok(!fs.existsSync(path.join(copied, "deleted.txt")));
+      assert.ok(!fs.existsSync(path.join(copied, "nested/output.log")), "ignored nested file was copied");
+      assert.ok(!fs.existsSync(path.join(copied, "app/node_modules/pkg/index.js")), "ignored nested dependency was copied");
+      assert.ok(!fs.existsSync(path.join(copied, "node_modules")));
+      assert.equal(fs.statSync(path.join(copied, "run.sh")).mode & 0o777, 0o755);
+      assert.ok(fs.lstatSync(path.join(copied, "link")).isSymbolicLink());
+      assert.equal(fs.readFileSync(path.join(copied, "link"), "utf8"), "modified");
+    } else {
+      assert.ok(fs.existsSync(path.join(copied, "untracked-linked.txt")));
+    }
+  } finally {
+    fs.rmSync(copied, { recursive: true, force: true });
+  }
+}
+const plain = path.join(tmpRoot, "plain");
+put(plain, "dist/file");
+const plainCopy = copy(plain);
+assert.equal(fs.readFileSync(path.join(plainCopy, "dist/file"), "utf8"), "dist/file");
+fs.rmSync(tmpRoot, { recursive: true, force: true });
+NODE
+
+# 7. A failed run on tmpfs reports scratch usage without changing its exit code.
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  hint_probe=$("$TEST_MKTEMP" -d /dev/shm/sf-prove-2.XXXXXX)
+  echo "$hint_probe" >> "$root/outside"
+  hint_exec=0
+  if (printf '#!/bin/sh\nexit 0\n' > "$hint_probe/probe" && chmod +x "$hint_probe/probe" && "$hint_probe/probe") >/dev/null 2>&1; then
+    hint_exec=1
+  fi
+  rm -rf "$hint_probe"
+  if [ "$hint_exec" -eq 1 ]; then
+    reset
+    echo docs >> README.md
+    (unset SF_PROVE_TMPDIR; TEST_DF=131072; export TEST_DF; TEST_HEAD_FAIL=1
+     runp 1 'PROVE FAIL: clean head does not pass' --fast)
+    grep -qF 'was on shared tmpfs (/dev/shm)' "$root/out" || bad 'missing tmpfs failure hint'
+    grep -qF 'tmpfs 2000000 0 131072 0% /dev/shm' "$root/out" || bad 'missing tmpfs disk usage'
+    grep -qF 'SF_PROVE_TMPDIR=/tmp' "$root/out" || bad 'missing disk override hint'
+    d=$(cat "$root/scratch")
+    [ ! -e "$d" ] || bad "failed tmpfs run left scratch directory: $d"
+    (unset SF_PROVE_TMPDIR; TEST_DF=131072; export TEST_DF; TEST_HEAD_FAIL=
+     runp 0 'prove-2 fast: PASS head' --fast)
+    if grep -qF 'was on shared tmpfs' "$root/out"; then bad 'successful run printed tmpfs failure hint'; fi
+  fi
+fi
+reset
+echo docs >> README.md
+# The fixture root itself may be on /dev/shm when the full proof runs this test.
+(SF_PROVE_TMPDIR=/tmp; export SF_PROVE_TMPDIR; TEST_HEAD_FAIL=1; runp 1 'PROVE FAIL: clean head does not pass' --fast)
+if grep -qF 'was on shared tmpfs' "$root/out"; then bad 'disk scratch run printed tmpfs failure hint'; fi

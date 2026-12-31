@@ -42,7 +42,23 @@ tmp=$(mktemp -d "$prove_tmpdir/sf-prove-2.XXXXXX") || {
   echo "prove-2: FAIL cannot create scratch directory in $prove_tmpdir" >&2
   exit 1
 }
-trap 'rm -rf "$tmp"' EXIT
+prove_on_exit() {
+  prove_exit_code=$?
+  if [ "$prove_exit_code" -ne 0 ]; then
+    case "$tmp" in
+      /dev/shm/*)
+        {
+          echo "prove-2: run failed; scratch directory $tmp was on shared tmpfs (/dev/shm)."
+          df -k /dev/shm || true
+          echo "prove-2: if tmpfs ran out of space, rerun on disk with SF_PROVE_TMPDIR=/tmp sh layers/2-agents/prove.sh"
+        } >&2
+        ;;
+    esac
+  fi
+  rm -rf "$tmp"
+  exit "$prove_exit_code"
+}
+trap prove_on_exit EXIT
 # dash does not run the EXIT trap when a fatal signal terminates the shell.
 trap 'rm -rf "$tmp"; exit 130' INT
 trap 'rm -rf "$tmp"; exit 143' TERM
