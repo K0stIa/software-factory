@@ -83,6 +83,17 @@ try {
   const qItems = JSON.parse(qOut.stdout).items;
   assert.ok(qItems.some((it) => it.text.includes("001-esc") && it.text.includes("scope_escalation")), "sf-questions must surface SCOPE_ESCALATION");
   console.log("  CAUGHT mutant scope-escalation-roundtrip: parked with reason=scope_escalation, zero retries, surfaced in sf-questions");
+  // 2b. A parked escalation must NOT mask a real dependency cycle among unrelated tickets
+  const cycQ = path.join(tmp, "queue-cycle");
+  const cycOut = path.join(tmp, "out-cycle");
+  fs.mkdirSync(cycQ, { recursive: true });
+  fs.writeFileSync(path.join(cycQ, "001-esc.json"), JSON.stringify({ id: "001-esc", outcome: "Escalate", constraints: [], verify: ["true"], budgetUsd: 0.5 }));
+  fs.writeFileSync(path.join(cycQ, "002-a.json"), JSON.stringify({ id: "002-a", outcome: "A", constraints: [], dependsOn: ["003-b"], verify: ["true"], budgetUsd: 0.5 }));
+  fs.writeFileSync(path.join(cycQ, "003-b.json"), JSON.stringify({ id: "003-b", outcome: "B", constraints: [], dependsOn: ["002-a"], verify: ["true"], budgetUsd: 0.5 }));
+  const cr = spawnSync("node", [RUN_SCRIPT, "--mode", "check", "--repo", repo, "--queue", cycQ, "--out", cycOut, "--review-file", ESC_REVIEW], { encoding: "utf8" });
+  assert.notEqual(cr.status, 0);
+  assert.match(cr.stderr, /Queue deadlock: 002-a, 003-b/, "unrelated cycle must still throw Queue deadlock");
+  console.log("  CAUGHT mutant escalation-masks-deadlock: parked ticket did not hide unrelated 002-a/003-b cycle");
 
   // 3. Behavioral code-mutation checks on callsites.mjs
   const origSrc = fs.readFileSync(path.join(SELF_DIR, "callsites.mjs"), "utf8");

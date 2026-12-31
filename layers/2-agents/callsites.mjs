@@ -98,6 +98,7 @@ function searchRepo(repoRoot, needle, { word = false } = {}) {
   if (!r.error) {
     return (r.stdout || "").split(/\r?\n/).filter(Boolean);
   }
+  if (r.error.code !== "ENOENT") return [];
   const ggArgs = ["grep", "-n", "-F", ...(word ? ["-w"] : []), "--", needle];
   const g = spawnSync("git", ggArgs, { cwd: repoRoot, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 10000 });
   return (g.stdout || "").split(/\r?\n/).filter(Boolean);

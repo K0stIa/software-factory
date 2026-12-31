@@ -427,6 +427,7 @@ async function runOneTicket(ticket, opts) {
     }
 
     // 4. Deterministic pre-merge gates (diff-cap, Layers 4/5/6, optional blind review)
+    fs.rmSync(path.join(outRoot, ticket.id, "result.json"), { force: true });
     gateCode = await runGates({
       repo: repoRoot,
       worktree: workDir,
@@ -571,7 +572,7 @@ async function reviewFork(ticket, f, opts, round, ledger) {
   } else {
     const rr = await dispatchAgentAsync({
       role: "lead", cli: opts.reviewCli || "claude", model: opts.reviewModel || "claude-sonnet-5-5",
-      workDir: f.workDir, prompt: buildBlindReviewPrompt(ticket, f.diffText, { callSites: collectCallSites(f.workDir, f.diffText).text }),
+      workDir: f.workDir, prompt: buildBlindReviewPrompt(ticket, f.diffText, { callSites: redactSecrets(collectCallSites(f.workDir, f.diffText).text) }),
       budgetUsd: Math.min(0.5, ticket.budgetUsd), name: ticket.id + "-" + f.id + "-review", ledger, timeoutMs: 180000,
     });
     raw = (rr.stdout || "") + (rr.status !== 0 ? "\n" + (rr.stderr || "") : "");
@@ -882,9 +883,20 @@ async function runQueue(opts) {
     );
     if (ready.length === 0) {
       const blocked = tickets.filter((t) => !done.has(t.id) && !failed.has(t.id) && !parked.has(t.id));
-      if (failed.size === 0 && parked.size === 0) throw new Error("Queue deadlock: " + blocked.map((t) => t.id).join(", "));
+      const byId = new Map(tickets.map((t) => [t.id, t]));
+      const hasUnmetFailedDep = (id, seen = new Set()) => {
+        if (seen.has(id)) return false;
+        seen.add(id);
+        const t = byId.get(id);
+        for (const dep of (t && t.dependsOn) || []) {
+          if (failed.has(dep) || parked.has(dep) || hasUnmetFailedDep(dep, seen)) return true;
+        }
+        return false;
+      };
+      const cycleTickets = blocked.filter((t) => !hasUnmetFailedDep(t.id));
+      if (cycleTickets.length > 0) throw new Error("Queue deadlock: " + cycleTickets.map((t) => t.id).join(", "));
       for (const t of blocked) {
-        parkTicket(path.resolve(opts.outDir), t, { reason: "dependency_failed", failedGate: "blocked by failed dependency" });
+        parkTicket(path.resolve(opts.outDir), t, { reason: "dependency_failed", failedGate: "blocked by failed or parked dependency" });
         blockedSet.add(t.id);
       }
       break;
