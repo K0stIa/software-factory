@@ -99,5 +99,6 @@ check-project:
 	$(RUN) npm test
 	$(RUN) node layers/2-agents/project/prove-brief.mjs
 	$(RUN) node layers/2-agents/project/prove-launch.mjs
+	$(RUN) node layers/6-proof/prove-pr-report.mjs
 
 check: check-0 check-1 check-2 check-3 check-4 check-5 check-6 check-7 check-project
