@@ -113,9 +113,20 @@ function checkJsxSpace(script) {
 function checkTestOnly(script) {
   const r = runGate(script, testOnly);
   return {
-    ok: r.code === 0 && r.json?.verdict === "PASS" && r.json?.changeKind === "test-only" &&
+    ok: r.code === 3 && r.json?.verdict === "INCONCLUSIVE" && r.json?.score >= 80 && r.json?.changeKind === "test-only" &&
       r.json?.revertSkipped === true && r.json?.revertFailed === false && r.json?.mode === "stryker" &&
       r.json?.mutatedFiles?.join() === "src/clamp.js",
+    r,
+  };
+}
+
+function checkVersionTestOnly(script) {
+  const r = runGate(script, versionTestOnly);
+  const reason = "test-only: the target's connection to the ticket isn't checked, a human decides";
+  return {
+    ok: r.code === 3 && r.json?.verdict === "INCONCLUSIVE" && r.json?.changeKind === "test-only" &&
+      r.json?.mode === "stryker" && r.json?.score >= 80 && r.json?.total > 0 &&
+      r.json?.mutatedFiles?.join() === "src/version.js" && r.json?.reasons?.includes(reason),
     r,
   };
 }
@@ -225,7 +236,7 @@ const MUTANTS = [
   },
   {
     name: "fallback-to-pass",
-    apply: (s) => s.replace('result.verdict = "INCONCLUSIVE";', 'result.verdict = "PASS";'),
+    apply: (s) => s.replace('result.verdict = "INCONCLUSIVE";\n      result.reasons.push("fallback', 'result.verdict = "PASS";\n      result.reasons.push("fallback'),
     caughtBy: (script) => !checkGood(script).ok,
   },
   {
@@ -247,6 +258,11 @@ const MUTANTS = [
     name: "test-only-disabled",
     apply: (s) => s.replace("const testOnly = files.length === 0 &&", "const testOnly = false && files.length === 0 &&"),
     caughtBy: (script) => !checkTestOnly(script).ok,
+  },
+  {
+    name: "test-only-gives-pass",
+    apply: (s) => s.replace('if (result.verdict === "PASS") result.verdict = "INCONCLUSIVE";', 'if (result.verdict === "PASS") result.verdict = "PASS";'),
+    caughtBy: (script) => !checkVersionTestOnly(script).ok,
   },
   {
     name: "signal-cleanup-disabled",
@@ -333,7 +349,7 @@ const weak = fixture("weak", BASE_SRC, WEAK_SRC, WEAK_TEST);
 const partial = fixture("partial", PARTIAL_BASE_SRC, PARTIAL_SRC, GOOD_TEST);
 const recording = recordingFixture("recording", false);
 const sleeping = recordingFixture("sleeping", true);
-let vitest, comments, stringChange, jsxSpace, testOnly, weakTestOnly;
+let vitest, comments, stringChange, jsxSpace, testOnly, weakTestOnly, versionTestOnly;
 
 try {
   console.log("== gate on fixtures ==");
@@ -387,6 +403,14 @@ try {
   });
   const t = checkTestOnly(gate);
   expect("test-only PR skips revert and runs Stryker only on imported production files", t.ok, t.r.out + "exit " + t.r.code);
+
+  versionTestOnly = derive(vitest, "version-test-only", {
+    "src/version.js": 'export const VERSION = "1.0";\n',
+  }, {
+    "src/version.test.js": 'import { test, expect } from "vitest";\nimport { VERSION } from "./version.js";\ntest("version", () => {\n  expect(VERSION).toBe("1.0");\n});\n',
+  });
+  const vt = checkVersionTestOnly(gate);
+  expect("test-only PR with a trivial VERSION test is INCONCLUSIVE (exit 3), not PASS", vt.ok, vt.r.out + "exit " + vt.r.code);
 
   weakTestOnly = derive(vitest, "weak-test-only", onlyBase, {
     "src/unused.test.js": 'import { test } from "vitest";\nimport { unused } from "./unused.js";\ntest("unused is defined", () => { void unused; });\n',

@@ -2,15 +2,15 @@
 // Test-sensitivity gate: do a PR's tests actually check the PR's src/ and server/ change?
 // 1. revert: src/ and server/ production files go back to the merge base, the PR's tests stay; the tests must fail.
 // 2. mutations: Stryker on the changed production files (vitest only), else 1-2 built-in mutations of changed lines.
-// PASS = Stryker ran AND mutation score >= SCORE_THRESHOLD AND revert made the tests fail (revert is skipped for test-only PRs).
-// Test-only PR: Stryker on the production files imported by the changed tests.
+// PASS = Stryker ran AND mutation score >= SCORE_THRESHOLD AND revert made the tests fail.
+// Test-only PR: Stryker on the production files imported by the changed tests; never PASS, a human decides.
 // Comment-only PR: NO_CODE_CHANGE, no mutation testing.
 // Usage: node layers/6-proof/test-sensitivity.mjs <repo-path-or-url> <pr-head> <base>
 // Exit codes:
 //   0   PASS
 //   1   FAIL or unexpected error
 //   2   bad arguments or setup error
-//   3   INCONCLUSIVE: only fallback mutations ran; a human must review
+//   3   INCONCLUSIVE: fallback mutations or a test-only PR; a human must review
 //   4   NO_CODE_CHANGE: only comments or formatting changed in production code
 //   130 interrupted by SIGINT
 //   143 interrupted by SIGTERM
@@ -626,6 +626,12 @@ async function checkSensitivity(repo, head, base) {
       result.reasons.push("fallback mutations cannot give PASS; a human must review this result");
     }
   }
+  if (testOnly) {
+    if (result.verdict === "PASS") result.verdict = "INCONCLUSIVE";
+    if (result.verdict === "INCONCLUSIVE") {
+      result.reasons.push("test-only: the target's connection to the ticket isn't checked, a human decides");
+    }
+  }
   return result;
 }
 
@@ -637,6 +643,7 @@ function summary(r) {
     "  changeKind: " + r.changeKind,
     "  revertFailed: " + (r.revertSkipped ? "skipped" : r.revertFailed),
     "  mutations: mode=" + (r.mode ?? "none") + " caught=" + r.caught + "/" + r.total + " score=" + r.score + "% threshold=" + r.threshold + "%",
+    ...(r.changeKind === "test-only" ? ["  target files: " + ((r.mutatedFiles ?? []).join(", ") || "none")] : []),
     ...r.reasons.map((x) => "  reason: " + x),
   ];
   if (r.strykerError) lines.push("  stryker unavailable, fallback used: " + r.strykerError.split("\n")[0]);
