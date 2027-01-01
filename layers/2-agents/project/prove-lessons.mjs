@@ -5,14 +5,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
-const files = ["bin/factory", "layers/2-agents/project/lessons.mjs", "layers/2-agents/project/brief.mjs"];
+const files = ["bin/factory", "layers/2-agents/project/lessons.mjs", "layers/2-agents/project/brief.mjs", "layers/6-proof/pr-report.mjs", "layers/2-agents/ledger.mjs"];
 const lessons = "layers/2-agents/project/lessons.mjs";
 
 const mutants = [
-  ["ignore-fail", lessons, "if (!m) continue;", "if (!m || true) continue;"],
-  ["trust-any-author", lessons, "return VERDICT_AUTHORS.includes(author.login) && !String(author.login).endsWith(\"[bot]\");", "return true;"],
-  ["trust-bots", lessons, "if (!author || author.is_bot || author.type === \"Bot\") return false;", "if (!author) return false;"],
-  ["pass-makes-lesson", lessons, "\\s+FAIL\\b/", "\\s+(?:FAIL|PASS)\\b/"],
+  ["ignore-fail", "layers/2-agents/project/lessons.mjs", "const label = [\"ARCH\", \"VERDICT\"].find", "const label = [].find"],
+  ["trust-any-author", "layers/6-proof/pr-report.mjs", "return VERDICT_AUTHORS.includes(author.login) && !String(author.login).endsWith(\"[bot]\");", "return true;"],
+  ["trust-bots", "layers/6-proof/pr-report.mjs", "if (!author || author.is_bot || author.type === \"Bot\") return false;", "if (!author) return false;"],
+  ["pass-makes-lesson", "layers/2-agents/project/lessons.mjs", "if (m.verdict !== \"FAIL\") continue;", "if (false) continue;"],
   ["dry-run-opens-pr", lessons, "if (!values[\"open-pr\"]) return draft;", "if (false) return draft;"],
   ["pr-not-draft", lessons, "\"--draft\", ", ""],
   ["merge-after-draft", lessons, "const url = run(\"gh\", [\"pr\", \"create\", \"--draft\"", "run(\"gh\", [\"pr\", \"merge\", \"--auto\"]);\n    const url = run(\"gh\", [\"pr\", \"create\", \"--draft\""],

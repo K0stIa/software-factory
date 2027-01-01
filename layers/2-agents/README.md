@@ -86,5 +86,5 @@ Generate a brief for a Project coordinator from any specification:
 bin/factory brief SPEC.md --repo owner/name --base feature/base --scope A
 ```
 
-The standard policy is in `project/policy.md`. The command prints that policy followed by `=== SPEC ===` and the unchanged specification. The base must be a feature branch; `main` is rejected.
+The standard policy is in `project/policy.md`. The command prints that policy, then `=== LESSONS ===` with the contents of `docs/LESSONS.md`, followed by `=== SPEC ===` and the unchanged specification. The base must be a feature branch; `main` is rejected.
 Run `npm test` for the brief tests and `node layers/2-agents/project/prove-brief.mjs` for its mutants. Both run in `make check`.

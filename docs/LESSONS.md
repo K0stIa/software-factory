@@ -16,7 +16,7 @@ Lessons from the Software Factory pilot. Each lesson is: problem -> rule -> how 
 3. Stacked PRs and changed SHAs
    - Problem: medcheck-web #30 was auto-rebased after the PRs below it merged: head `e78565f` became `47f7c0b` with identical content (same blob `4b974d1`), so verdicts naming `e78565f` no longer named the head.
    - Rule: after the lower PR merges, update the upper PR by merging its base with a merge commit, not a rebase. A verdict counts only on the current head SHA.
-   - How it is checked: not checked yet on main.
+   - How it is checked: `factory report` (`layers/6-proof/pr-report.mjs`, added in software-factory #33) marks verdicts on other SHAs as STALE; `layers/6-proof/prove-pr-report.mjs` covers this. The use of a merge commit instead of a rebase: not checked yet.
 
 4. npm cache hang on the self-hosted runner
    - Problem: in medcheck-web #30, run 53136771728 on `825fabd`, all test steps passed, then "Post Set up Node.js" (the `cache: npm` save) ran from 14:21 to 14:35 (UTC+2) and was cancelled. Commit `e78565f` removed `cache: npm`.
@@ -36,7 +36,7 @@ Lessons from the Software Factory pilot. Each lesson is: problem -> rule -> how 
 7. Broad Stryker disable
    - Problem: one `// Stryker disable all` turned medcheck-web #24 from FAIL (72.8%) into PASS.
    - Rule: a PR that adds `disable all` or a file-wide Stryker disable fails the sensitivity gate. Only `// Stryker disable next-line <mutator>: <reason>` is allowed.
-   - How it is checked: software-factory PR #34 (`fix/sensitivity-broad-disable`, not merged yet) adds the scan and a mutant in `layers/6-proof/prove-test-sensitivity.mjs`. On main: not checked yet.
+   - How it is checked: software-factory PR #34, merged as `afd5980`: `layers/6-proof/test-sensitivity.mjs` fails a PR that adds a broad Stryker disable, and `make prove-sensitivity` runs `layers/6-proof/prove-test-sensitivity.mjs`, including the `broad-disable-check-disabled` mutant.
 
 8. Stable screenshots
    - Problem: medcheck-web had `playwright` at `latest`, and two Schedule stories were screenshotted before fonts loaded, so their screenshots were unstable.

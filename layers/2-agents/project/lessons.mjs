@@ -2,18 +2,10 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
+import { trusted, verdictInLine } from "../../6-proof/pr-report.mjs";
 
 function fail(message) {
   throw Object.assign(new Error(message), { inputError: true });
-}
-
-// Same rule as pr-report: only the K0stIa account, never a bot.
-const VERDICT_AUTHORS = ["K0stIa"];
-
-function trusted(entry) {
-  const author = entry.author;
-  if (!author || author.is_bot || author.type === "Bot") return false;
-  return VERDICT_AUTHORS.includes(author.login) && !String(author.login).endsWith("[bot]");
 }
 
 function run(cmd, args, cwd) {
@@ -22,9 +14,6 @@ function run(cmd, args, cwd) {
   return r.stdout;
 }
 
-// FAIL verdict lines: "ARCH <sha> FAIL" or "VERDICT <sha> FAIL", optionally quoted.
-const FAIL_LINE = /^\s*(ARCH|VERDICT)\s+`?([0-9a-f]{7,40})`?\s+FAIL\b/;
-
 export function candidateLessons(entries) {
   const found = [];
   const sorted = [...entries].sort((a, b) => Date.parse(a.at ?? 0) - Date.parse(b.at ?? 0));
@@ -32,14 +21,16 @@ export function candidateLessons(entries) {
     if (!trusted(entry)) continue;
     const lines = String(entry.body ?? "").split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
-      const m = FAIL_LINE.exec(lines[i]);
-      if (!m) continue;
+      const label = ["ARCH", "VERDICT"].find((name) => verdictInLine(lines[i], name));
+      if (!label) continue;
+      const m = verdictInLine(lines[i], label);
+      if (m.verdict !== "FAIL") continue;
       const reasons = [];
       for (let j = i + 1; j < lines.length && reasons.length < 3; j++) {
         const text = lines[j].trim();
         if (text !== "") reasons.push(text);
       }
-      found.push({ label: m[1], sha: m[2], url: entry.url ?? "", reasons });
+      found.push({ label, sha: m.sha, url: entry.url ?? "", reasons });
     }
   }
   return found;
