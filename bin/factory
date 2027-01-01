@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { brief } from "../layers/2-agents/project/brief.mjs";
-import { launch } from "../layers/2-agents/project/launch.mjs";
 
-const commands = new Map([["brief", brief], ["launch", launch]]);
+const commands = new Map([["brief", brief], ["launch", async (args) => (await import("../layers/2-agents/project/launch.mjs")).launch(args)]]);
 const usage = [
   "Usage: factory brief <SPEC.md> --repo <owner/name|url> --base <branch> --scope <stages>",
   "       factory launch <SPEC.md> --repo <owner/name|url> --base <branch> --scope <stages> [--brief <brief.md>] [--out <dir>] [--ledger <file>] [--dry-run] [--api]",
