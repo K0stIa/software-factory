@@ -3,6 +3,10 @@ COMPOSE := podman compose -f compose.yaml
 RUN := $(COMPOSE) exec -T factory
 RUN_AGENT := podman run --rm --network sf --userns keep-id --user 1000:1000 -v $(CURDIR):/work:Z -w /work localhost/sf-agent:local
 
+.PHONY: prove-sensitivity
+prove-sensitivity:
+	node layers/6-proof/prove-test-sensitivity.mjs
+
 .PHONY: check-project
 .PHONY: prove-launch
 prove-launch:
