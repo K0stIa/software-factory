@@ -177,7 +177,7 @@ test("brief rejects malformed arguments", () => {
 });
 
 test("unknown or missing subcommands print usage and exit 2", () => {
-  for (const args of [[], ["unknown"], ["sensitivity"], ["report"], ["toString"]]) {
+  for (const args of [[], ["unknown"], ["sensitivity"], ["no-such-command"], ["toString"]]) {
     failure(args, /subcommand.*\nUsage: factory brief/s);
   }
 });
