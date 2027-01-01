@@ -15,3 +15,11 @@ One command that repeats every manual verify fix from 2026-12-31: fresh clone, n
 
 ## Verdict
 PASS. No structural regression, no weakened check.
+
+## Follow-up after Opus review of 34a439c (FAIL: signal race in teardown)
+
+Fixed in b2ccad7. The lock is now taken on file descriptor 9 in the same shell (`exec 9>/tmp/sf-verify.lock; flock 9`), and the `--locked` re-exec is gone. One EXIT trap runs `make down` and only then removes the temp clone, and prints `verify:clean PASS` only after teardown. Measured: SIGINT to the process group during npm-ci printed `PASS down`, removed `sf-factory` and left 0 temp clones.
+
+The prove-2 change that hides `secrets/` during the four "codex auth not staged" mutants stays. The Opus review of 34a439c named it and judged it not a weakening: it recreates the no-auth condition those mutants observe, and no assertion changed.
+
+Verdict: PASS.
