@@ -1,0 +1,477 @@
+#!/usr/bin/env node
+// Proves layers/6-proof/test-sensitivity.mjs on synthetic fixture repos built in the temp directory:
+// a PR whose tests check the change must PASS, a PR whose tests ignore the change must FAIL,
+// and mutants of the gate itself (revert disabled, threshold lowered to 0, PASS turned into FAIL)
+// must be caught. Also covers fallback (INCONCLUSIVE), test-only and comment-only PRs,
+// temporary directory selection and cleanup after SIGINT/SIGTERM. Exit 0 only if every expectation holds.
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { symlinkSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const gate = resolve(dirname(fileURLToPath(import.meta.url)), "test-sensitivity.mjs");
+const root = mkdtempSync(join(tmpdir(), "sf-prove-sensitivity-"));
+let failures = 0;
+
+function sh(cmd, args, cwd) {
+  const r = spawnSync(cmd, args, { cwd, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(cmd + " " + args.join(" ") + " failed: " + (r.stdout ?? "") + (r.stderr ?? ""));
+  return r.stdout;
+}
+
+function write(dir, files) {
+  for (const [p, text] of Object.entries(files)) {
+    mkdirSync(join(dir, p, ".."), { recursive: true });
+    writeFileSync(join(dir, p), text);
+  }
+}
+
+function commit(dir, msg) {
+  sh("git", ["add", "-A"], dir);
+  sh("git", ["-c", "user.name=prove", "-c", "user.email=prove@localhost", "commit", "-q", "-m", msg], dir);
+}
+
+const PKG = JSON.stringify({ name: "fixture", private: true, type: "module", scripts: { test: "node --test" } }, null, 2) + "\n";
+
+const BASE_SRC = "export function clamp(n) {\n  if (n < 0) return 0;\n  return n;\n}\n";
+const BASE_TEST = 'import { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { clamp } from "./clamp.js";\n\ntest("negative becomes zero", () => {\n  assert.equal(clamp(-3), 0);\n});\n\ntest("small value stays", () => {\n  assert.equal(clamp(4), 4);\n});\n';
+
+// Good PR: adds an upper bound and a test that checks it.
+const GOOD_SRC = "export function clamp(n) {\n  if (n < 0) return 0;\n  if (n > 10) return 10;\n  return n;\n}\n";
+const GOOD_TEST = BASE_TEST + '\ntest("large value becomes ten", () => {\n  assert.equal(clamp(42), 10);\n});\n';
+
+// Insensitive PR: same upper bound, tests never look above 10.
+const WEAK_SRC = GOOD_SRC;
+const WEAK_TEST = BASE_TEST;
+
+// Partly sensitive PR: the tested upper bound plus an untested offset on another changed line.
+const PARTIAL_BASE_SRC = "export function clamp(n) {\n  if (n < 0) return 0;\n  return n;\n}\n\nexport function offset(n) {\n  return n + 1;\n}\n";
+const PARTIAL_SRC = "export function clamp(n) {\n  if (n < 0) return 0;\n  if (n > 10) return 10;\n  return n;\n}\n\nexport function offset(n) {\n  return n + 2;\n}\n";
+
+function fixture(name, baseSrc, headSrc, headTest) {
+  const dir = join(root, name);
+  mkdirSync(dir);
+  sh("git", ["init", "-q", "-b", "base"], dir);
+  write(dir, { "package.json": PKG, "src/clamp.js": baseSrc, "src/clamp.test.js": BASE_TEST });
+  commit(dir, "base");
+  sh("git", ["checkout", "-q", "-b", "pr"], dir);
+  write(dir, { "src/clamp.js": headSrc, "src/clamp.test.js": headTest });
+  commit(dir, "pr");
+  return dir;
+}
+
+function runGate(script, repo) {
+  const r = spawnSync(process.execPath, [script, repo, "pr", "base"], { encoding: "utf8" });
+  let json = null;
+  try {
+    json = JSON.parse(r.stdout);
+  } catch {}
+  return { code: r.status, json, out: (r.stdout ?? "") + (r.stderr ?? "") };
+}
+
+function expect(label, ok, detail) {
+  console.log((ok ? "  OK   " : "  BAD  ") + label + (ok ? "" : "\n" + detail.replace(/^/gm, "    ")));
+  if (!ok) failures++;
+}
+
+function checkGood(script) {
+  const r = runGate(script, good);
+  return { ok: r.code === 3 && r.json?.verdict === "INCONCLUSIVE" && r.json?.mode === "fallback" && r.json?.revertFailed === true, r };
+}
+
+function checkStrykerGood(script) {
+  const r = runGate(script, vitest);
+  return {
+    ok: r.code === 0 && r.json?.verdict === "PASS" && r.json?.revertFailed === true &&
+      r.json?.mode === "stryker" && !r.json?.strykerError && r.json?.mutatedFiles?.join() === "src/clamp.js",
+    r,
+  };
+}
+
+function checkComments(script) {
+  const r = runGate(script, comments);
+  return {
+    ok: r.code === 4 && r.json?.verdict === "NO_CODE_CHANGE" && r.json?.changeKind === "comment-only" &&
+      r.json?.mode === null && r.json?.revertSkipped === true && r.json?.total === 0,
+    r,
+  };
+}
+
+function checkStringChange(script) {
+  const r = runGate(script, stringChange);
+  return { ok: r.json?.changeKind === "code" && r.json?.verdict === "FAIL" && r.code === 1, r };
+}
+
+function checkJsxSpace(script) {
+  const r = runGate(script, jsxSpace);
+  return { ok: r.json?.changeKind === "code" && r.json?.verdict === "FAIL" && r.code === 1, r };
+}
+
+function checkTestOnly(script) {
+  const r = runGate(script, testOnly);
+  return {
+    ok: r.code === 3 && r.json?.verdict === "INCONCLUSIVE" && r.json?.score >= 80 && r.json?.changeKind === "test-only" &&
+      r.json?.revertSkipped === true && r.json?.revertFailed === false && r.json?.mode === "stryker" &&
+      r.json?.mutatedFiles?.join() === "src/clamp.js",
+    r,
+  };
+}
+
+function checkVersionTestOnly(script) {
+  const r = runGate(script, versionTestOnly);
+  const reason = "test-only: the target's connection to the ticket isn't checked, a human decides";
+  return {
+    ok: r.code === 3 && r.json?.verdict === "INCONCLUSIVE" && r.json?.changeKind === "test-only" &&
+      r.json?.mode === "stryker" && r.json?.score >= 80 && r.json?.total > 0 &&
+      r.json?.mutatedFiles?.join() === "src/version.js" && r.json?.reasons?.includes(reason),
+    r,
+  };
+}
+
+function checkWeakTestOnly(script) {
+  const r = runGate(script, weakTestOnly);
+  return {
+    ok: r.code === 1 && r.json?.verdict === "FAIL" && r.json?.changeKind === "test-only" &&
+      r.json?.mode === "stryker" && r.json?.score < 80,
+    r,
+  };
+}
+
+function checkTempProbe(script) {
+  const marker = join(root, "temp-location-" + Math.random().toString(16).slice(2));
+  const preload = join(root, "noexec-preload.mjs");
+  writeFileSync(preload, [
+    'import childProcess from "node:child_process";',
+    'import { syncBuiltinESMExports } from "node:module";',
+    "const original = childProcess.spawnSync;",
+    "childProcess.spawnSync = function (cmd, ...args) {",
+    '  if (typeof cmd === "string" && cmd.startsWith("/dev/shm/")) return { status: null, error: new Error("EACCES") };',
+    "  return original.call(this, cmd, ...args);",
+    "};",
+    "syncBuiltinESMExports();",
+    "",
+  ].join("\n"));
+  const fallbackTmp = join(root, "fallback-tmp");
+  mkdirSync(fallbackTmp, { recursive: true });
+  const env = { ...process.env, SF_PROVE_MARKER: marker, TMPDIR: fallbackTmp, NODE_OPTIONS: "--import=" + pathToFileURL(preload).href };
+  delete env.SF_SENSITIVITY_TMP;
+  const r = spawnSync(process.execPath, [script, recording, "pr", "base"], { encoding: "utf8", env });
+  const location = existsSync(marker) ? JSON.parse(readFileSync(marker, "utf8")).tmp : "";
+  return {
+    ok: r.status === 1 && location.startsWith(fallbackTmp + "/") && readdirSync(fallbackTmp).length === 0,
+    out: (r.stdout ?? "") + (r.stderr ?? "") + "exit " + r.status + " temp " + location,
+  };
+}
+
+async function checkSignal(script, signal = "SIGINT") {
+  const temp = mkdtempSync(join(root, "signal-tmp-"));
+  const marker = temp + ".json";
+  const child = spawn(process.execPath, [script, sleeping, "pr", "base"], {
+    env: { ...process.env, SF_SENSITIVITY_TMP: temp, SF_PROVE_MARKER: marker },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  child.stderr.on("data", (d) => (out += d));
+  const exited = new Promise((done) => child.on("close", (code, sig) => done({ code, sig })));
+  const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+  let info = null;
+  try {
+    const deadline = Date.now() + 15000;
+    while (!existsSync(marker) && Date.now() < deadline && child.exitCode === null) await sleep(50);
+    if (existsSync(marker)) info = JSON.parse(readFileSync(marker, "utf8"));
+    if (!info) return { ok: false, out: "gate did not reach the fixture test\n" + out };
+    const existed = existsSync(info.tmp);
+    child.kill(signal);
+    const end = await Promise.race([exited, sleep(5000).then(() => null)]);
+    let childAlive = true;
+    try {
+      process.kill(info.pid, 0);
+    } catch {
+      childAlive = false;
+    }
+    const expected = signal === "SIGINT" ? 130 : 143;
+    return {
+      ok: existed && end?.code === expected && readdirSync(temp).length === 0 && !childAlive,
+      out: out + JSON.stringify({ info, existed, end, remaining: readdirSync(temp), childAlive }),
+    };
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (info) {
+      try {
+        process.kill(info.pid, "SIGKILL");
+      } catch {}
+    }
+  }
+}
+
+function checkWeak(script) {
+  const r = runGate(script, weak);
+  return { ok: r.code === 1 && r.json?.verdict === "FAIL" && r.json?.revertFailed === false, r };
+}
+
+function checkPartial(script) {
+  const r = runGate(script, partial);
+  return { ok: r.code === 1 && r.json?.verdict === "FAIL" && r.json?.revertFailed === true && r.json?.score < 80, r };
+}
+
+const MUTANTS = [
+  {
+    name: "revert-disabled",
+    apply: (s) => s.replace("revertSources(dir, mergeBase, files);", "void files;"),
+    caughtBy: (script) => !checkGood(script).ok,
+  },
+  {
+    name: "threshold-lowered-to-0",
+    apply: (s) => s.replace("export const SCORE_THRESHOLD = 80;", "export const SCORE_THRESHOLD = 0;"),
+    caughtBy: (script) => !checkPartial(script).ok,
+  },
+  {
+    name: "pass-treated-as-fail",
+    apply: (s) => s.replace('if (result.mode === "stryker") result.verdict = "PASS";', 'if (result.mode === "stryker") result.verdict = "FAIL";'),
+    caughtBy: (script) => !checkStrykerGood(script).ok,
+  },
+  {
+    name: "fallback-to-pass",
+    apply: (s) => s.replace('result.verdict = "INCONCLUSIVE";\n      result.reasons.push("fallback', 'result.verdict = "PASS";\n      result.reasons.push("fallback'),
+    caughtBy: (script) => !checkGood(script).ok,
+  },
+  {
+    name: "comment-only-disabled",
+    apply: (s) => s.replace("if (commentOnly) {", "if (false && commentOnly) {"),
+    caughtBy: (script) => !checkComments(script).ok,
+  },
+  {
+    name: "every-change-is-comment-only",
+    apply: (s) => s.replace("return astText(a) === astText(b);", "return true;"),
+    caughtBy: (script) => !checkStringChange(script).ok,
+  },
+  {
+    name: "jsx-space-ignored",
+    apply: (s) => s.replace("function jsxWhitespaceIgnored(text) {", "function jsxWhitespaceIgnored(text) {\n  return !text.trim();"),
+    caughtBy: (script) => !checkJsxSpace(script).ok,
+  },
+  {
+    name: "test-only-disabled",
+    apply: (s) => s.replace("const testOnly = files.length === 0 &&", "const testOnly = false && files.length === 0 &&"),
+    caughtBy: (script) => !checkTestOnly(script).ok,
+  },
+  {
+    name: "test-only-gives-pass",
+    apply: (s) => s.replace('if (result.verdict === "PASS") result.verdict = "INCONCLUSIVE";', 'if (result.verdict === "PASS") result.verdict = "PASS";'),
+    caughtBy: (script) => !checkVersionTestOnly(script).ok,
+  },
+  {
+    name: "signal-cleanup-disabled",
+    apply: (s) => s.replace("process.on(signal, onSignal);", "void signal;"),
+    caughtBy: async (script) => {
+      const r = await checkSignal(script, "SIGINT");
+      return !r.ok;
+    },
+  },
+  {
+    name: "temp-exec-check-disabled",
+    apply: (s) => s.replace('return spawnSync(script, [], { stdio: "ignore", timeout: 5000 }).status === 0;', "return true;"),
+    caughtBy: (script) => !checkTempProbe(script).ok,
+  },
+];
+
+// Vitest fixture: a changed .css file next to the changed .ts file must not knock Stryker out.
+const SUM_TEST = (path) =>
+  'import { test, expect } from "vitest";\nimport { clamp } from "' + path + '";\n' +
+  'test("adds values", () => {\n  expect(clamp(2, 3)).toBe(5);\n  expect(clamp(-1, 1)).toBe(0);\n});\n';
+
+function vitestFixture() {
+  const dir = join(root, "vitest-css");
+  mkdirSync(join(dir, "src"), { recursive: true });
+  sh("git", ["init", "-q", "-b", "base"], dir);
+  write(dir, {
+    "package.json": JSON.stringify({ name: "fixture", private: true, type: "module", scripts: { test: "vitest run" }, devDependencies: { vitest: "latest" } }, null, 2) + "\n",
+    ".gitignore": "node_modules/\n",
+    "src/clamp.js": "export const clamp = (a, b) => a;\n",
+    "src/a.css": ".a { color: red; }\n",
+    "src/clamp.test.js": 'import { test, expect } from "vitest";\nimport { clamp } from "./clamp.js";\ntest("defined", () => {\n  expect(clamp(2, 3)).toBe(2);\n});\n',
+  });
+  sh("npm", ["install", "--no-audit", "--no-fund"], dir);
+  commit(dir, "base");
+  sh("git", ["checkout", "-q", "-b", "pr"], dir);
+  write(dir, {
+    "src/clamp.js": SUM_SRC,
+    "src/a.css": ".a { color: blue; }\n",
+    "src/clamp.test.js": SUM_TEST("./clamp.js"),
+  });
+  commit(dir, "pr");
+  return dir;
+}
+const SUM_SRC = "export const clamp = (a, b) => a + b;\n";
+
+function derive(baseDir, name, baseFiles, headFiles) {
+  const dir = join(root, name);
+  sh("git", ["clone", "-q", "--no-hardlinks", baseDir, dir], root);
+  sh("git", ["checkout", "-q", "-B", "base", "origin/base"], dir);
+  if (Object.keys(baseFiles).length) {
+    write(dir, baseFiles);
+    commit(dir, "extend base");
+  }
+  sh("git", ["checkout", "-q", "-B", "pr"], dir);
+  write(dir, headFiles);
+  commit(dir, "pr");
+  return dir;
+}
+
+const VTEST = SUM_TEST;
+
+function recordingFixture(name, sleep) {
+  const script = [
+    'import { writeFileSync } from "node:fs";',
+    "writeFileSync(process.env.SF_PROVE_MARKER, JSON.stringify({ tmp: process.env.TMPDIR, pid: process.pid }));",
+    sleep ? "setInterval(() => {}, 1000);" : "",
+    "",
+  ].join("\n");
+  const dir = fixture(name, BASE_SRC, GOOD_SRC, GOOD_TEST);
+  sh("git", ["checkout", "-q", "-B", "base", "base"], dir);
+  write(dir, {
+    "package.json": JSON.stringify({ name: "fixture", private: true, type: "module", scripts: { test: "node record.mjs" } }) + "\n",
+    "record.mjs": script,
+  });
+  commit(dir, "record temp directory");
+  sh("git", ["checkout", "-q", "-B", "pr"], dir);
+  write(dir, { "src/clamp.js": GOOD_SRC, "src/clamp.test.js": GOOD_TEST });
+  commit(dir, "pr");
+  return dir;
+}
+
+const good = fixture("good", BASE_SRC, GOOD_SRC, GOOD_TEST);
+const weak = fixture("weak", BASE_SRC, WEAK_SRC, WEAK_TEST);
+const partial = fixture("partial", PARTIAL_BASE_SRC, PARTIAL_SRC, GOOD_TEST);
+const recording = recordingFixture("recording", false);
+const sleeping = recordingFixture("sleeping", true);
+let vitest, comments, stringChange, jsxSpace, testOnly, weakTestOnly, versionTestOnly;
+
+try {
+  console.log("== gate on fixtures ==");
+  const g = checkGood(gate);
+  expect("good PR without Stryker is INCONCLUSIVE (exit 3, revertFailed true)", g.ok, g.r.out + "exit " + g.r.code);
+  const w = checkWeak(gate);
+  expect("PR whose tests ignore the change fails as insensitive", w.ok, w.r.out + "exit " + w.r.code);
+  const p = checkPartial(gate);
+  expect("PR with an untested changed line fails on mutation score", p.ok, p.r.out + "exit " + p.r.code);
+  const bad = spawnSync(process.execPath, [gate, good], { encoding: "utf8" });
+  expect("missing arguments exit 2", bad.status === 2, "exit " + bad.status);
+  const missing = spawnSync(process.execPath, [gate, join(root, "nope"), "pr", "base"], { encoding: "utf8" });
+  expect("unknown repo exits 2", missing.status === 2, "exit " + missing.status);
+
+  vitest = vitestFixture();
+  const v = checkStrykerGood(gate);
+  expect("vitest PR with a changed .css file passes with Stryker on the .js file only", v.ok, v.r.out + "exit " + v.r.code);
+
+  const tsBase = '// old comment\nexport const label: string = "http://old";\nexport const re = /\\/\\/x/;\n';
+  const tsxBase = 'import { label } from "./label.ts";\nexport const View = () => <div>// text {/* old */}{label}</div>;\n';
+  const commentBase = { "server/label.ts": tsBase, "src/view.tsx": tsxBase };
+  comments = derive(vitest, "comments", commentBase, {
+    "server/label.ts": '/* new\n comment */\nexport const label: string = "http://old"; // inline\nexport const re = /\\/\\/x/;\n',
+    "src/view.tsx": 'import { label } from "./label.ts";\nexport const View = () => <div>// text {/* new */}{label}</div>;\n',
+  });
+  const c = checkComments(gate);
+  expect("comment-only TS and TSX PR is NO_CODE_CHANGE (exit 4)", c.ok, c.r.out + "exit " + c.r.code);
+
+  stringChange = derive(vitest, "string-change", commentBase, {
+    "server/label.ts": tsBase.replace("http://old", "http://new"),
+  });
+  const sc = checkStringChange(gate);
+  expect("changing comment-like text inside a string is a code change", sc.ok, sc.r.out + "exit " + sc.r.code);
+
+  const jsxBase = { "src/name.jsx": "export const Name = ({ first, last }) => <p>{first} {last}</p>;\n" };
+  jsxSpace = derive(vitest, "jsx-space", jsxBase, {
+    "src/name.jsx": "export const Name = ({ first, last }) => <p>{first}{last}</p>;\n",
+  });
+  const js = checkJsxSpace(gate);
+  expect("removing a rendered JSX space between expressions is a code change", js.ok, js.r.out + "exit " + js.r.code);
+
+  const onlyBase = {
+    "src/clamp.js": SUM_SRC,
+    "server/index.js": SUM_SRC,
+    "src/unused.js": "export function unused(a, b) {\n  return a === b && a > 1 ? true : false;\n}\n",
+    "src/clamp.test.js": VTEST("./clamp.js"),
+  };
+  testOnly = derive(vitest, "test-only", onlyBase, {
+    "tests/clamp.test.js": VTEST("../src/clamp.js") + "// additional test coverage\n",
+    "README.md": "tests\n",
+  });
+  const t = checkTestOnly(gate);
+  expect("test-only PR skips revert and runs Stryker only on imported production files", t.ok, t.r.out + "exit " + t.r.code);
+
+  versionTestOnly = derive(vitest, "version-test-only", {
+    "src/version.js": 'export const VERSION = "1.0";\n',
+  }, {
+    "src/version.test.js": 'import { test, expect } from "vitest";\nimport { VERSION } from "./version.js";\ntest("version", () => {\n  expect(VERSION).toBe("1.0");\n});\n',
+  });
+  const vt = checkVersionTestOnly(gate);
+  expect("test-only PR with a trivial VERSION test is INCONCLUSIVE (exit 3), not PASS", vt.ok, vt.r.out + "exit " + vt.r.code);
+
+  weakTestOnly = derive(vitest, "weak-test-only", onlyBase, {
+    "src/unused.test.js": 'import { test } from "vitest";\nimport { unused } from "./unused.js";\ntest("unused is defined", () => { void unused; });\n',
+  });
+  const wt = checkWeakTestOnly(gate);
+  expect("test-only PR with weak tests fails below 80", wt.ok, wt.r.out + "exit " + wt.r.code);
+
+  const tp = checkTempProbe(gate);
+  expect("non-executable /dev/shm falls back to the OS temp directory", tp.ok, tp.out);
+
+  const override = mkdtempSync(join(root, "override-"));
+  const marker = join(root, "override.json");
+  const ov = spawnSync(process.execPath, [gate, recording, "pr", "base"], {
+    encoding: "utf8",
+    env: { ...process.env, SF_SENSITIVITY_TMP: override, SF_PROVE_MARKER: marker },
+  });
+  const used = existsSync(marker) ? JSON.parse(readFileSync(marker, "utf8")).tmp : "";
+  expect("SF_SENSITIVITY_TMP overrides the temp directory and is cleaned on exit",
+    ov.status === 1 && used.startsWith(override + "/") && readdirSync(override).length === 0,
+    (ov.stdout ?? "") + (ov.stderr ?? "") + "exit " + ov.status + " temp " + used);
+  const badOverride = spawnSync(process.execPath, [gate, good, "pr", "base"], {
+    encoding: "utf8",
+    env: { ...process.env, SF_SENSITIVITY_TMP: join(root, "missing-temp") },
+  });
+  expect("invalid SF_SENSITIVITY_TMP exits 2", badOverride.status === 2, "exit " + badOverride.status);
+
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    const sig = await checkSignal(gate, signal);
+    expect(signal + " removes the temp directory and stops child tests", sig.ok, sig.out);
+  }
+
+  const link = join(root, "gate-link.mjs");
+  symlinkSync(gate, link);
+  const viaLink = spawnSync(process.execPath, [link, good, "pr", "base"], { encoding: "utf8" });
+  expect("gate called through a symlink still runs (exit 3, JSON printed)", viaLink.status === 3 && viaLink.stdout.includes('"verdict"'), "exit " + viaLink.status + " stdout " + viaLink.stdout);
+
+  const threshold = Number((readFileSync(gate, "utf8").match(/export const SCORE_THRESHOLD = (\d+);/) ?? [])[1]);
+  expect("SCORE_THRESHOLD is at least 80", threshold >= 80, "threshold " + threshold);
+
+  console.log("== mutants of the gate ==");
+  const source = readFileSync(gate, "utf8");
+  const control = join(root, "control.mjs");
+  writeFileSync(control, source);
+  const controlRun = checkGood(control);
+  expect("unmodified copy of the gate behaves like the original", controlRun.ok, controlRun.r.out);
+
+  for (const m of MUTANTS) {
+    const mutated = m.apply(source);
+    if (mutated === source) {
+      expect("mutant " + m.name + " applied", false, "pattern not found in gate source");
+      continue;
+    }
+    const path = join(root, m.name + ".mjs");
+    writeFileSync(path, mutated);
+    const caught = await m.caughtBy(path);
+    console.log((caught ? "  CAUGHT   " : "  SURVIVED ") + m.name);
+    if (!caught) failures++;
+  }
+} finally {
+  rmSync(root, { recursive: true, force: true });
+}
+
+console.log(failures === 0 ? "prove-test-sensitivity: ALL PASS" : "prove-test-sensitivity: FAIL (" + failures + ")");
+process.exit(failures === 0 ? 0 : 1);
