@@ -52,13 +52,16 @@ function makeGitFixture() {
 
 async function loadModules({ sSrc = sandboxSrc, wSrc = wrapperSrc } = {}) {
   const dir = mkDir("mod");
-  const sp = path.join(dir, "sf-sandbox.mjs");
-  const wp = path.join(dir, "sf-agent-wrapper.mjs");
+  const aDir = path.join(dir, "layers", "2-agents");
+  fs.mkdirSync(aDir, { recursive: true });
+  fs.copyFileSync(LEDGER_SRC_PATH, path.join(aDir, "ledger.mjs"));
+  const sp = path.join(aDir, "sf-sandbox.mjs");
+  const wp = path.join(aDir, "sf-agent-wrapper.mjs");
   fs.writeFileSync(sp, sSrc);
   fs.writeFileSync(wp, wSrc);
   const s = await import(pathToFileURL(sp).href + "?v=" + (++seq));
   const w = await import(pathToFileURL(wp).href + "?v=" + seq);
-  return { s, w };
+  return { s, w, wp, sp };
 }
 
 function fakePodmanFactory({ stdoutLines = [], stderrText = "", exitCode = 0, delayMs = 0, capture = [] }) {
@@ -205,6 +208,31 @@ const checks = {
     });
     assert.equal(code, 2, "SF_MAX_RUNS=0 must refuse with exit 2");
     assert.equal(captured.length, 0, "podman must not spawn when ledger refuses");
+
+    // B2: SF_TICKET_BUDGET_USD=0, bogus, and --max-budget-usd 0 must exit 2 before reserving/spawning
+    for (const [label, extraEnv, argv] of [
+      ["SF_TICKET_BUDGET_USD=0", { SF_TICKET_BUDGET_USD: "0" }, ["-p", "hi"]],
+      ["SF_TICKET_BUDGET_USD=bogus", { SF_TICKET_BUDGET_USD: "bogus" }, ["-p", "hi"]],
+      ["--max-budget-usd 0", {}, ["--max-budget-usd", "0", "-p", "hi"]],
+    ]) {
+      const capLog = [];
+      const ledZero = path.join(mkDir("led-zero"), "ledger.jsonl");
+      const codeZ = await w.runAgentWrapper("claude", argv, {
+        factoryDir: REPO,
+        secretsDir: mkDir("sec-zero"),
+        authBase,
+        env: { ...process.env, SF_LEDGER: ledZero, NOODLE_WORKTREE: gitFix.linked, NOODLE_SESSION_ID: "001-0-review-20270101-101010-abcd1234", ...extraEnv },
+        stdout: makeCaptureStream(),
+        stderr: makeCaptureStream(),
+        stdinIsTTY: true,
+        heartbeatMs: 0,
+        skipSignalHandlers: true,
+        spawnPodman: fakePodmanFactory({ capture: capLog }),
+      });
+      assert.equal(codeZ, 2, label + " must exit 2 before reserving");
+      assert.equal(capLog.length, 0, label + " must not spawn podman");
+      assert.equal(fs.existsSync(ledZero), false, label + " must not write ledger");
+    }
   },
 
   async authStagingAndErrors({ s, w }) {
@@ -283,6 +311,13 @@ const checks = {
   },
 
   async costAndHeartbeat({ s, w }) {
+    // B3: Claude exit 0 without any cost field must charge capUsd (estimated: true)
+    const claudeNoCost = s.createCostAccumulator("claude");
+    claudeNoCost.pushLine("hello plain text without json cost");
+    const ncRes = claudeNoCost.finalize({ capUsd: 0.5, exitCode: 0, isMeta: false, spawnError: false });
+    assert.equal(ncRes.usd, 0.5, "Claude exit 0 without cost field must charge capUsd");
+    assert.equal(ncRes.estimated, true, "Claude missing cost must be marked estimated");
+
     // Codex cached pricing
     const acc = s.createCostAccumulator("codex");
     acc.pushLine(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 2000 } }));
@@ -376,6 +411,72 @@ const checks = {
     assert.equal(afterMeta.token, "livetok", "live lock token must remain intact");
   },
 
+  async signalAndWatchdogWiring({ wp }) {
+    const stubDir = mkDir("stub-podman");
+    const logFile = path.join(stubDir, "podman.log");
+    const readyFile = path.join(stubDir, "ready");
+    const stubPath = path.join(stubDir, "podman");
+    fs.writeFileSync(stubPath, [
+      "#!/bin/sh",
+      'echo "$@" >> ' + JSON.stringify(logFile),
+      'if [ "$1" = "run" ]; then',
+      '  touch ' + JSON.stringify(readyFile),
+      '  sleep 30',
+      '  exit 0',
+      'fi',
+      'exit 0',
+    ].join("\n") + "\n", { mode: 0o755 });
+
+    const waitForFile = async (fp, ms = 4000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (fs.existsSync(fp)) return true;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return false;
+    };
+    const waitForLog = async (substr, ms = 5000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (fs.existsSync(logFile) && fs.readFileSync(logFile, "utf8").includes(substr)) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return false;
+    };
+
+    const runEnv = { ...process.env, PATH: stubDir + ":" + (process.env.PATH || "") };
+
+    // Case A: SIGTERM mid-run -> wrapper kills child, runs podman rm -f -t 0, records ledger, exits 143
+    const ledTerm = path.join(mkDir("led-term"), "ledger.jsonl");
+    const cTerm = spawn(process.execPath, [wp, "claude", "--version"], {
+      cwd: REPO,
+      env: { ...runEnv, SF_LEDGER: ledTerm },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.equal(await waitForFile(readyFile), true, "stub podman run did not start for SIGTERM test");
+    const termExit = new Promise((r) => cTerm.once("close", (code, sig) => r({ code, sig })));
+    cTerm.kill("SIGTERM");
+    const termRes = await termExit;
+    assert.equal(termRes.code, 143, "SIGTERM must exit 143 via wrapper signal handler, got " + JSON.stringify(termRes));
+    assert.equal(await waitForLog("rm -f -t 0 sf-noodle-"), true, "SIGTERM handler must invoke podman rm -f -t 0");
+    const termRows = fs.readFileSync(ledTerm, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(termRows.length, 1, "SIGTERM must settle ledger row");
+    assert.equal(termRows[0].exitCode, 143, "SIGTERM ledger row must record exitCode 143");
+
+    // Case B: SIGKILL mid-run -> wrapper's own detached watchdog invokes podman rm -f -t 0
+    fs.rmSync(logFile, { force: true });
+    fs.rmSync(readyFile, { force: true });
+    const ledKill = path.join(mkDir("led-sigkill"), "ledger.jsonl");
+    const cKill = spawn(process.execPath, [wp, "claude", "--version"], {
+      cwd: REPO,
+      env: { ...runEnv, SF_LEDGER: ledKill },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.equal(await waitForFile(readyFile), true, "stub podman run did not start for SIGKILL test");
+    cKill.kill("SIGKILL");
+    assert.equal(await waitForLog("rm -f -t 0 sf-noodle-"), true, "wrapper detached watchdog must invoke podman rm -f -t 0 after SIGKILL");
+  },
+
   async liveContainerAndWatchdog() {
     if (FAST) return;
     // Live claude --version inside Podman container
@@ -440,6 +541,10 @@ const mutants = [
   { name: "auth-dir-mode-not-checked", file: "sandbox", from: "if ((st.mode & 0o777) !== 0o700) {", to: "if (false) {", check: "authStagingAndErrors" },
   { name: "raw-log-unredacted", file: "wrapper", from: "redactRawLine(line)", to: "line", check: "n2RawLogRedaction" },
   { name: "raw-log-plain-text-only", file: "sandbox", from: 'if (t.startsWith("{") || t.startsWith("[")) {', to: "if (false) {", check: "n2RawLogRedaction" },
+  { name: "i2-zero-ticket-cap-runs", file: "wrapper", from: "if (!isMeta && !forkClaim && !(capUsd >= 0.01)) {", to: "if (false) {", check: "i2EnvAndBudgetCaps" },
+  { name: "i1-claude-missing-cost-free", file: "sandbox", from: "if ((!claudeSawCost || ((exitCode !== 0 || lineTruncated) && claudeUsd === 0)) && !isMeta) {", to: "if ((exitCode !== 0 || lineTruncated) && claudeUsd === 0 && !isMeta) {", check: "costAndHeartbeat" },
+  { name: "signal-handler-missing", file: "wrapper", from: "installSignals();", to: "// skip installSignals();", check: "signalAndWatchdogWiring" },
+  { name: "watchdog-not-spawned", file: "wrapper", from: "if (enableWatchdog) {", to: "if (false) {", check: "signalAndWatchdogWiring" },
   { name: "stale-lock-evicts-live-pid", file: "ledger", from: "function isPidAlive(pid) {", to: "function isPidAlive(pid) { return false;", check: "multiProcessClaimAndStaleLock" },
 ];
 

@@ -182,7 +182,8 @@ function withLedgerLock(filePath, fn) {
             try {
               tfd = fs.openSync(takeoverPath, "wx", 0o600);
               const cur = readLockMeta(lockPath);
-              const sameDead = (!holder && !cur) || (holder && cur && cur.token === holder.token && !isPidAlive(cur.pid));
+              const curStillOld = !holder && !cur && (Date.now() - fs.statSync(lockPath).mtimeMs > LOCK_STALE_MS);
+              const sameDead = curStillOld || (holder && cur && cur.token === holder.token && !isPidAlive(cur.pid));
               if (sameDead) {
                 fs.rmSync(lockPath, { force: true });
                 removed = true;

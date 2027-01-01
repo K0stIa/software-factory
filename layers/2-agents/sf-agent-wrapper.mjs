@@ -6,6 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import {
   MAX_RAW_LINE_BYTES,
@@ -176,8 +177,10 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
   let heartbeatTimer = null;
   let heartbeatInFlight = null;
   let rawLogFd = null;
-  let finalized = false;
+  let finalizePromise = null;
   let containerName = null;
+  let podmanChild = null;
+  let podmanSpawned = false;
   let signalReceived = null;
 
   const cleanupTemp = () => {
@@ -199,34 +202,36 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
     }
   };
 
-  const finalizeOnce = async ({ usd, tokens, estimated, exitCode }) => {
-    if (finalized) return { ok: true };
-    finalized = true;
-    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
-    if (heartbeatInFlight) {
-      await Promise.race([heartbeatInFlight, new Promise((r) => setTimeout(r, 5000))]);
-      heartbeatInFlight = null;
-    }
-    if (!reservationId) return { ok: true };
-    const recArgs = [
-      "--ledger", ledgerPath,
-      "--record",
-      "--reservation-id", reservationId,
-      "--est-usd", Number(usd).toFixed(6),
-      "--tokens", String(tokens || 0),
-      "--ticket", ticket,
-      "--cli", normProvider,
-      "--model", model || "default",
-      "--role", role || (readOnly ? "readonly" : "worker"),
-      "--exit-code", String(exitCode),
-    ];
-    if (estimated) recArgs.push("--estimated");
-    const rec = spawnLedgerSync(sandbox.factoryDir, recArgs, env);
-    if (rec.status !== 0) {
-      stderr.write("ledger record failed (exit " + rec.status + "): " + (rec.stderr || rec.stdout).trim() + "\n");
-      return { ok: false };
-    }
-    return { ok: true };
+  const finalizeOnce = ({ usd, tokens, estimated, exitCode }) => {
+    if (finalizePromise) return finalizePromise;
+    finalizePromise = (async () => {
+      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+      if (heartbeatInFlight) {
+        await Promise.race([heartbeatInFlight, new Promise((r) => setTimeout(r, 5000))]);
+        heartbeatInFlight = null;
+      }
+      if (!reservationId) return { ok: true };
+      const recArgs = [
+        "--ledger", ledgerPath,
+        "--record",
+        "--reservation-id", reservationId,
+        "--est-usd", Number(usd).toFixed(6),
+        "--tokens", String(tokens || 0),
+        "--ticket", ticket,
+        "--cli", normProvider,
+        "--model", model || "default",
+        "--role", role || (readOnly ? "readonly" : "worker"),
+        "--exit-code", String(exitCode),
+      ];
+      if (estimated) recArgs.push("--estimated");
+      const rec = spawnLedgerSync(sandbox.factoryDir, recArgs, env);
+      if (rec.status !== 0) {
+        stderr.write("ledger record failed (exit " + rec.status + "): " + (rec.stderr || rec.stdout).trim() + "\n");
+        return { ok: false };
+      }
+      return { ok: true };
+    })();
+    return finalizePromise;
   };
 
   const sigNums = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 };
@@ -237,8 +242,23 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
       handlers[sig] = () => {
         if (signalReceived) return;
         signalReceived = { sig, num };
-        if (containerName) killContainer(containerName);
-        Promise.resolve(finalizeOnce({ usd: capUsd, tokens: 0, estimated: true, exitCode: 128 + num }))
+        const child = podmanChild;
+        if (child) {
+          try { child.kill("SIGTERM"); } catch {}
+          setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 1500).unref?.();
+        }
+        const waitChild = child
+          ? Promise.race([
+              new Promise((r) => child.once("close", r)),
+              new Promise((r) => setTimeout(r, 3000)),
+            ])
+          : Promise.resolve();
+        waitChild
+          .then(() => {
+            if (containerName && podmanSpawned) killContainer(containerName);
+            const charge = podmanSpawned ? capUsd : 0;
+            return finalizeOnce({ usd: charge, tokens: 0, estimated: podmanSpawned, exitCode: 128 + num });
+          })
           .finally(() => {
             cleanupTemp();
             process.exit(128 + num);
@@ -256,6 +276,10 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
 
     // Step 1: pre-spawn budget reservation / fork claim.
     const forkClaim = !isMeta ? String(env.SF_FORK_RESERVATION || "").trim() : "";
+    if (!isMeta && !forkClaim && !(capUsd >= 0.01)) {
+      stderr.write("budget exceeded: session cap must be >= $0.01 (got " + capUsd + ")\n");
+      return 2;
+    }
     let reserveRes;
     if (forkClaim) {
       reserveRes = spawnLedgerSync(sandbox.factoryDir, [
@@ -328,7 +352,7 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
 
     if (heartbeatMs > 0) {
       heartbeatTimer = setInterval(() => {
-        if (heartbeatInFlight || finalized) return;
+        if (heartbeatInFlight || finalizePromise) return;
         heartbeatInFlight = spawnLedgerAsync(sandbox.factoryDir, ["--ledger", ledgerPath, "--refresh", reservationId], env)
           .then((res) => {
             if (res.status !== 0) stderr.write("WARN wrapper heartbeat refresh failed: " + (res.stderr || res.stdout).trim() + "\n");
@@ -371,8 +395,16 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
       forwardedArgs,
     });
 
+    // Yield once so any SIGTERM delivered during synchronous setup runs before Podman spawns (B1).
+    await new Promise((r) => setImmediate(r));
+    if (signalReceived) {
+      await finalizeOnce({ usd: 0, tokens: 0, estimated: false, exitCode: 128 + signalReceived.num });
+      return 128 + signalReceived.num;
+    }
+
     // Step 6: spawn Podman and stream stdout/stderr separately.
     const acc = createCostAccumulator(normProvider);
+    const decoder = new StringDecoder("utf8");
     let lineBuf = "";
     let lineOversize = false;
     const writeRawLine = (line) => {
@@ -381,7 +413,7 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
     };
     const feedStdout = (chunk) => {
       stdout.write(chunk);
-      const text = chunk.toString("utf8");
+      const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
       let start = 0;
       for (let i = 0; i < text.length; i++) {
         if (text[i] === "\n") {
@@ -412,9 +444,11 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
     };
 
     const { exitCode, spawnError } = await new Promise((resolve) => {
+      podmanSpawned = true;
       const child = spawnPodman(podmanArgs, {
         stdio: [stdinIsTTY ? "ignore" : "inherit", "pipe", "pipe"],
       });
+      podmanChild = child;
       let settled = false;
       child.stdout?.on("data", feedStdout);
       child.stderr?.on("data", (d) => stderr.write(d));
@@ -431,6 +465,8 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
       });
     });
 
+    const tailText = decoder.end();
+    if (tailText && !lineOversize) lineBuf += tailText;
     if (lineOversize) {
       writeRawLine("x".repeat(MAX_RAW_LINE_BYTES + 1));
       acc.markTruncated();
@@ -443,6 +479,11 @@ export async function runAgentWrapper(provider, argv, deps = {}) {
     const rec = await finalizeOnce({ usd: cost.usd, tokens: cost.tokens, estimated: cost.estimated, exitCode });
     if (!rec.ok) return exitCode || 1;
     return exitCode;
+  } catch (err) {
+    if (reservationId && !finalizePromise) {
+      await finalizeOnce({ usd: podmanSpawned ? capUsd : 0, tokens: 0, estimated: podmanSpawned, exitCode: 1 });
+    }
+    throw err;
   } finally {
     removeSignals();
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }

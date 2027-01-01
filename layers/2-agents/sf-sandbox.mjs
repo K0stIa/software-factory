@@ -255,17 +255,19 @@ export function rewriteProviderArgs({ provider, argv, readOnly, capUsd, isMeta, 
       }
       out.push(a);
     }
-    const prefix = ["--max-budget-usd", Number(capUsd).toFixed(2)];
+    const floored = Math.floor(Number(capUsd) * 100) / 100;
+    const prefix = ["--max-budget-usd", floored.toFixed(2)];
     if (readOnly) prefix.push("--permission-mode", "plan");
     return [...prefix, ...out, ...tail];
   }
 
   if (provider === "codex") {
     const parsed = parseCliFlags(head);
-    if (!parsed.model && !String(modelEnv || "").trim()) {
+    if (!parsed.model) {
+      const targetModel = String(modelEnv || "").trim() || DEFAULT_CODEX_MODEL;
       const out = [...head];
-      if (out[0] === "exec") out.splice(1, 0, "-m", DEFAULT_CODEX_MODEL);
-      else out.unshift("-m", DEFAULT_CODEX_MODEL);
+      if (out[0] === "exec") out.splice(1, 0, "-m", targetModel);
+      else out.unshift("-m", targetModel);
       return [...out, ...tail];
     }
   }
@@ -405,6 +407,7 @@ export function redactRawLine(line) {
 
 export function createCostAccumulator(provider) {
   let claudeUsd = 0;
+  let claudeSawCost = false;
   let codexTokens = 0;
   let codexCached = 0;
   let codexSawUsage = false;
@@ -428,10 +431,10 @@ export function createCostAccumulator(provider) {
       }
       return;
     }
-    const a = Number(obj && obj.total_cost_usd);
-    const b = Number(obj && obj.cost_usd);
-    if (Number.isFinite(a) && a > claudeUsd) claudeUsd = a;
-    if (Number.isFinite(b) && b > claudeUsd) claudeUsd = b;
+    const a = obj && obj.total_cost_usd != null ? Number(obj.total_cost_usd) : NaN;
+    const b = obj && obj.cost_usd != null ? Number(obj.cost_usd) : NaN;
+    if (Number.isFinite(a)) { claudeSawCost = true; if (a > claudeUsd) claudeUsd = a; }
+    if (Number.isFinite(b)) { claudeSawCost = true; if (b > claudeUsd) claudeUsd = b; }
   }
 
   return {
@@ -448,7 +451,7 @@ export function createCostAccumulator(provider) {
         const usd = Math.max(CODEX_MIN_USD, rawUsd);
         return { usd, tokens: codexTokens, estimated: true };
       }
-      if ((exitCode !== 0 || lineTruncated) && claudeUsd === 0 && !isMeta) {
+      if ((!claudeSawCost || ((exitCode !== 0 || lineTruncated) && claudeUsd === 0)) && !isMeta) {
         return { usd: capUsd, tokens: 0, estimated: true };
       }
       return { usd: claudeUsd, tokens: 0, estimated: false };
@@ -540,9 +543,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
   const poll = setInterval(() => {
     if (isPidAlive(wrapperPid)) return;
     clearInterval(poll);
-    for (let i = 0; i < 6; i++) {
-      const r = spawnSync(podmanBin, ["rm", "-f", "-t", "0", containerName], { encoding: "utf8", timeout: 5000 });
-      if (r.status === 0) break;
+    let absentStreak = 0;
+    for (let i = 0; i < 8; i++) {
+      spawnSync(podmanBin, ["rm", "-f", "-t", "0", containerName], { encoding: "utf8", timeout: 5000 });
+      const ps = spawnSync(podmanBin, ["ps", "-a", "--filter", "name=^" + containerName + "$", "--format", "{{.Names}}"], { encoding: "utf8", timeout: 5000 });
+      if (ps.status === 0 && !String(ps.stdout || "").trim()) {
+        absentStreak++;
+        if (absentStreak >= 2) break;
+      } else {
+        absentStreak = 0;
+      }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
     }
     if (authDir) {
