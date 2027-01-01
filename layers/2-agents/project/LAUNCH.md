@@ -12,16 +12,28 @@
    - `brief.md`: бриф для координатора, тобто вивід `brief.mjs` (стандартна політика + SPEC). Готовий бриф можна передати через `--brief <файл>`.
    - `launch.json`: repo, base, scope, шлях до брифу, ledger.
    - `CHECKLIST.md`: що вставити в Grok Build.
-4. Без `--dry-run` записує в ledger один рядок через `recordRun`: `cli: project`, `role: project-launch`, `ticket: project-<scope>`, `estUsd: 0`. Сам запуск Project грошей не коштує, витрати агентів пишуться окремо.
+4. Без `--dry-run` записує в ledger один рядок через `recordRun`: `cli: project`, `role: project-launch`, `ticket: project-<scope>`, `status: cost_unknown`, `estUsd: null`. Координатор і cloud agents витрачають кошти, а під час запуску ця сума невідома.
 
 ## Ручний запуск
 
 1. Виконай dry-run і переглянь `brief.md`:
    `bin/factory launch SPEC.md --repo K0stIa/medcheck-web --base sf/stage-a --scope A --dry-run --out /tmp/launch-A`
-2. Виконай ту саму команду без `--dry-run`, щоб записати запуск у ledger.
-3. Пройди `CHECKLIST.md`: Projects, New Project, вибрати репозиторій, Create Project, вставити весь `brief.md` у чат координатора.
-4. URL агента має вигляд `https://cursor.com/agents/bc-<uuid>`. Він в адресному рядку відкритого Project.
-5. Ledger не має поля для id агента. Запиши `bc-<uuid>` у звіт поруч із рядком ledger `role: project-launch`.
+2. Запускай прогін лише після того, як Kostia схвалив саме цей прогін. Shepherd запускає тільки схвалені прогони, як ручні, так і через `--api`.
+3. Виконай ту саму команду без `--dry-run`, щоб записати запуск у ledger.
+4. Пройди `CHECKLIST.md`: Projects, New Project, вибрати репозиторій, Create Project, вставити весь `brief.md` у чат координатора.
+5. URL агента має вигляд `https://cursor.com/agents/bc-<uuid>`. Він в адресному рядку відкритого Project.
+6. Ledger не має поля для id агента. Запиши `bc-<uuid>` у звіт поруч із рядком ledger `role: project-launch`.
+7. Після завершення Project запиши фактичну вартість (див. нижче).
+
+## Фактична вартість
+
+Поки в ledger є рядок `cost_unknown`, підсумок ledger показує `status: cost_unknown` і `totalUsd: null`. Нові запуски, резервування й dispatch у цьому ledger заблоковані для всіх ticket, бо всі вони ділять один ліміт бюджету.
+
+Коли фактична вартість відома, додай закривальний рядок:
+
+`node layers/2-agents/ledger.mjs --settle-cost --ticket project-A --actual-usd 1.25 --ledger evidence/ledger.jsonl`
+
+Команда додає рядок `status: cost_recorded` з тим самим ticket і сумою в `estUsd` та `actualUsd`. Ця сума закриває всі попередні невідомі вартості цього ticket і враховується в бюджеті. Запиши лише вартість Project, якої ще немає окремими рядками в ledger, щоб не порахувати її двічі. Запис `$0` допустимий тільки якщо фактична вартість справді нульова. Повторне закриття без відкритого `cost_unknown` відхиляється з кодом 2.
 
 ## API (необов'язково)
 

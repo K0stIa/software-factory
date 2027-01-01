@@ -78,13 +78,15 @@ function checklist(p, briefPath) {
     "Параметри: repo @@REPO@@, base @@BASE@@, scope @@SCOPE@@.",
     "Бриф: @@BRIEF@@ (@@SOURCE@@).",
     "",
-    "1. Відкрий Agents Window, у лівій панелі розділ Projects, натисни New Project.",
-    "2. Під Workspace вибери @@REPO@@. Під Model залиш типову або вибери потрібну.",
-    "3. Натисни Create Project. Project відкриється як чат з координатором.",
-    "4. Встав у чат координатора весь вміст @@BRIEF@@. Перевір, що в брифі base = @@BASE@@, а не main.",
-    "5. URL агента має вигляд https://cursor.com/agents/bc-<uuid>. Скопіюй його з адресного рядка.",
-    "6. Запиши id bc-<uuid> у звіт поруч із рядком ledger role project-launch (ticket @@TICKET@@). Повторно ledger не записуй.",
-    "7. Ніколи не мерджити в main. Мердж лише за прямим словом Kostia на конкретний PR.",
+    "1. Запускай лише після того, як Kostia схвалив цей прогін. Shepherd запускає тільки схвалені прогони.",
+    "2. Відкрий Agents Window, у лівій панелі розділ Projects, натисни New Project.",
+    "3. Під Workspace вибери @@REPO@@. Під Model залиш типову або вибери потрібну.",
+    "4. Натисни Create Project. Project відкриється як чат з координатором.",
+    "5. Встав у чат координатора весь вміст @@BRIEF@@. Перевір, що в брифі base = @@BASE@@, а не main.",
+    "6. URL агента має вигляд https://cursor.com/agents/bc-<uuid>. Скопіюй його з адресного рядка.",
+    "7. Запиши id bc-<uuid> у звіт поруч із рядком ledger role project-launch (ticket @@TICKET@@). Повторно запуск у ledger не записуй.",
+    "8. Коли відома фактична вартість, запиши її: @@SETTLE@@. До цього нові запуски в цьому ledger заблоковані.",
+    "9. Ніколи не мерджити в main. Мердж лише за прямим словом Kostia на конкретний PR.",
     "",
     "Запис ledger: @@RECORDED@@.",
     "",
@@ -96,6 +98,7 @@ function checklist(p, briefPath) {
     .replaceAll("@@SOURCE@@", p.briefSource)
     .replaceAll("@@TICKET@@", "project-" + p.scope)
     .replaceAll("@@RECORDED@@", p.ledgerRecorded ? "зроблено" : "не зроблено (dry-run)")
+    .replaceAll("@@SETTLE@@", "@@BT@@" + p.ledgerCommand + "@@BT@@")
     .replaceAll("@@BT@@", String.fromCharCode(96));
 }
 
@@ -158,7 +161,7 @@ export async function launch(args) {
 
     let ledgerRecorded = false;
     if (!dryRun) {
-      recordRun({ cli: "project", model: "project", role: "project-launch", ticket: "project-" + values.scope, tokens: 0, estUsd: 0, exitCode: 0 }, ledger);
+      recordRun({ cli: "project", model: "project", role: "project-launch", ticket: "project-" + values.scope, status: "cost_unknown", exitCode: 0 }, ledger);
       ledgerRecorded = true;
     }
     const plan = {
@@ -172,7 +175,7 @@ export async function launch(args) {
       briefSource: brief.source,
       ledger: resolve(ledger),
       ledgerRecorded,
-      ledgerCommand: "node layers/2-agents/ledger.mjs --record --cli project --role project-launch --ticket project-" + values.scope + " --est-usd 0 --ledger " + ledger,
+      ledgerCommand: "node layers/2-agents/ledger.mjs --settle-cost --ticket project-" + values.scope + " --actual-usd <USD> --ledger " + ledger,
       agentId: api?.agentId ?? null,
       agentUrl: api?.url ?? null,
       api: api ? { skipped: api.skipped ?? null, keyPresent: api.keyPresent ?? true } : null,
