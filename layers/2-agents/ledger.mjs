@@ -7,8 +7,8 @@ import path from "node:path";
 
 export const DEFAULT_LEDGER = process.env.SF_LEDGER || "evidence/ledger.jsonl";
 // Hard maxima. Environment variables and arguments may lower these limits, never raise them.
-export const HARD_MAX_BUDGET_USD = 100;
-export const HARD_MAX_RUNS = 200;
+const HARD_MAX_BUDGET_USD = 100;
+const HARD_MAX_RUNS = 200;
 export const DEFAULT_BUDGET_USD = HARD_MAX_BUDGET_USD;
 export const DEFAULT_MAX_RUNS = HARD_MAX_RUNS;
 
@@ -118,7 +118,6 @@ function reapExpiredReservationsLocked(full, skipId = null) {
     try {
       rec = JSON.parse(fs.readFileSync(p, "utf8"));
     } catch {
-      process.stderr.write("WARN ledger: unreadable reservation file " + p + "\n");
       continue;
     }
     if (now - Number(rec.tsMs || 0) <= RESERVATION_TTL_MS) continue;
@@ -206,7 +205,7 @@ export function readReservations(filePath = DEFAULT_LEDGER, recordedIds = null) 
       if (recordedIds && recordedIds.has(rec.id)) continue;
       active.push(rec);
     } catch {
-      process.stderr.write("WARN ledger: unreadable reservation file " + p + "\n");
+      // ignore transient or corrupt reservation file
     }
   }
   return active;

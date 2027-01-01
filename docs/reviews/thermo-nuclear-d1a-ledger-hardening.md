@@ -17,3 +17,6 @@ Verdict: PASS
 
 ## Follow-up after Opus review of f61dc49
 Opus found that a whitespace-only SF_BUDGET_USD or SF_MAX_RUNS was treated as unset and opened the cap to the maximum, while origin/main refused it. envLimit now treats only unset or "" as absent. The caps check covers both whitespace cases, and mutant whitespace-env-opens is caught.
+
+## Follow-up after verify:clean on f61dc49
+verify:clean failed at check-5: knip reported duplicate exports HARD_MAX_BUDGET_USD|DEFAULT_BUDGET_USD and HARD_MAX_RUNS|DEFAULT_MAX_RUNS. The hard maxima are now module-private constants; the exported defaults alias them. The WARN lines for unreadable reservation files were removed, because the Go dispatcher parses stdout and stderr together and a warning would turn a successful reserve into a refusal.
