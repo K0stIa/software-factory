@@ -511,6 +511,65 @@ function importedProduction(dir, tests, parse) {
   return [...found].sort();
 }
 
+
+// Stryker reads directives from comments: "Stryker disable [next-line] <mutators>: reason".
+// Policy: only "// Stryker disable next-line <one mutator>: <reason>" is allowed; every other disable is broad.
+const STRYKER_DIRECTIVE = /^\s?Stryker (disable|restore)(?: (next-line))? ([a-zA-Z, ]+)(?::(.+)?)?/;
+
+function broadDisables(text) {
+  const broad = [];
+  // Scan the source text directly so quotes in JSX or regex literals cannot hide a directive.
+  // Identical directive text inside a string is also rejected.
+  const pattern = /(\/\/|\/\*)(?=\s?Stryker disable)/g;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index + 2;
+    const block = match[1] === "/*";
+    // In a block comment the directive may follow a single newline.
+    const lineStart = block && start < text.length && /\s/.test(text[start]) ? start + 1 : start;
+    let end = text.indexOf("\n", lineStart);
+    if (end === -1) end = text.length;
+    if (block) {
+      const close = text.indexOf("*/", start);
+      if (close !== -1 && close < end) end = close;
+    }
+    const value = text.slice(start, end);
+    const m = STRYKER_DIRECTIVE.exec(value);
+    if (!m || m[1] !== "disable") continue;
+    const mutators = m[3].split(",").map((x) => x.trim()).filter(Boolean);
+    const reason = (m[4] ?? "").trim();
+    const allowed = !block && m[2] === "next-line" && mutators.length === 1 &&
+      mutators[0].toLowerCase() !== "all" && reason !== "";
+    if (!allowed) broad.push(value.trim().replace(/\s+/g, " "));
+  }
+  return broad;
+}
+
+async function newBroadDisables(dir, mergeBase, headSha) {
+  const listed = (await git(dir, ["ls-tree", "-r", "--name-only", "-z", headSha, "--", ...SOURCE_DIRS])).stdout;
+  // A renamed file keeps its base path, so its old disables are still "in the base".
+  const renamedFrom = new Map();
+  const status = (await git(dir, ["diff", "--name-status", "-M", "-z", mergeBase, headSha, "--", ...SOURCE_DIRS])).stdout.split("\0");
+  for (let i = 0; i < status.length && status[i]; ) {
+    if (status[i].startsWith("R")) {
+      renamedFrom.set(status[i + 2], status[i + 1]);
+      i += 3;
+    } else i += 2;
+  }
+  const found = [];
+  for (const file of listed.split("\0").filter((f) => f && isSource(f) && isMutable(f))) {
+    const head = broadDisables((await git(dir, ["show", headSha + ":" + file])).stdout);
+    if (head.length === 0) continue;
+    const basePath = renamedFrom.get(file) ?? file;
+    const base = (await existsAt(dir, mergeBase, basePath)) ? broadDisables((await git(dir, ["show", mergeBase + ":" + basePath])).stdout) : [];
+    for (const d of head) {
+      const at = base.indexOf(d);
+      if (at === -1) found.push(file + ": " + d);
+      else base.splice(at, 1);
+    }
+  }
+  return found;
+}
+
 async function prepareCheckout(repo, head, base, tmp) {
   const dir = join(tmp, "repo");
   const isUrl = /^[a-z]+:\/\//.test(repo) || repo.startsWith("git@");
@@ -564,6 +623,11 @@ async function checkSensitivity(repo, head, base) {
     verdict: "FAIL",
     reasons: [],
   };
+  const broad = await newBroadDisables(dir, mergeBase, headSha);
+  if (broad.length > 0) {
+    result.reasons.push("broad Stryker disable added by the PR; only // Stryker disable next-line <mutator>: <reason> is allowed: " + broad.join("; "));
+    return result;
+  }
   const testOnly = files.length === 0 && tests.length > 0 && all.every((f) => isTest(f) || /\.md$/i.test(f));
   if (testOnly) {
     result.changeKind = "test-only";
