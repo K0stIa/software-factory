@@ -193,8 +193,17 @@ async function resolveCommit(dir, ref) {
   throw new SetupError("cannot resolve ref: " + ref);
 }
 
+// Node's matchesGlob skips dotfiles under **; a literal dir/** covers everything below dir.
+function matchesProdGlob(path, glob) {
+  if (glob.endsWith("/**")) {
+    const dir = glob.slice(0, -3);
+    if (dir && !/[*?[\]{}()!+@\\]/.test(dir)) return path.startsWith(dir + "/");
+  }
+  return matchesGlob(path, glob);
+}
+
 function isSource(path) {
-  return prodGlobs.some((g) => matchesGlob(path, g)) && !TEST_FILE.test(path);
+  return prodGlobs.some((g) => matchesProdGlob(path, g)) && !TEST_FILE.test(path);
 }
 
 async function changedSources(dir, baseSha, headSha) {
@@ -216,7 +225,10 @@ async function revertSources(dir, mergeBase, files) {
 
 async function restoreHead(dir) {
   await git(dir, ["reset", "--hard", "--quiet", "HEAD"]);
-  await git(dir, ["clean", "-fdq"]);
+  const untracked = (await git(dir, ["ls-files", "--others", "--exclude-standard", "-z"])).stdout.split("\0").filter(Boolean);
+  for (const f of untracked) {
+    if (isSource(f)) rmSync(join(dir, f), { recursive: true, force: true });
+  }
 }
 
 function testCommands(dir) {

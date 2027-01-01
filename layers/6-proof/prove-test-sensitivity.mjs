@@ -374,6 +374,7 @@ const globCases = {
   defaultsSrc: globFixture("globs-default-src", null, null, "src/clamp.js"),
   headIgnored: globFixture("globs-head-ignored", "src/**\nserver/**\n", "layers/**\n", "layers/calc.mjs"),
   headNarrowed: globFixture("globs-head-narrowed", "layers/**\nbin/**\n", "docs/**\n", "layers/calc.mjs"),
+  dotPath: globFixture("globs-dot-path", null, null, "src/.generated/clamp.js"),
   layersProd: globFixture("globs-layers", "layers/**\nbin/**\n", null, "layers/calc.mjs"),
 };
 
@@ -386,6 +387,7 @@ function globResults(script) {
     defaultGlobsStillSeeSrc: prod(r.defaultsSrc, "src/clamp.js"),
     headGlobsIgnoredBaseWins: noProd(r.headIgnored) && r.headIgnored.json?.prodGlobs?.join() === "src/**,server/**",
     headCannotNarrowBaseGlobs: prod(r.headNarrowed, "layers/calc.mjs") && r.headNarrowed.json?.prodGlobsSource === "merge-base:.factory/prod-globs",
+    defaultGlobsIncludeDotPaths: prod(r.dotPath, "src/.generated/clamp.js"),
     layersGlobsMakeLayersProd: prod(r.layersProd, "layers/calc.mjs") && !/no production files/.test(r.layersProd.out),
   };
 }
@@ -579,6 +581,7 @@ try {
   }
   const GLOB_MUTANTS = [
     { name: "globs-read-from-pr-head", from: 'git(dir, ["show", mergeBase + ":" + PROD_GLOBS_FILE], false)', to: 'git(dir, ["show", "HEAD:" + PROD_GLOBS_FILE], false)' },
+    { name: "directory-globs-skip-dotfiles", from: 'return path.startsWith(dir + "/");', to: 'return matchesGlob(path, glob);' },
     { name: "prod-globs-file-ignored", from: 'if (shown.code !== 0) {', to: 'if (true) {' },
   ];
   for (const m of GLOB_MUTANTS) {
