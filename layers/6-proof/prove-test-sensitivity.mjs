@@ -531,5 +531,5 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-  console.log(failures === 0 ? "prove-test-sensitivity: ALL PASS" : "prove-test-sensitivity: FAIL (" + failures + ")");
+console.log(failures === 0 ? "prove-test-sensitivity: ALL PASS" : "prove-test-sensitivity: FAIL (" + failures + ")");
 process.exit(failures === 0 ? 0 : 1);
