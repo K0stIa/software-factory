@@ -4,7 +4,7 @@ Lessons from the Software Factory pilot. Each lesson is: problem -> rule -> how 
 "not checked yet" means no automated check exists for the rule today.
 
 1. ARCH before the PR
-   - Problem: a PR opened before the architect reviewed the branch head gets reviewed only after it exists, and later commits need another review.
+   - Problem: the earlier review rule in K0stIa/kostia-fleet required an architect PASS only before merging, so a PR could be opened before the architect reviewed its branch head.
    - Rule: push the feature branch, get `ARCH <sha> PASS` on the branch head, and open the PR only after that. Later commits are re-reviewed on the new head (K0stIa/kostia-fleet commit d0ea6d7).
    - How it is checked: not checked yet.
 

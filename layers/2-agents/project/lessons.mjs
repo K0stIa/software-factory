@@ -8,8 +8,8 @@ function fail(message) {
   throw Object.assign(new Error(message), { inputError: true });
 }
 
-function run(cmd, args, cwd) {
-  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 120000, cwd });
+function run(cmd, args) {
+  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 120000 });
   if (r.status !== 0) fail(cmd + " " + args.join(" ") + " failed: " + ((r.stderr || r.error?.message || "").trim()));
   return r.stdout;
 }
@@ -27,6 +27,7 @@ export function candidateLessons(entries) {
       if (m.verdict !== "FAIL") continue;
       const reasons = [];
       for (let j = i + 1; j < lines.length && reasons.length < 3; j++) {
+        if (verdictInLine(lines[j], "ARCH") || verdictInLine(lines[j], "VERDICT")) break;
         const text = lines[j].trim();
         if (text !== "") reasons.push(text);
       }
@@ -113,7 +114,6 @@ function git(args) {
 function openDraftPr(repo, number, draft) {
   if (git(["status", "--porcelain"]) !== "") fail("working tree is not clean; not creating a draft branch");
   const branch = "lessons/draft-" + repo.replace("/", "-") + "-" + number;
-  if (branch === "main" || branch.endsWith("/main")) fail("refusing to use main");
   const path = "docs/lessons-drafts/" + repo.replace("/", "-") + "-" + number + ".md";
   const start = git(["rev-parse", "--abbrev-ref", "HEAD"]);
   git(["fetch", "-q", "origin", "main"]);
@@ -134,9 +134,11 @@ function openDraftPr(repo, number, draft) {
 export function lessons(args) {
   const { repo, number, values } = parseTarget(args);
   const source = repo + "#" + number;
-  const draft = renderDraft(source, candidateLessons(loadEntries(repo, number, values.comments)));
+  const candidates = candidateLessons(loadEntries(repo, number, values.comments));
+  const draft = renderDraft(source, candidates);
   if (values.out) writeFileSync(values.out, draft);
   if (!values["open-pr"]) return draft;
+  if (candidates.length === 0) fail("no candidate lessons; draft PR not created");
   const created = openDraftPr(repo, number, draft);
   return draft + "draft PR: " + created.url + "\nbranch: " + created.branch + "\nfile: " + created.path + "\n";
 }
