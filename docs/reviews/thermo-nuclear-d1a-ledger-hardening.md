@@ -14,3 +14,6 @@ D1a of the clean-noodle plan (architect plan section 8c): harden layers/2-agents
 - No check is weakened: prove-budget-stop, prove-forks, prove-dispatch-cancel and the Lean equivalence check pass unchanged.
 
 Verdict: PASS
+
+## Follow-up after Opus review of f61dc49
+Opus found that a whitespace-only SF_BUDGET_USD or SF_MAX_RUNS was treated as unset and opened the cap to the maximum, while origin/main refused it. envLimit now treats only unset or "" as absent. The caps check covers both whitespace cases, and mutant whitespace-env-opens is caught.

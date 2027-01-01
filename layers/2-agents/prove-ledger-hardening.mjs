@@ -215,6 +215,8 @@ const checks = {
       [[], { SF_BUDGET_USD: "0" }, "SF_BUDGET_USD=0"],
       [[], { SF_MAX_RUNS: "0" }, "SF_MAX_RUNS=0"],
       [[], { SF_BUDGET_USD: "abc" }, "SF_BUDGET_USD=abc"],
+      [[], { SF_BUDGET_USD: " " }, "SF_BUDGET_USD=whitespace"],
+      [[], { SF_MAX_RUNS: " " }, "SF_MAX_RUNS=whitespace"],
     ]) {
       ledger = tempLedger("closed");
       const c = cli(L.file, ["--ledger", ledger, "--est-usd", "0.1", "--reserve", ...args], env);
@@ -325,6 +327,7 @@ const mutants = [
   { name: "arg-cap-1000", from: "    return Math.min(HARD_MAX_BUDGET_USD, Math.max(0, Number(override)));", to: "    return Math.max(0, Number(override));", check: "caps" },
   { name: "max-runs-unclamped", from: "  return Math.min(HARD_MAX_RUNS, Math.max(0, Math.floor(env.value)));", to: "  return Math.max(0, Math.floor(env.value));", check: "caps" },
   { name: "zero-cap-opens", from: "    return Math.min(HARD_MAX_BUDGET_USD, Math.max(0, Number(override)));", to: "    return Number(override) > 0 ? Math.min(HARD_MAX_BUDGET_USD, Number(override)) : HARD_MAX_BUDGET_USD;", check: "caps" },
+  { name: "whitespace-env-opens", from: '  if (raw == null || String(raw) === "") return { set: false };', to: '  if (raw == null || String(raw).trim() === "") return { set: false };', check: "caps" },
   { name: "settlement-counts-as-run", from: "  const committedRuns = rows.filter((r) => !isSettlement(r)).length;", to: "  const committedRuns = rows.length;", check: "runCount" },
   { name: "double-claim", from: '    if (rec.claimed === true) return { ok: false, reason: "fork reservation already claimed" };', to: "", check: "claim" },
   { name: "rename-not-json", from: "  fs.renameSync(tmp, reservationFile(filePath, id));\n}\n\nfunction reservedAt", to: "  fs.renameSync(tmp, reservationFile(filePath, id).replace(/\\.json$/, \".claimed\"));\n}\n\nfunction reservedAt", check: "claim" },

@@ -23,10 +23,11 @@ function toMicro(usd) {
   return Math.round(Number(usd || 0) * MICRO);
 }
 
-// Absent or empty env means "not set". A present value that is not a number closes the gate (0).
+// Unset or empty env means "not set". Any other present value that is not a positive number
+// (whitespace, text) closes the gate (0), as Number(" ") === 0 did before.
 function envLimit(name) {
   const raw = process.env[name];
-  if (raw == null || String(raw).trim() === "") return { set: false };
+  if (raw == null || String(raw) === "") return { set: false };
   const n = Number(raw);
   return { set: true, value: Number.isFinite(n) ? n : 0 };
 }
