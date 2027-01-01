@@ -9,10 +9,14 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 export const SCORE_THRESHOLD = 80;
 const SOURCE_DIRS = ["src", "server"];
-const TEST_FILE = /(^|\/)(testing|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+const TEST_FILE = /(^|\/)(testing|__tests__|__snapshots__)\/|\.(test|spec|stories)\.[cm]?[jt]sx?$|\.snap$/;
+const MUTABLE_FILE = /\.[cm]?[jt]sx?$/;
+const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 const STRYKER = ["@stryker-mutator/core@10", "@stryker-mutator/vitest-runner@10"];
 const TIMEOUT_MS = 20 * 60 * 1000;
 
@@ -45,6 +49,13 @@ function git(cwd, args, check = true) {
   const r = run("git", args, cwd);
   if (check && r.code !== 0) throw new SetupError("git " + args.join(" ") + " failed: " + r.out.trim());
   return r;
+}
+
+// Resolve in the repository the user named, so origin/main means that repository's origin/main.
+function resolveInSource(source, ref) {
+  if (!ref || ref.startsWith("-")) throw new SetupError("bad ref: " + ref);
+  const r = git(source, ["rev-parse", "--verify", "--quiet", ref + "^{commit}"], false);
+  return r.code === 0 ? r.out.trim() : null;
 }
 
 function resolveCommit(dir, ref) {
@@ -251,8 +262,8 @@ function prepareCheckout(repo, head, base, tmp) {
   const cloned = run("git", ["clone", "--quiet", "--no-checkout", source, dir], tmp);
   if (cloned.code !== 0) throw new SetupError("clone failed: " + cloned.out.trim());
   if (!isUrl) git(dir, ["fetch", "--quiet", source, "+refs/heads/*:refs/remotes/local/*"], false);
-  const headSha = resolveCommit(dir, head);
-  const baseSha = resolveCommit(dir, base);
+  const headSha = (!isUrl && resolveInSource(source, head)) || resolveCommit(dir, head);
+  const baseSha = (!isUrl && resolveInSource(source, base)) || resolveCommit(dir, base);
   git(dir, ["checkout", "--quiet", "--detach", headSha]);
   return { dir, headSha, baseSha };
 }
@@ -299,8 +310,14 @@ export function sensitivity(repo, head, base) {
     if (!result.revertFailed) result.reasons.push("tests are insensitive to the change: they pass with src/ and server/ reverted to base");
 
     let counts;
+    const mutable = files.filter((f) => MUTABLE_FILE.test(f) && !DECLARATION_FILE.test(f));
+    result.mutatedFiles = mutable;
+    if (mutable.length === 0) {
+      result.reasons.push("PR changes no JS/TS production files, so no mutants can be produced");
+      return result;
+    }
     if (usesVitest(dir)) {
-      const s = runStryker(dir, tmp, files);
+      const s = runStryker(dir, tmp, mutable);
       if (!s.error) {
         result.mode = "stryker";
         counts = s;
@@ -310,7 +327,7 @@ export function sensitivity(repo, head, base) {
     }
     if (!counts) {
       result.mode = "fallback";
-      counts = runFallback(dir, mergeBase, headSha, files, cmds);
+      counts = runFallback(dir, mergeBase, headSha, mutable, cmds);
     }
     result.caught = counts.caught;
     result.total = counts.total;
@@ -354,6 +371,14 @@ function main(argv) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {
+function isMain() {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   process.exit(main(process.argv.slice(2)));
 }

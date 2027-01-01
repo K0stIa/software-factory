@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { symlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const gate = resolve(dirname(fileURLToPath(import.meta.url)), "test-sensitivity.mjs");
@@ -107,6 +108,29 @@ const MUTANTS = [
   },
 ];
 
+// Vitest fixture: a changed .css file next to the changed .ts file must not knock Stryker out.
+function vitestFixture() {
+  const dir = join(root, "vitest-css");
+  mkdirSync(join(dir, "src"), { recursive: true });
+  sh("git", ["init", "-q", "-b", "base"], dir);
+  write(dir, {
+    "package.json": JSON.stringify({ name: "fixture", private: true, type: "module", scripts: { test: "vitest run" }, devDependencies: { vitest: "latest" } }, null, 2) + "\n",
+    "src/clamp.js": BASE_SRC,
+    "src/a.css": ".a { color: red; }\n",
+    "src/clamp.test.js": 'import { test, expect } from "vitest";\nimport { clamp } from "./clamp.js";\ntest("negative becomes zero", () => {\n  expect(clamp(-3)).toBe(0);\n});\n',
+  });
+  sh("npm", ["install", "--no-audit", "--no-fund"], dir);
+  commit(dir, "base");
+  sh("git", ["checkout", "-q", "-b", "pr"], dir);
+  write(dir, {
+    "src/clamp.js": GOOD_SRC,
+    "src/a.css": ".a { color: blue; }\n",
+    "src/clamp.test.js": 'import { test, expect } from "vitest";\nimport { clamp } from "./clamp.js";\ntest("negative becomes zero", () => {\n  expect(clamp(-3)).toBe(0);\n});\ntest("large value becomes ten", () => {\n  expect(clamp(42)).toBe(10);\n});\n',
+  });
+  commit(dir, "pr");
+  return dir;
+}
+
 const good = fixture("good", BASE_SRC, GOOD_SRC, GOOD_TEST);
 const weak = fixture("weak", BASE_SRC, WEAK_SRC, WEAK_TEST);
 const partial = fixture("partial", PARTIAL_BASE_SRC, PARTIAL_SRC, GOOD_TEST);
@@ -123,6 +147,17 @@ try {
   expect("missing arguments exit 2", bad.status === 2, "exit " + bad.status);
   const missing = spawnSync(process.execPath, [gate, join(root, "nope"), "pr", "base"], { encoding: "utf8" });
   expect("unknown repo exits 2", missing.status === 2, "exit " + missing.status);
+
+  const v = runGate(gate, vitestFixture());
+  expect("vitest PR with a changed .css file runs Stryker on the .js file only (mode stryker)", v.json?.mode === "stryker" && !v.json?.strykerError && v.json?.mutatedFiles?.join() === "src/clamp.js", v.out + "exit " + v.code);
+
+  const link = join(root, "gate-link.mjs");
+  symlinkSync(gate, link);
+  const viaLink = spawnSync(process.execPath, [link, good, "pr", "base"], { encoding: "utf8" });
+  expect("gate called through a symlink still runs (exit 0, JSON printed)", viaLink.status === 0 && viaLink.stdout.includes('"verdict"'), "exit " + viaLink.status + " stdout " + viaLink.stdout);
+
+  const threshold = Number((readFileSync(gate, "utf8").match(/export const SCORE_THRESHOLD = (\d+);/) ?? [])[1]);
+  expect("SCORE_THRESHOLD is at least 80", threshold >= 80, "threshold " + threshold);
 
   console.log("== mutants of the gate ==");
   const source = readFileSync(gate, "utf8");
