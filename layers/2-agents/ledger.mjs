@@ -6,17 +6,129 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const DEFAULT_LEDGER = process.env.SF_LEDGER || "evidence/ledger.jsonl";
-export const DEFAULT_BUDGET_USD = Number(process.env.SF_BUDGET_USD || "100");
-export const DEFAULT_MAX_RUNS = Number(process.env.SF_MAX_RUNS || "200");
+// Hard maxima. Environment variables and arguments may lower these limits, never raise them.
+const HARD_MAX_BUDGET_USD = 100;
+const HARD_MAX_RUNS = 200;
+export const DEFAULT_BUDGET_USD = HARD_MAX_BUDGET_USD;
+export const DEFAULT_MAX_RUNS = HARD_MAX_RUNS;
 
 const MICRO = 1_000_000;
 const LOCK_STALE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 10_000;
-const DEFAULT_RESERVATION_TTL_MS = Number(process.env.SF_RESERVATION_TTL_MS || String(30 * 60 * 1000));
+// 4200 s = the 3600 s maximum session timeout + a 600 s margin, so a live session is not reaped.
+export const RESERVATION_TTL_MS = 4_200_000;
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 function toMicro(usd) {
   return Math.round(Number(usd || 0) * MICRO);
+}
+
+// Unset or empty env means "not set". Any other present value that is not a positive number
+// (whitespace, text) closes the gate (0), as Number(" ") === 0 did before.
+function envLimit(name) {
+  const raw = process.env[name];
+  if (raw == null || String(raw) === "") return { set: false };
+  const n = Number(raw);
+  return { set: true, value: Number.isFinite(n) ? n : 0 };
+}
+
+function effectiveBudgetUsd(override) {
+  if (override != null && Number.isFinite(Number(override))) {
+    return Math.min(HARD_MAX_BUDGET_USD, Math.max(0, Number(override)));
+  }
+  const env = envLimit("SF_BUDGET_USD");
+  if (!env.set) return HARD_MAX_BUDGET_USD;
+  return Math.min(HARD_MAX_BUDGET_USD, Math.max(0, env.value));
+}
+
+function effectiveMaxRuns() {
+  const env = envLimit("SF_MAX_RUNS");
+  if (!env.set) return HARD_MAX_RUNS;
+  return Math.min(HARD_MAX_RUNS, Math.max(0, Math.floor(env.value)));
+}
+
+function isSettlement(row) {
+  return Boolean(row && (row.settledAfterReap || row.duplicate));
+}
+
+function rowsForReservation(rows, id) {
+  return rows.filter((r) => r && r.reservationId === id);
+}
+
+function reservationFile(filePath, id) {
+  return path.join(reservationsDir(filePath), id + ".json");
+}
+
+function readReservationFile(filePath, id) {
+  try {
+    return JSON.parse(fs.readFileSync(reservationFile(filePath, id), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeReservationFile(filePath, id, rec) {
+  const dir = reservationsDir(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, id + ".json.tmp." + process.pid);
+  fs.writeFileSync(tmp, JSON.stringify(rec) + "\n");
+  fs.renameSync(tmp, reservationFile(filePath, id));
+}
+
+function reservedAt(rec) {
+  return Number(rec.createdAtMs || rec.tsMs || Date.now());
+}
+
+// A reservation whose owner died is charged at its reserved cap instead of being dropped.
+function chargedRow(rec, extra) {
+  return {
+    ts: new Date().toISOString(),
+    cli: rec.cli || "unknown",
+    model: rec.model || "default",
+    role: rec.role || "adhoc",
+    ticket: rec.ticket || null,
+    tokens: 0,
+    estUsd: Number(rec.estUsd || 0),
+    exitCode: 137,
+    estimated: true,
+    reservationId: rec.id,
+    reservedAtMs: reservedAt(rec),
+    ...(rec.fork ? { fork: rec.fork } : {}),
+    ...(rec.forkRun ? { forkRun: rec.forkRun } : {}),
+    ...extra,
+  };
+}
+
+function appendRow(full, row) {
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.appendFileSync(full, JSON.stringify(row) + "\n");
+}
+
+// Caller holds the ledger lock. Append first, then delete, so a crash in between over-counts
+// only until the next mutation, which removes a file whose id already has a row.
+function reapExpiredReservationsLocked(full, skipId = null) {
+  const dir = reservationsDir(full);
+  if (!fs.existsSync(dir)) return;
+  const now = Date.now();
+  let rows = null;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    const p = path.join(dir, name);
+    let rec;
+    try {
+      rec = JSON.parse(fs.readFileSync(p, "utf8"));
+    } catch {
+      continue;
+    }
+    if (now - Number(rec.tsMs || 0) <= RESERVATION_TTL_MS) continue;
+    if (skipId && rec.id === skipId) continue;
+    if (rows === null) rows = readLedger(full);
+    if (rowsForReservation(rows, rec.id).length === 0) {
+      appendRow(full, chargedRow(rec, { reaped: true }));
+      rows.push({ reservationId: rec.id });
+    }
+    fs.rmSync(p, { force: true });
+  }
 }
 
 function sleepMs(ms) {
@@ -80,20 +192,17 @@ export function readLedger(filePath = DEFAULT_LEDGER) {
   return rows;
 }
 
-export function readReservations(filePath = DEFAULT_LEDGER) {
+// Read-only. Expired reservations stay counted until a locked mutation reaps them into a row.
+export function readReservations(filePath = DEFAULT_LEDGER, recordedIds = null) {
   const dir = reservationsDir(filePath);
   if (!fs.existsSync(dir)) return [];
-  const now = Date.now();
   const active = [];
   for (const name of fs.readdirSync(dir)) {
     if (!name.endsWith(".json")) continue;
     const p = path.join(dir, name);
     try {
       const rec = JSON.parse(fs.readFileSync(p, "utf8"));
-      if (now - Number(rec.tsMs || 0) > DEFAULT_RESERVATION_TTL_MS) {
-        fs.rmSync(p, { force: true });
-        continue;
-      }
+      if (recordedIds && recordedIds.has(rec.id)) continue;
       active.push(rec);
     } catch {
       // ignore transient or corrupt reservation file
@@ -103,8 +212,10 @@ export function readReservations(filePath = DEFAULT_LEDGER) {
 }
 
 export function summarizeLedger(filePath = DEFAULT_LEDGER, budgetUsdOverride = null) {
+  const reservationFiles = readReservations(filePath);
   const rows = readLedger(filePath).filter((r) => r.kind !== "run-start");
-  const reservations = readReservations(filePath);
+  const recordedIds = new Set(rows.filter((r) => r.reservationId).map((r) => r.reservationId));
+  const reservations = reservationFiles.filter((r) => !recordedIds.has(r.id));
   let committedMicro = 0;
   let totalTokens = 0;
   for (const r of rows) {
@@ -115,14 +226,13 @@ export function summarizeLedger(filePath = DEFAULT_LEDGER, budgetUsdOverride = n
   for (const res of reservations) {
     reservedMicro += toMicro(res.estUsd);
   }
-  const budgetUsd = budgetUsdOverride != null && Number.isFinite(Number(budgetUsdOverride))
-    ? Number(budgetUsdOverride)
-    : Number(process.env.SF_BUDGET_USD || DEFAULT_BUDGET_USD);
-  const maxRuns = Number(process.env.SF_MAX_RUNS || DEFAULT_MAX_RUNS);
+  const budgetUsd = effectiveBudgetUsd(budgetUsdOverride);
+  const maxRuns = effectiveMaxRuns();
   const totalMicro = committedMicro + reservedMicro;
+  const committedRuns = rows.filter((r) => !isSettlement(r)).length;
   return {
-    runs: rows.length + reservations.length,
-    committedRuns: rows.length,
+    runs: committedRuns + reservations.length,
+    committedRuns,
     activeReservations: reservations.length,
     totalTokens,
     committedUsd: Math.round((committedMicro / MICRO) * 10000) / 10000,
@@ -161,6 +271,7 @@ export function reserveBudget(filePath = DEFAULT_LEDGER, opts = {}) {
     : 0.05;
   const budgetUsdOverride = opts.budgetUsd ?? null;
   return withLedgerLock(filePath, () => {
+    reapExpiredReservationsLocked(path.resolve(filePath));
     const check = checkBudget(filePath, budgetUsdOverride, estUsd);
     if (!check.ok) return { ok: false, reason: check.reason, summary: check.summary };
     const dir = reservationsDir(filePath);
@@ -169,6 +280,7 @@ export function reserveBudget(filePath = DEFAULT_LEDGER, opts = {}) {
     const rec = {
       id,
       tsMs: Date.now(),
+      createdAtMs: Date.now(),
       estUsd,
       cli: opts.cli || "unknown",
       model: opts.model || "default",
@@ -186,6 +298,7 @@ export function reserveBudget(filePath = DEFAULT_LEDGER, opts = {}) {
 // Reserve the full budget of every fork under one lock, or reserve nothing.
 export function reserveForks(filePath, { count, estUsd, budgetUsd = null, ticket, cli, model }) {
   return withLedgerLock(filePath, () => {
+    reapExpiredReservationsLocked(path.resolve(filePath));
     const total = Math.round(estUsd * count * MICRO) / MICRO;
     const check = checkBudget(filePath, budgetUsd, total);
     if (!check.ok) return { ok: false, reason: check.reason };
@@ -200,7 +313,7 @@ export function reserveForks(filePath, { count, estUsd, budgetUsd = null, ticket
       for (let i = 1; i <= count; i++) {
         const id = Date.now() + "-" + process.pid + "-" + crypto.randomBytes(4).toString("hex");
         const fork = "fork-" + i;
-        const rec = { id, tsMs: Date.now(), estUsd, cli: cli || "claude", model: model || "default", role: "worker", ticket, fork, forkRun: runId };
+        const rec = { id, tsMs: Date.now(), createdAtMs: Date.now(), estUsd, cli: cli || "claude", model: model || "default", role: "worker", ticket, fork, forkRun: runId };
         forks.push({ index: i, id: fork, reservationId: id, runId });
         fs.writeFileSync(path.join(dir, id + ".json"), JSON.stringify(rec) + "\n");
       }
@@ -212,30 +325,62 @@ export function reserveForks(filePath, { count, estUsd, budgetUsd = null, ticket
   });
 }
 
+// Heartbeat for a live session. Refreshes only reservations that are present and not expired;
+// an expired or reaped reservation is never revived.
 export function refreshReservations(filePath, ids) {
   return withLedgerLock(filePath, () => {
-    const active = new Map(readReservations(filePath).map((r) => [r.id, r]));
+    const full = path.resolve(filePath);
+    reapExpiredReservationsLocked(full);
+    const now = Date.now();
+    const refreshed = [];
+    const missing = [];
     for (const id of ids) {
-      const rec = active.get(id);
-      if (!rec) continue;
-      rec.tsMs = Date.now();
-      const dir = reservationsDir(filePath);
-      const tmp = path.join(dir, ".tmp-" + id);
-      fs.writeFileSync(tmp, JSON.stringify(rec) + "\n");
-      fs.renameSync(tmp, path.join(dir, id + ".json"));
+      const rec = readReservationFile(full, id);
+      if (!rec || now - Number(rec.tsMs || 0) > RESERVATION_TTL_MS) {
+        missing.push(id);
+        continue;
+      }
+      rec.tsMs = now;
+      writeReservationFile(full, id, rec);
+      refreshed.push(id);
     }
+    return { refreshed, missing };
   });
 }
 
+// A fork reservation can be claimed once. The claim is rewritten in place on <id>.json,
+// so the reservation stays counted and keeps its fork labels.
 export function claimForkReservation(filePath, id, budgetUsd = null) {
-  const rec = readReservations(filePath).find((r) => r.id === id && r.fork);
-  if (!rec) return { ok: false, reason: "fork reservation is missing or expired" };
-  return { ok: true, id, estUsd: rec.estUsd, summary: summarizeLedger(filePath, budgetUsd) };
+  return withLedgerLock(filePath, () => {
+    const full = path.resolve(filePath);
+    reapExpiredReservationsLocked(full);
+    const rec = readReservationFile(full, id);
+    const expired = rec && Date.now() - Number(rec.tsMs || 0) > RESERVATION_TTL_MS;
+    if (!rec || !rec.fork || expired || rowsForReservation(readLedger(full), id).length > 0) {
+      return { ok: false, reason: "fork reservation is missing or expired" };
+    }
+    if (rec.claimed === true) return { ok: false, reason: "fork reservation already claimed" };
+    writeReservationFile(full, id, { ...rec, claimed: true });
+    return { ok: true, id, estUsd: rec.estUsd, summary: summarizeLedger(filePath, budgetUsd) };
+  });
+}
+
+function releaseReservationLocked(full, id) {
+  const rec = readReservationFile(full, id);
+  // A claimed fork that never recorded its run was killed mid-session: charge its cap.
+  if (rec && rec.claimed === true && rowsForReservation(readLedger(full), id).length === 0) {
+    appendRow(full, chargedRow(rec, { released: true }));
+  }
+  fs.rmSync(reservationFile(full, id), { force: true });
 }
 
 export function releaseReservation(filePath = DEFAULT_LEDGER, id = null) {
   if (!id) return;
-  fs.rmSync(path.join(reservationsDir(filePath), id + ".json"), { force: true });
+  const full = path.resolve(filePath);
+  withLedgerLock(full, () => {
+    reapExpiredReservationsLocked(full);
+    releaseReservationLocked(full, id);
+  });
 }
 
 export function estimateUsd(tokens) {
@@ -252,6 +397,7 @@ export function recordRun(entry, filePath = DEFAULT_LEDGER, reservationId = null
     : estimateUsd(tokens);
   const row = {
     ts: new Date().toISOString(),
+    ...(reservationId ? { reservationId } : {}),
     cli: entry.cli || "unknown",
     model: entry.model || "default",
     role: entry.role || "adhoc",
@@ -265,13 +411,34 @@ export function recordRun(entry, filePath = DEFAULT_LEDGER, reservationId = null
     ...(entry.forkRun ? { forkRun: entry.forkRun } : {}),
   };
   return withLedgerLock(full, () => {
-    // A fork reservation carries its fork labels; copy them onto the recorded run.
-    if (reservationId && !row.fork) {
-      const held = readReservations(full).find((r) => r.id === reservationId && r.fork);
-      if (held) { row.fork = held.fork; row.forkRun = held.forkRun; }
+    // The reservation being recorded is settled at its actual cost, even if it expired.
+    reapExpiredReservationsLocked(full, reservationId);
+    const held = reservationId ? readReservationFile(full, reservationId) : null;
+    const prior = reservationId ? rowsForReservation(readLedger(full), reservationId) : [];
+    if (prior.length > 0) {
+      // Already charged (reaped, released, or recorded before a crash): add only the excess.
+      const base = prior[0];
+      const committed = prior.reduce((sum, r) => sum + Number(r.estUsd || 0), 0);
+      const settle = {
+        ...row,
+        tokens: 0,
+        estUsd: Math.max(0, Math.round((estUsd - committed) * MICRO) / MICRO),
+        ...(base.reaped || base.released ? { settledAfterReap: true } : { duplicate: true }),
+        reservedAtMs: base.reservedAtMs,
+      };
+      if (!settle.fork && base.fork) { settle.fork = base.fork; settle.forkRun = base.forkRun; }
+      if (!settle.ticket && base.ticket) settle.ticket = base.ticket;
+      appendRow(full, settle);
+      if (held) fs.rmSync(reservationFile(full, reservationId), { force: true });
+      return settle;
     }
-    fs.appendFileSync(full, JSON.stringify(row) + "\n");
-    if (reservationId) releaseReservation(full, reservationId);
+    if (held) row.reservedAtMs = reservedAt(held);
+    // A fork reservation carries its fork labels; copy them onto the recorded run.
+    if (held && held.fork && !row.fork) {
+      row.fork = held.fork; row.forkRun = held.forkRun;
+    }
+    appendRow(full, row);
+    if (reservationId) fs.rmSync(reservationFile(full, reservationId), { force: true });
     return row;
   });
 }
@@ -286,6 +453,7 @@ if (import.meta.url === "file://" + process.argv[1]) {
   let doReserve = false;
   let doRecord = false;
   let claimId = null;
+  let refreshId = null;
   let reservationId = null;
   let ticket = null;
   let cli = "unknown";
@@ -302,6 +470,7 @@ if (import.meta.url === "file://" + process.argv[1]) {
     else if (args[i] === "--reserve") doReserve = true;
     else if (args[i] === "--record") doRecord = true;
     else if (args[i] === "--claim") claimId = args[++i];
+    else if (args[i] === "--refresh") refreshId = args[++i];
     else if (args[i] === "--reservation-id") reservationId = args[++i];
     else if (args[i] === "--ticket") ticket = args[++i];
     else if (args[i] === "--cli") cli = args[++i];
@@ -315,6 +484,11 @@ if (import.meta.url === "file://" + process.argv[1]) {
     const row = recordRun({ cli, model, role, ticket, tokens, estUsd, estimated, exitCode }, ledgerPath, reservationId);
     console.log(JSON.stringify({ ok: true, row }));
     process.exit(0);
+  }
+  if (refreshId) {
+    const res = refreshReservations(ledgerPath, [refreshId]);
+    console.log(JSON.stringify({ ok: res.missing.length === 0, ...res }));
+    process.exit(res.missing.length === 0 ? 0 : 2);
   }
   if (claimId) {
     const claimed = claimForkReservation(ledgerPath, claimId, budgetOverride);
@@ -332,18 +506,27 @@ export function markLedgerRun(filePath, resume = false) {
   if (resume) return;
   const full = path.resolve(filePath);
   fs.mkdirSync(path.dirname(full), { recursive: true });
-  withLedgerLock(full, () => { fs.appendFileSync(full, JSON.stringify({ kind: "run-start", ts: new Date().toISOString() }) + "\n"); });
+  withLedgerLock(full, () => {
+    reapExpiredReservationsLocked(full);
+    fs.appendFileSync(full, JSON.stringify({ kind: "run-start", ts: new Date().toISOString() }) + "\n");
+  });
 }
 
 export function spendForTicket(filePath, ticketId) {
   const id = String(ticketId || "");
   const rows = readLedger(filePath);
   let start = 0;
+  let runStartMs = null;
   for (let i = 0; i < rows.length; i++) {
     if (rows[i] && rows[i].kind === "run-start") start = i + 1;
+    if (rows[i] && rows[i].kind === "run-start") runStartMs = Date.parse(rows[i].ts);
   }
   let sum = 0;
   for (const r of rows.slice(start)) {
+    // Charges written late for a reservation made in an earlier run (reaped, released, settled)
+    // belong to that earlier run's ticket spend. The global cap still counts them.
+    const late = r.reaped || r.released || isSettlement(r);
+    if (late && runStartMs != null && Number.isFinite(Number(r.reservedAtMs)) && Number(r.reservedAtMs) < runStartMs) continue;
     const t = String(r.ticket || "");
     const forkSuffix = t.startsWith(id + "-") ? t.slice(id.length + 1) : "";
     if (t === id || t === id + "-lead" || t === "replan-" + id || t.startsWith(id + "-review-") || forkSuffix.startsWith("fork-")) {
