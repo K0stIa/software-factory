@@ -29,6 +29,12 @@ function hasCredentials(repo) {
   }
 }
 
+// True for main and its aliases (origin/main, refs/heads/main, fullwidth letters, hidden spaces).
+export function isMainBase(base) {
+  const normalizedBase = base.normalize("NFKC").replace(/\s/gu, "").toLowerCase();
+  return normalizedBase === "main" || normalizedBase.endsWith("/main");
+}
+
 export function brief(args) {
   let parsed;
   try {
@@ -64,10 +70,7 @@ export function brief(args) {
   if (hasCredentials(repo)) fail("--repo must not contain credentials");
   if (!validRepo(repo)) fail(`invalid --repo${repo.includes("@") ? "" : ": " + repo} (expected owner/name or a repository URL)`);
 
-  const normalizedBase = base.normalize("NFKC").replace(/\s/gu, "").toLowerCase();
-  if (normalizedBase === "main" || normalizedBase.endsWith("/main")) {
-    fail("--base main is forbidden; use a feature branch as the base");
-  }
+  if (isMainBase(base)) fail("--base main is forbidden; use a feature branch as the base");
   if (/[\s~^:?*[\\`]/.test(base) || base.startsWith("-") || base.startsWith("/")
       || base.endsWith("/") || base.endsWith(".") || base.includes("..")
       || base.includes("//") || base.includes("@{")

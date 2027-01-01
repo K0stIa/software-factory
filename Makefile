@@ -8,6 +8,10 @@ prove-sensitivity:
 	node layers/6-proof/prove-test-sensitivity.mjs
 
 .PHONY: check-project
+.PHONY: prove-launch
+prove-launch:
+	node layers/2-agents/project/prove-launch.mjs
+
 .PHONY: image image-agent image-math up down sync-auth check check-0 check-1 prove-1 check-2 prove-2 demo-2 check-3 prove-3 check-4 prove-4 check-5 prove-5 check-6 prove-6 break-6 check-7 prove-7 check-models
 
 image:
@@ -94,5 +98,6 @@ break-6:
 check-project:
 	$(RUN) npm test
 	$(RUN) node layers/2-agents/project/prove-brief.mjs
+	$(RUN) node layers/2-agents/project/prove-launch.mjs
 
 check: check-0 check-1 check-2 check-3 check-4 check-5 check-6 check-7 check-project

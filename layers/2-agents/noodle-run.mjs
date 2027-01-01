@@ -961,7 +961,7 @@ function replanTicketWithAnswer(ticket, answer, opts, repoRoot, outRoot, applied
   if (appliedAnswers[ticket.id] === answerHash && fs.existsSync(replanPath)) {
     const saved = JSON.parse(fs.readFileSync(replanPath, "utf8"));
     const curSummary = summarizeLedger(path.resolve(opts.ledger), opts.budgetUsd);
-    const curRemaining = Math.max(0, curSummary.budgetUsd - curSummary.totalUsd);
+    const curRemaining = (curSummary.status === "cost_unknown" ? 0 : Math.max(0, curSummary.budgetUsd - curSummary.totalUsd));
     const check = validateReplannedTicket(saved, ticket, { remainingUsd: curRemaining, forks: saved.forks || opts.forks, knownIds, queueTickets });
     if (check.ok) {
       console.log("REPLAN SKIP: " + ticket.id + " answer already applied (reusing " + replanPath + ")");
@@ -979,7 +979,7 @@ function replanTicketWithAnswer(ticket, answer, opts, repoRoot, outRoot, applied
   const maxRounds = opts.replanFile ? 1 : (1 + opts.planRounds);
   for (let round = 1; round <= maxRounds; round++) {
     const summary = summarizeLedger(path.resolve(opts.ledger), opts.budgetUsd);
-    const remainingUsd = Math.max(0, summary.budgetUsd - summary.totalUsd);
+    const remainingUsd = (summary.status === "cost_unknown" ? 0 : Math.max(0, summary.budgetUsd - summary.totalUsd));
     let raw = "";
     if (opts.replanFile) {
       const rp = path.resolve(opts.replanFile);
@@ -1020,7 +1020,7 @@ function replanTicketWithAnswer(ticket, answer, opts, repoRoot, outRoot, applied
     try {
       candidate = parseSingleTicket(raw);
       const postSummary = summarizeLedger(path.resolve(opts.ledger), opts.budgetUsd);
-      const postRemainingUsd = Math.max(0, postSummary.budgetUsd - postSummary.totalUsd);
+      const postRemainingUsd = (postSummary.status === "cost_unknown" ? 0 : Math.max(0, postSummary.budgetUsd - postSummary.totalUsd));
       verdict = validateReplannedTicket(candidate, ticket, { remainingUsd: postRemainingUsd, forks: candidate.forks || opts.forks, knownIds, queueTickets });
     } catch (err) {
       candidate = null;
@@ -1155,7 +1155,7 @@ function runPlanFile(opts) {
     ? parseChecklist(fs.readFileSync(path.resolve(opts.acceptanceChecklist), "utf8"))
     : [];
   const summary = summarizeLedger(opts.ledger, opts.budgetUsd);
-  const remainingUsd = Math.max(0, summary.budgetUsd - summary.totalUsd);
+  const remainingUsd = (summary.status === "cost_unknown" ? 0 : Math.max(0, summary.budgetUsd - summary.totalUsd));
   const parsed = parsePlan(raw);
   const check = validatePlan(parsed, { remainingUsd, checklist, forks: opts.forks });
   if (!check.ok) {
@@ -1281,7 +1281,7 @@ async function runPlanPhase(opts) {
   const checklistPath = await deriveChecklist({ ...opts, resume: true }, repoRoot, outDir);
   const checklist = parseChecklist(fs.readFileSync(checklistPath, "utf8"));
   const summary = summarizeLedger(path.resolve(opts.ledger), opts.budgetUsd);
-  const remainingUsd = Math.max(0, summary.budgetUsd - summary.totalUsd);
+  const remainingUsd = (summary.status === "cost_unknown" ? 0 : Math.max(0, summary.budgetUsd - summary.totalUsd));
   console.log("PLAN BUDGET: remaining $" + remainingUsd.toFixed(2) + " of $" + summary.budgetUsd);
 
   const planPath = path.join(outDir, "plan.json");

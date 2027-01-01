@@ -10,7 +10,8 @@
     "knip": "knip",
     "typecheck": "tsc -p app/tsconfig.json",
     "verify:clean": "sh scripts/verify-clean.sh",
-    "test:sensitivity": "node layers/6-proof/prove-test-sensitivity.mjs"
+    "test:sensitivity": "node layers/6-proof/prove-test-sensitivity.mjs",
+    "test:launch": "node layers/2-agents/project/prove-launch.mjs"
   },
   "devDependencies": {
     "@ast-grep/cli": "0.51.4",
