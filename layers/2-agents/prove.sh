@@ -976,6 +976,7 @@ node layers/2-agents/prove-zero-tests.mjs || fail=1
 
 echo "--- Check: ledger reservations are charged once, limits cannot be raised, fork claim is exclusive ---"
 node layers/2-agents/prove-ledger-hardening.mjs || fail=1
+node layers/2-agents/prove-agent-wrappers.mjs || fail=1
 
 echo "--- Check: retries stop before ticket and run budget caps, budget refusal reason ---"
 node layers/2-agents/prove-budget-stop.mjs || fail=1
