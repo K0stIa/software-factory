@@ -139,23 +139,70 @@ function reservationsDir(filePath) {
   return path.resolve(filePath) + ".reservations";
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
+function readLockMeta(lockPath) {
+  try {
+    return JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 function withLedgerLock(filePath, fn) {
   const full = path.resolve(filePath);
   fs.mkdirSync(path.dirname(full), { recursive: true });
   const lockPath = full + ".lock";
+  const takeoverPath = lockPath + ".takeover";
+  const token = crypto.randomBytes(8).toString("hex");
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   let fd = null;
   while (fd === null) {
     try {
       fd = fs.openSync(lockPath, "wx", 0o600);
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }) + "\n");
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, ts: Date.now() }) + "\n");
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
       try {
         const st = fs.statSync(lockPath);
         if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          fs.rmSync(lockPath, { force: true });
-          continue;
+          const holder = readLockMeta(lockPath);
+          const holderAlive = holder && isPidAlive(holder.pid);
+          if (!holderAlive) {
+            let tfd = null;
+            let removed = false;
+            try {
+              tfd = fs.openSync(takeoverPath, "wx", 0o600);
+              const cur = readLockMeta(lockPath);
+              const sameDead = (!holder && !cur) || (holder && cur && cur.token === holder.token && !isPidAlive(cur.pid));
+              if (sameDead) {
+                fs.rmSync(lockPath, { force: true });
+                removed = true;
+              }
+            } catch (terr) {
+              if (terr.code === "EEXIST") {
+                try {
+                  if (Date.now() - fs.statSync(takeoverPath).mtimeMs > LOCK_STALE_MS) {
+                    fs.rmSync(takeoverPath, { force: true });
+                  }
+                } catch {}
+              }
+            } finally {
+              if (tfd !== null) {
+                try { fs.closeSync(tfd); } catch {}
+                fs.rmSync(takeoverPath, { force: true });
+              }
+            }
+            if (removed) continue;
+          }
         }
       } catch {
         continue;
@@ -170,7 +217,8 @@ function withLedgerLock(filePath, fn) {
     return fn();
   } finally {
     try { fs.closeSync(fd); } catch {}
-    fs.rmSync(lockPath, { force: true });
+    const cur = readLockMeta(lockPath);
+    if (cur && cur.token === token) fs.rmSync(lockPath, { force: true });
   }
 }
 

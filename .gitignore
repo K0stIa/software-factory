@@ -9,6 +9,7 @@ evidence/
 /bin/*
 !/bin/sf-publish
 !/bin/sf-questions
+!/bin/sf-agent-bin/
 /.noodle/
 .worktrees/
 
