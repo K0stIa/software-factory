@@ -273,6 +273,11 @@ const MUTANTS = [
     },
   },
   {
+    name: "broad-disable-check-disabled",
+    apply: (s) => s.replace("if (broad.length > 0) {", "if (false && broad.length > 0) {"),
+    caughtBy: (script) => !broadReason(runGate(script, disableAll)),
+  },
+  {
     name: "temp-exec-check-disabled",
     apply: (s) => s.replace('return spawnSync(script, [], { stdio: "ignore", timeout: 5000 }).status === 0;', "return true;"),
     caughtBy: (script) => !checkTempProbe(script).ok,
@@ -349,7 +354,7 @@ const weak = fixture("weak", BASE_SRC, WEAK_SRC, WEAK_TEST);
 const partial = fixture("partial", PARTIAL_BASE_SRC, PARTIAL_SRC, GOOD_TEST);
 const recording = recordingFixture("recording", false);
 const sleeping = recordingFixture("sleeping", true);
-let vitest, comments, stringChange, jsxSpace, testOnly, weakTestOnly, versionTestOnly;
+let vitest, comments, stringChange, jsxSpace, testOnly, weakTestOnly, versionTestOnly, disableAll, broadReason;
 
 try {
   console.log("== gate on fixtures ==");
@@ -446,6 +451,52 @@ try {
   symlinkSync(gate, link);
   const viaLink = spawnSync(process.execPath, [link, good, "pr", "base"], { encoding: "utf8" });
   expect("gate called through a symlink still runs (exit 3, JSON printed)", viaLink.status === 3 && viaLink.stdout.includes('"verdict"'), "exit " + viaLink.status + " stdout " + viaLink.stdout);
+
+  console.log("== broad Stryker disable ==");
+  broadReason = (r) => r.code === 1 && r.json?.verdict === "FAIL" && r.out.includes("broad Stryker disable added by the PR");
+  disableAll = derive(vitest, "disable-all", {}, {
+    "src/clamp.js": "// Stryker disable all\n" + SUM_SRC,
+    "src/clamp.test.js": SUM_TEST("./clamp.js"),
+  });
+  const da = runGate(gate, disableAll);
+  expect("PR adding // Stryker disable all fails (exit 1) with a reason", broadReason(da), da.out + "exit " + da.code);
+
+  const fileWide = derive(vitest, "file-wide-disable", {}, {
+    "src/clamp.js": "// Stryker disable ArithmeticOperator: whole file\n" + SUM_SRC,
+    "src/clamp.test.js": SUM_TEST("./clamp.js"),
+  });
+  const fw = runGate(gate, fileWide);
+  expect("PR adding a file-wide // Stryker disable <mutator> fails (exit 1)", broadReason(fw), fw.out + "exit " + fw.code);
+
+  const nextLineAll = derive(vitest, "next-line-all", {}, {
+    "src/clamp.js": SUM_SRC.replace("a + b", "a + b /* Stryker disable next-line all */"),
+    "src/clamp.test.js": SUM_TEST("./clamp.js"),
+  });
+  const nla = runGate(gate, nextLineAll);
+  expect("PR adding /* Stryker disable next-line all */ fails (exit 1)", broadReason(nla), nla.out + "exit " + nla.code);
+
+  const commentDisable = derive(vitest, "comment-only-disable", {}, {
+    "src/clamp.js": "// Stryker disable all\nexport const clamp = (a, b) => a;\n",
+  });
+  const cd = runGate(gate, commentDisable);
+  expect("comment-only PR that adds // Stryker disable all fails instead of NO_CODE_CHANGE", broadReason(cd), cd.out + "exit " + cd.code);
+
+  const nextLineOne = derive(vitest, "next-line-one", {}, {
+    "src/clamp.js": "// Stryker disable next-line ArithmeticOperator: reviewed equivalent\n" + SUM_SRC,
+    "src/clamp.test.js": SUM_TEST("./clamp.js"),
+  });
+  const nlo = runGate(gate, nextLineOne);
+  expect("PR adding // Stryker disable next-line <mutator>: <reason> still passes", checkStrykerGood(gate) && nlo.code === 0 && nlo.json?.verdict === "PASS", nlo.out + "exit " + nlo.code);
+
+  const oldDisable = derive(vitest, "old-disable", {
+    "src/clamp.js": "// Stryker disable all\nexport const clamp = (a, b) => a;\n",
+    "src/legacy.js": "/* Stryker disable all */\nexport const legacy = (a) => a;\n",
+  }, {
+    "src/clamp.js": "// Stryker disable all\n" + SUM_SRC,
+    "src/clamp.test.js": SUM_TEST("./clamp.js"),
+  });
+  const od = runGate(gate, oldDisable);
+  expect("broad disables already in the base and unchanged do not fail the PR", !od.out.includes("broad Stryker disable added by the PR") && od.code !== 2, od.out + "exit " + od.code);
 
   const threshold = Number((readFileSync(gate, "utf8").match(/export const SCORE_THRESHOLD = (\d+);/) ?? [])[1]);
   expect("SCORE_THRESHOLD is at least 80", threshold >= 80, "threshold " + threshold);

@@ -491,6 +491,65 @@ function importedProduction(dir, tests, parse) {
   return [...found].sort();
 }
 
+
+// Stryker reads directives from comments: "Stryker disable [next-line] <mutators>: reason".
+// Policy: only "// Stryker disable next-line <one mutator>: <reason>" is allowed; every other disable is broad.
+const STRYKER_DIRECTIVE = /^\s?Stryker (disable|restore)(?: (next-line))? ([a-zA-Z, ]+)(?::(.+)?)?/;
+
+function comments(text) {
+  const found = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "'" || c === '"' || c === "`") {
+      i++;
+      while (i < text.length && text[i] !== c) i += text[i] === "\\" ? 2 : 1;
+      i++;
+    } else if (c === "/" && text[i + 1] === "/") {
+      const end = text.indexOf("\n", i);
+      found.push({ block: false, value: text.slice(i + 2, end === -1 ? text.length : end) });
+      i = end === -1 ? text.length : end;
+    } else if (c === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      found.push({ block: true, value: text.slice(i + 2, end === -1 ? text.length : end) });
+      i = end === -1 ? text.length : end + 2;
+    } else {
+      i++;
+    }
+  }
+  return found;
+}
+
+function broadDisables(text) {
+  const broad = [];
+  for (const comment of comments(text)) {
+    const m = STRYKER_DIRECTIVE.exec(comment.value);
+    if (!m || m[1] !== "disable") continue;
+    const mutators = m[3].split(",").map((x) => x.trim()).filter(Boolean);
+    const reason = (m[4] ?? "").trim();
+    const allowed = !comment.block && m[2] === "next-line" && mutators.length === 1 &&
+      mutators[0].toLowerCase() !== "all" && reason !== "";
+    if (!allowed) broad.push(comment.value.trim().replace(/\s+/g, " "));
+  }
+  return broad;
+}
+
+async function newBroadDisables(dir, mergeBase, headSha) {
+  const listed = (await git(dir, ["ls-tree", "-r", "--name-only", "-z", headSha, "--", ...SOURCE_DIRS])).stdout;
+  const found = [];
+  for (const file of listed.split("\0").filter((f) => f && isSource(f) && isMutable(f))) {
+    const head = broadDisables((await git(dir, ["show", headSha + ":" + file])).stdout);
+    if (head.length === 0) continue;
+    const base = (await existsAt(dir, mergeBase, file)) ? broadDisables((await git(dir, ["show", mergeBase + ":" + file])).stdout) : [];
+    for (const d of head) {
+      const at = base.indexOf(d);
+      if (at === -1) found.push(file + ": " + d);
+      else base.splice(at, 1);
+    }
+  }
+  return found;
+}
+
 async function prepareCheckout(repo, head, base, tmp) {
   const dir = join(tmp, "repo");
   const isUrl = /^[a-z]+:\/\//.test(repo) || repo.startsWith("git@");
@@ -541,6 +600,11 @@ async function checkSensitivity(repo, head, base) {
     verdict: "FAIL",
     reasons: [],
   };
+  const broad = await newBroadDisables(dir, mergeBase, headSha);
+  if (broad.length > 0) {
+    result.reasons.push("broad Stryker disable added by the PR; only // Stryker disable next-line <mutator>: <reason> is allowed: " + broad.join("; "));
+    return result;
+  }
   const testOnly = files.length === 0 && tests.length > 0 && all.every((f) => isTest(f) || /\.md$/i.test(f));
   if (testOnly) {
     result.changeKind = "test-only";
