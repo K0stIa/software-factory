@@ -74,7 +74,7 @@ cd "$clone" || exit 1
 step sync-auth sh layers/2-agents/sync-auth.sh
 started=1
 step up make up
-step npm-ci podman compose -f compose.yaml exec -T factory npm ci
+step npm-ci sh scripts/npm-ci-retry.sh podman compose -f compose.yaml exec -T factory npm ci
 step check make check
 for n in 1 2 3 4 5 6 7; do
   step "prove-$n" make "prove-$n"
