@@ -1,15 +1,15 @@
 # Запуск Project: інструкція для shepherd
 
-Скрипт: `node layers/2-agents/project/launch.mjs <SPEC.md> --repo <owner/name|url> --base <branch> --scope <stages>`.
+Команда: `bin/factory launch <SPEC.md> --repo <owner/name|url> --base <branch> --scope <stages>`.
 
-Він нічого не запускає сам у типовому режимі. Він готує все для ручного запуску Project.
+Вона нічого не запускає сама в типовому режимі. Вона готує все для ручного запуску Project.
 
-## Що робить скрипт
+## Що робить команда
 
-1. Перевіряє SPEC (існує і не порожній), `--repo`, `--base`, `--scope`. `--base main` і `origin/main` відхиляє з кодом 2.
+1. Перевіряє SPEC (існує і не порожній), `--repo`, `--base`, `--scope`. `--base main` і його варіанти (`origin/main`) відхиляє з кодом 2. Перевірку `isMainBase` взято з `brief.mjs`.
 2. Перевіряє бюджет через `ledger.mjs` (`checkBudget`).
 3. Пише в `--out` (типово `evidence/project-launch`):
-   - `brief.md`: бриф для координатора. Якщо поруч є `brief.mjs` з PR #30, бриф робить він. Інакше можна передати готовий бриф через `--brief <файл>`. Без обох пишеться SPEC із коротким заголовком, і це видно в `briefSource`.
+   - `brief.md`: бриф для координатора, тобто вивід `brief.mjs` (стандартна політика + SPEC). Готовий бриф можна передати через `--brief <файл>`.
    - `launch.json`: repo, base, scope, шлях до брифу, ledger.
    - `CHECKLIST.md`: що вставити в Grok Build.
 4. Без `--dry-run` записує в ledger один рядок через `recordRun`: `cli: project`, `role: project-launch`, `ticket: project-<scope>`, `estUsd: 0`. Сам запуск Project грошей не коштує, витрати агентів пишуться окремо.
@@ -17,7 +17,7 @@
 ## Ручний запуск
 
 1. Виконай dry-run і переглянь `brief.md`:
-   `node layers/2-agents/project/launch.mjs SPEC.md --repo K0stIa/medcheck-web --base sf/stage-a --scope A --dry-run --out /tmp/launch-A`
+   `bin/factory launch SPEC.md --repo K0stIa/medcheck-web --base sf/stage-a --scope A --dry-run --out /tmp/launch-A`
 2. Виконай ту саму команду без `--dry-run`, щоб записати запуск у ledger.
 3. Пройди `CHECKLIST.md`: Projects, New Project, вибрати репозиторій, Create Project, вставити весь `brief.md` у чат координатора.
 4. URL агента має вигляд `https://cursor.com/agents/bc-<uuid>`. Він в адресному рядку відкритого Project.

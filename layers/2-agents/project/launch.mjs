@@ -10,12 +10,8 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { checkBudget, recordRun, DEFAULT_LEDGER } from "../ledger.mjs";
+import { brief, isMainBase } from "./brief.mjs";
 
-// Same rule as brief.mjs in PR #30; unify after #30 merges.
-export function isMainBase(base) {
-  const normalized = base.normalize("NFKC").replace(/\s/gu, "").toLowerCase();
-  return normalized === "main" || normalized.endsWith("/main");
-}
 
 const API_URL = "https://api.cursor.com/v1/projects";
 
@@ -59,22 +55,16 @@ function parse(args) {
   return { values, specPath, spec };
 }
 
-// Uses the PR #30 generator when it is present; otherwise writes SPEC with a short header.
-async function makeBrief(specPath, spec, { repo, base, scope, brief }) {
-  if (brief) {
-    if (!existsSync(brief)) fail("brief file not found: " + brief);
-    const text = readFileSync(brief, "utf8");
-    if (text.trim() === "") fail("brief file is empty: " + brief);
-    return { text, source: "file " + brief };
+// The brief is brief.mjs output (policy + SPEC), unless shepherd passes a prepared brief with --brief.
+function makeBrief(specPath, { repo, base, scope, brief: briefFile }) {
+  if (briefFile) {
+    if (!existsSync(briefFile)) fail("brief file not found: " + briefFile);
+    const text = readFileSync(briefFile, "utf8");
+    if (text.trim() === "") fail("brief file is empty: " + briefFile);
+    return { text, source: "file " + briefFile };
   }
-  const generator = new URL("./brief.mjs", import.meta.url);
-  if (existsSync(generator)) {
-    const { brief: generate } = await import(generator.href);
-    return { text: Buffer.from(generate([specPath, "--repo", repo, "--base", base, "--scope", scope])).toString("utf8"), source: "brief.mjs" };
-  }
-  const header = "Project brief. Repo: " + repo + ". Base branch: " + base + ". Scope: " + scope + ".\n"
-    + "The standard policy is added by layers/2-agents/project/brief.mjs (PR #30); pass its output with --brief until then.\n\n=== SPEC ===\n";
-  return { text: header + spec, source: "SPEC with header (brief.mjs not on main)" };
+  const text = Buffer.from(brief([specPath, "--repo", repo, "--base", base, "--scope", scope])).toString("utf8");
+  return { text, source: "brief.mjs" };
 }
 
 function repoUrl(repo) {
@@ -140,10 +130,10 @@ async function launchApi(briefText, values) {
   return { ok: true, agentId: id, url: data.project.url ?? null };
 }
 
-export async function main(args) {
+export async function launch(args) {
   try {
     const { values, specPath, spec } = parse(args);
-    const brief = await makeBrief(specPath, spec, values);
+    const brief = makeBrief(specPath, values);
     if (brief.text.trim() === "") fail("brief is empty");
     const out = resolve(values.out ?? "evidence/project-launch");
     const ledger = values.ledger ?? DEFAULT_LEDGER;
@@ -201,5 +191,5 @@ export async function main(args) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  process.exit(await main(process.argv.slice(2)));
+  process.exit(await launch(process.argv.slice(2)));
 }
