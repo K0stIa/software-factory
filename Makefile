@@ -41,7 +41,7 @@ check-1:
 prove-1:
 	$(RUN_AGENT) sh layers/1-intent/prove.sh
 
-GO_BIN := $(shell if [ -x "$HOME/.local/go/bin/go" ]; then echo "$HOME/.local/go/bin/go"; else echo go; fi)
+GO_BIN := $(shell if [ -x "$$HOME/.local/go/bin/go" ]; then echo "$$HOME/.local/go/bin/go"; else echo go; fi)
 
 build-noodle:
 	mkdir -p bin noodle/ui/dist/client && ([ -f noodle/ui/dist/client/index.html ] || touch noodle/ui/dist/client/.keep) && (cd noodle && $(GO_BIN) build -o ../bin/noodle .)

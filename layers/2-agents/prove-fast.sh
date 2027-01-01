@@ -74,6 +74,7 @@ g() { git -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null -c commit
 cp "$src" layers/2-agents/prove.sh
 : > layers/2-agents/noodle-run.mjs
 echo readme > README.md
+printf 'build-noodle:\n\t@true\n' > Makefile
 echo 'package dispatcher' > noodle/dispatcher/a.go
 g init -q -b main
 g add -A
