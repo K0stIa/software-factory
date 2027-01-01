@@ -1,15 +1,18 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { trusted, verdictInLine } from "../../6-proof/pr-report.mjs";
+
+const factoryRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
 function fail(message) {
   throw Object.assign(new Error(message), { inputError: true });
 }
 
-function run(cmd, args) {
-  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 120000 });
+function run(cmd, args, cwd) {
+  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 120000, cwd });
   if (r.status !== 0) fail(cmd + " " + args.join(" ") + " failed: " + ((r.stderr || r.error?.message || "").trim()));
   return r.stdout;
 }
@@ -26,6 +29,8 @@ export function candidateLessons(entries) {
       const m = verdictInLine(lines[i], label);
       if (m.verdict !== "FAIL") continue;
       const reasons = [];
+      const inline = lines[i].replace(/^.*?\bFAIL\b[\s:]*/, "").trim();
+      if (inline) reasons.push(inline);
       for (let j = i + 1; j < lines.length && reasons.length < 3; j++) {
         if (verdictInLine(lines[j], "ARCH") || verdictInLine(lines[j], "VERDICT")) break;
         const text = lines[j].trim();
@@ -107,7 +112,7 @@ function loadEntries(repo, number, commentsFile) {
 }
 
 function git(args) {
-  return run("git", args).trim();
+  return run("git", args, factoryRoot).trim();
 }
 
 // Creates a branch with the draft file, pushes it, and opens a DRAFT pull request. Never merges.
@@ -119,12 +124,12 @@ function openDraftPr(repo, number, draft) {
   git(["fetch", "-q", "origin", "main"]);
   git(["switch", "-q", "-c", branch, "origin/main"]);
   try {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, draft);
+    mkdirSync(dirname(join(factoryRoot, path)), { recursive: true });
+    writeFileSync(join(factoryRoot, path), draft);
     git(["add", path]);
     git(["commit", "-q", "-m", "docs: draft candidate lessons from " + repo + "#" + number]);
     git(["push", "-q", "-u", "origin", branch]);
-    const url = run("gh", ["pr", "create", "--draft", "--base", "main", "--head", branch, "--title", "Draft lessons from " + repo + "#" + number, "--body", "Candidate lessons gathered from ARCH/VERDICT FAIL comments. Draft only; a human or ARCH decides. Do not merge without Kostia's word."]).trim();
+    const url = run("gh", ["pr", "create", "--draft", "--base", "main", "--head", branch, "--title", "Draft lessons from " + repo + "#" + number, "--body", "Candidate lessons gathered from ARCH/VERDICT FAIL comments. Draft only; a human or ARCH decides. Do not merge without Kostia's word."], factoryRoot).trim();
     return { branch, path, url };
   } finally {
     if (start && start !== "HEAD") git(["switch", "-q", start]);
@@ -136,9 +141,9 @@ export function lessons(args) {
   const source = repo + "#" + number;
   const candidates = candidateLessons(loadEntries(repo, number, values.comments));
   const draft = renderDraft(source, candidates);
+  if (values["open-pr"] && candidates.length === 0) fail("no candidate lessons; draft PR not created");
   if (values.out) writeFileSync(values.out, draft);
   if (!values["open-pr"]) return draft;
-  if (candidates.length === 0) fail("no candidate lessons; draft PR not created");
   const created = openDraftPr(repo, number, draft);
   return draft + "draft PR: " + created.url + "\nbranch: " + created.branch + "\nfile: " + created.path + "\n";
 }

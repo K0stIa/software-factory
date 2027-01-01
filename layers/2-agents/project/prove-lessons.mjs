@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ const files = ["bin/factory", "layers/2-agents/project/lessons.mjs", "layers/2-a
 const lessons = "layers/2-agents/project/lessons.mjs";
 
 const mutants = [
+  ["use-caller-repo", "layers/2-agents/project/lessons.mjs", "return run(\"git\", args, factoryRoot).trim();", "return run(\"git\", args).trim();"],
   ["ignore-fail", "layers/2-agents/project/lessons.mjs", "const label = [\"ARCH\", \"VERDICT\"].find", "const label = [].find"],
   ["trust-any-author", "layers/6-proof/pr-report.mjs", "return VERDICT_AUTHORS.includes(author.login) && !String(author.login).endsWith(\"[bot]\");", "return true;"],
   ["trust-bots", "layers/6-proof/pr-report.mjs", "if (!author || author.is_bot || author.type === \"Bot\") return false;", "if (!author) return false;"],
@@ -22,6 +23,7 @@ const dir = mkdtempSync(join(tmpdir(), "factory-lessons-prove-"));
 const repoDir = join(dir, "repo");
 const remote = join(dir, "remote.git");
 const fakeBin = join(dir, "bin");
+const otherRepo = join(dir, "other-repo");
 const ghLog = join(dir, "gh.log");
 let failed = false;
 let baseSha;
@@ -64,9 +66,9 @@ const comments = [
   { author: { login: "K0stIa[bot]" }, body: "ARCH abc1234 FAIL\n\nSuffixed bot fail.", at: "2027-01-01T14:00:00Z", url: "https://example.invalid/5" },
 ];
 
-function factory(args) {
+function factory(args, cwd = repoDir) {
   return spawnSync(join(repoDir, "bin/factory"), args, {
-    cwd: repoDir,
+    cwd,
     encoding: "utf8",
     env: { ...process.env, PATH: fakeBin + ":" + process.env.PATH },
   });
@@ -103,7 +105,9 @@ function check(label) {
   if (readFileSync(ghLog, "utf8").trim() !== "") problems.push("dry-run called gh: " + readFileSync(ghLog, "utf8").trim());
 
   writeFileSync(ghLog, "");
-  const opened = factory(["lessons", "owner/project#7", "--comments", commentsFile, "--open-pr"]);
+  if (!existsSync(join(otherRepo, ".git"))) git(["init", "-q", "-b", "main"], (mkdirSync(otherRepo, { recursive: true }), otherRepo));
+  const opened = factory(["lessons", "owner/project#7", "--comments", commentsFile, "--open-pr"], otherRepo);
+  if (git(["branch", "--list"], otherRepo) !== "") problems.push("open-pr changed the caller's repository");
   if (opened.status !== 0) problems.push("open-pr exit " + opened.status + " " + opened.stderr);
   const log = readFileSync(ghLog, "utf8");
   if (!/^pr create --draft /m.test(log)) problems.push("open-pr did not create a draft PR: " + log.trim());

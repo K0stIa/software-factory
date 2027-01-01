@@ -88,3 +88,7 @@ bin/factory brief SPEC.md --repo owner/name --base feature/base --scope A
 
 The standard policy is in `project/policy.md`. The command prints that policy, then `=== LESSONS ===` with the contents of `docs/LESSONS.md`, followed by `=== SPEC ===` and the unchanged specification. The base must be a feature branch; `main` is rejected.
 Run `npm test` for the brief tests and `node layers/2-agents/project/prove-brief.mjs` for its mutants. Both run in `make check`.
+
+## Candidate lessons
+
+bin/factory lessons owner/name#123 prints candidate lessons from trusted ARCH/VERDICT FAIL comments and reviews on that pull request (dry run). --out FILE also writes the draft to a file. --open-pr pushes a lessons/draft-* branch to this software-factory checkout's origin and opens a draft PR, regardless of the current directory. It never merges. A human or the architect moves accepted candidates into docs/LESSONS.md. Verify with node layers/2-agents/project/prove-lessons.mjs.
