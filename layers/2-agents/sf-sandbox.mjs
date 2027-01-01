@@ -521,7 +521,7 @@ export function assertEffectiveNoodleConfig(configPath, expectedBinDir, { homeDi
 }
 
 export function sweepOrphanContainers(podmanBin = "podman") {
-  const r = spawnSync(podmanBin, ["ps", "-a", "--filter", "label=sf.wrapper=1", "--format", "{{.Names}} {{.Label \"sf.wrapper.pid\"}}"], { encoding: "utf8", timeout: 5000 });
+  const r = spawnSync(podmanBin, ["ps", "-a", "--filter", "label=sf.wrapper=1", "--format", "{{.Names}} {{index .Labels \"sf.wrapper.pid\"}}"], { encoding: "utf8", timeout: 5000 });
   if (r.status !== 0 || !r.stdout) return;
   for (const line of r.stdout.split("\n")) {
     const parts = line.trim().split(/\s+/);

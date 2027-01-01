@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Proves D1b agent wrappers (bin/sf-agent-bin/{claude,codex}, sf-sandbox.mjs, sf-agent-wrapper.mjs)
 // and ledger stale-lock / multi-process claim invariants.
-// Covers I1–I5, N2 (raw-log redaction), live Podman container execution, SIGKILL watchdog, and 19 mutants.
+// Covers I1–I5, N2 (raw-log redaction), live Podman container execution, SIGKILL watchdog, and 24 mutants.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -363,7 +363,10 @@ const checks = {
     assert.equal(rProc.ok, true);
     assert.equal(rProc.active, true);
 
-    assert.throws(() => s.assertEffectiveNoodleConfig(writeCfg("host.toml", '[runtime]\ndefault = "process"\n[agents.claude]\npath = "~/.local/bin"\n[agents.codex]\npath = "' + binDir + '"\n'), binDir), /resolves to|does not contain/);
+    const fakeHostBin = mkDir("fake-host-bin");
+    fs.writeFileSync(path.join(fakeHostBin, "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.chmodSync(path.join(fakeHostBin, "claude"), 0o755);
+    assert.throws(() => s.assertEffectiveNoodleConfig(writeCfg("host.toml", '[runtime]\ndefault = "process"\n[agents.claude]\npath = "' + fakeHostBin + '"\n[agents.codex]\npath = "' + binDir + '"\n'), binDir), /resolves to/);
     assert.throws(() => s.assertEffectiveNoodleConfig(writeCfg("rel.toml", '[runtime]\ndefault = "process"\n[agents.claude]\npath = "bin/sf-agent-bin"\n[agents.codex]\npath = "' + binDir + '"\n'), binDir), /must be absolute/);
     assert.throws(() => s.assertEffectiveNoodleConfig(writeCfg("miss.toml", '[runtime]\ndefault = "process"\n[agents.claude]\npath = "' + binDir + '"\n'), binDir), /missing \[agents\.codex\]/);
     assert.throws(() => s.assertEffectiveNoodleConfig(writeCfg("unk.toml", '[runtime]\ndefault = "docker"\n'), binDir), /unknown runtime.default/);
@@ -477,6 +480,33 @@ const checks = {
     assert.equal(await waitForLog("rm -f -t 0 sf-noodle-"), true, "wrapper detached watchdog must invoke podman rm -f -t 0 after SIGKILL");
   },
 
+  async orphanSweep({ s }) {
+    if (FAST) return;
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    const suffix = process.pid + "-" + (++seq);
+    const legacy = "sf-sweep-legacy-" + suffix;
+    const orphan = "sf-sweep-orphan-" + suffix;
+    const live = "sf-sweep-live-" + suffix;
+    const specs = [
+      [legacy, []],
+      [orphan, ["--label", "sf.wrapper=1", "--label", "sf.wrapper.pid=" + dead]],
+      [live, ["--label", "sf.wrapper=1", "--label", "sf.wrapper.pid=" + process.pid]],
+    ];
+    try {
+      for (const [name, labels] of specs) {
+        const c = spawnSync("podman", ["create", "--name", name, ...labels, "--network", "sf", "localhost/sf-agent:local", "true"], { encoding: "utf8" });
+        assert.equal(c.status, 0, "could not create sweep test container: " + c.stderr);
+      }
+      s.sweepOrphanContainers();
+      const exists = (name) => spawnSync("podman", ["container", "exists", name]).status === 0;
+      assert.equal(exists(orphan), false, "orphan sweep must remove container of dead wrapper");
+      assert.equal(exists(legacy), true, "orphan sweep must keep unlabeled legacy container");
+      assert.equal(exists(live), true, "orphan sweep must keep container of live wrapper");
+    } finally {
+      spawnSync("podman", ["rm", "-f", "-t", "0", legacy, orphan, live], { stdio: "ignore" });
+    }
+  },
+
   async liveContainerAndWatchdog() {
     if (FAST) return;
     // Live claude --version inside Podman container
@@ -545,6 +575,7 @@ const mutants = [
   { name: "i1-claude-missing-cost-free", file: "sandbox", from: "if ((!claudeSawCost || ((exitCode !== 0 || lineTruncated) && claudeUsd === 0)) && !isMeta) {", to: "if ((exitCode !== 0 || lineTruncated) && claudeUsd === 0 && !isMeta) {", check: "costAndHeartbeat" },
   { name: "signal-handler-missing", file: "wrapper", from: "installSignals();", to: "// skip installSignals();", check: "signalAndWatchdogWiring" },
   { name: "watchdog-not-spawned", file: "wrapper", from: "if (enableWatchdog) {", to: "if (false) {", check: "signalAndWatchdogWiring" },
+  { name: "orphan-sweep-unsupported-format", file: "sandbox", from: "\"{{.Names}} {{index .Labels \\\"sf.wrapper.pid\\\"}}\"", to: "\"{{.Names}} {{.Label \\\"sf.wrapper.pid\\\"}}\"", check: "orphanSweep", liveOnly: true },
   { name: "stale-lock-evicts-live-pid", file: "ledger", from: "function isPidAlive(pid) {", to: "function isPidAlive(pid) { return false;", check: "multiProcessClaimAndStaleLock" },
 ];
 
@@ -563,6 +594,7 @@ for (const [name, fn] of Object.entries(checks)) {
 }
 
 for (const m of mutants) {
+  if (FAST && m.liveOnly) continue;
   let sSrc = sandboxSrc;
   let wSrc = wrapperSrc;
   let ledgerPathOverride = LEDGER_SRC_PATH;
