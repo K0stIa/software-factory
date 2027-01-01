@@ -406,16 +406,21 @@ function walk(node, visit) {
   for (const value of Object.values(node)) walk(value, visit);
 }
 
+function jsxWhitespaceIgnored(text) {
+  return text.includes("\n") && /^[ \t\r\n]*$/.test(text);
+}
+
 function astText(program) {
   return JSON.stringify(program, (key, value) => {
     if (key === "start" || key === "end" || key === "loc" || key === "range") return undefined;
     if (typeof value === "bigint") return String(value);
     if (key === "children" && Array.isArray(value)) {
-      // Comments inside JSX are empty expression containers; whitespace-only JSX text renders nothing.
+      // JSX discards comment-only expressions and whitespace containing a line break.
+      // A same-line space between expressions is rendered and must stay significant.
       const jsx = value.some((c) => c?.type?.startsWith("JSX"));
       if (jsx) {
         return value.filter((c) => !(c?.type === "JSXExpressionContainer" && c.expression?.type === "JSXEmptyExpression") &&
-          !(c?.type === "JSXText" && !c.value.trim()));
+          !(c?.type === "JSXText" && jsxWhitespaceIgnored(c.value)));
       }
     }
     return value;
@@ -562,6 +567,7 @@ async function checkSensitivity(repo, head, base) {
       result.changeKind = "comment-only";
       result.revertSkipped = true;
       result.verdict = "NO_CODE_CHANGE";
+      if (tests.length) result.changedTests = tests;
       result.reasons.push("code is unchanged apart from comments or formatting; revert and mutation testing were not run");
       return result;
     }
@@ -609,7 +615,7 @@ async function checkSensitivity(repo, head, base) {
   result.caught = counts.caught;
   result.total = counts.total;
   result.score = counts.total === 0 ? 0 : Math.round((counts.caught / counts.total) * 1000) / 10;
-  if (counts.total === 0) result.reasons.push("no mutants were produced for the changed lines");
+  if (counts.total === 0) result.reasons.push(testOnly ? "no mutants were produced for the imported production files" : "no mutants were produced for the changed lines");
   else if (result.score < SCORE_THRESHOLD) result.reasons.push("mutation score " + result.score + "% is below " + SCORE_THRESHOLD + "%");
 
   const revertOk = testOnly || result.revertFailed;

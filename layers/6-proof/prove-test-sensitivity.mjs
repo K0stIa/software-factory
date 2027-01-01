@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Proves layers/6-proof/test-sensitivity.mjs on synthetic fixture repos built in /tmp:
+// Proves layers/6-proof/test-sensitivity.mjs on synthetic fixture repos built in the temp directory:
 // a PR whose tests check the change must PASS, a PR whose tests ignore the change must FAIL,
 // and mutants of the gate itself (revert disabled, threshold lowered to 0, PASS turned into FAIL)
-// must be caught. Exit 0 only if every expectation holds.
+// must be caught. Also covers fallback (INCONCLUSIVE), test-only and comment-only PRs,
+// temporary directory selection and cleanup after SIGINT/SIGTERM. Exit 0 only if every expectation holds.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -101,6 +102,11 @@ function checkComments(script) {
 
 function checkStringChange(script) {
   const r = runGate(script, stringChange);
+  return { ok: r.json?.changeKind === "code" && r.json?.verdict === "FAIL" && r.code === 1, r };
+}
+
+function checkJsxSpace(script) {
+  const r = runGate(script, jsxSpace);
   return { ok: r.json?.changeKind === "code" && r.json?.verdict === "FAIL" && r.code === 1, r };
 }
 
@@ -233,6 +239,11 @@ const MUTANTS = [
     caughtBy: (script) => !checkStringChange(script).ok,
   },
   {
+    name: "jsx-space-ignored",
+    apply: (s) => s.replace("function jsxWhitespaceIgnored(text) {", "function jsxWhitespaceIgnored(text) {\n  return !text.trim();"),
+    caughtBy: (script) => !checkJsxSpace(script).ok,
+  },
+  {
     name: "test-only-disabled",
     apply: (s) => s.replace("const testOnly = files.length === 0 &&", "const testOnly = false && files.length === 0 &&"),
     caughtBy: (script) => !checkTestOnly(script).ok,
@@ -322,7 +333,7 @@ const weak = fixture("weak", BASE_SRC, WEAK_SRC, WEAK_TEST);
 const partial = fixture("partial", PARTIAL_BASE_SRC, PARTIAL_SRC, GOOD_TEST);
 const recording = recordingFixture("recording", false);
 const sleeping = recordingFixture("sleeping", true);
-let vitest, comments, stringChange, testOnly, weakTestOnly;
+let vitest, comments, stringChange, jsxSpace, testOnly, weakTestOnly;
 
 try {
   console.log("== gate on fixtures ==");
@@ -356,6 +367,13 @@ try {
   });
   const sc = checkStringChange(gate);
   expect("changing comment-like text inside a string is a code change", sc.ok, sc.r.out + "exit " + sc.r.code);
+
+  const jsxBase = { "src/name.jsx": "export const Name = ({ first, last }) => <p>{first} {last}</p>;\n" };
+  jsxSpace = derive(vitest, "jsx-space", jsxBase, {
+    "src/name.jsx": "export const Name = ({ first, last }) => <p>{first}{last}</p>;\n",
+  });
+  const js = checkJsxSpace(gate);
+  expect("removing a rendered JSX space between expressions is a code change", js.ok, js.r.out + "exit " + js.r.code);
 
   const onlyBase = {
     "src/clamp.js": SUM_SRC,
