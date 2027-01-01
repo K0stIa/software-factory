@@ -105,7 +105,8 @@ check-project:
 	$(RUN) node layers/2-agents/project/prove-brief.mjs
 	$(RUN) node layers/2-agents/project/prove-launch.mjs
 	$(RUN) node layers/6-proof/prove-pr-report.mjs
-	$(RUN) node layers/6-proof/prove-test-sensitivity.mjs
+	# On the host: the factory image has no ps, and Stryker needs it, so in the container its vitest cases fall back and fail.
+	node layers/6-proof/prove-test-sensitivity.mjs
 	$(RUN) node layers/2-agents/prove-ledger-hardening.mjs
 
 check: check-0 check-1 check-2 check-3 check-4 check-5 check-6 check-7 check-project
