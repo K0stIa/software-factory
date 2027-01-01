@@ -968,6 +968,9 @@ echo "--- Check: call-site context extraction & SCOPE_ESCALATION owner round-tri
 node layers/2-agents/prove-callsites-escalation.mjs || fail=1
 echo "--- Check: owner-answer per-ticket re-plan & idempotent --resume ---"
 node layers/2-agents/prove-owner-replan.mjs || fail=1
+echo "--- Check: verify:clean retries npm ci only on registry network errors ---"
+sh layers/2-agents/prove-npm-ci-retry.sh || fail=1
+
 echo "--- Check: verify command that ran zero tests fails the gate ---"
 node layers/2-agents/prove-zero-tests.mjs || fail=1
 
