@@ -1,0 +1,20 @@
+#!/usr/bin/env node
+import { brief } from "../layers/2-agents/project/brief.mjs";
+
+const commands = new Map([["brief", brief]]);
+const usage = "Usage: factory brief <SPEC.md> --repo <owner/name|url> --base <branch> --scope <stages>";
+const [command, ...args] = process.argv.slice(2);
+const run = commands.get(command);
+
+if (!run) {
+  console.error(`factory: ${command === undefined ? "missing subcommand" : `unknown subcommand: ${command}`}\n${usage}`);
+  process.exitCode = 2;
+} else {
+  try {
+    process.stdout.write(run(args));
+  } catch (error) {
+    if (!error.inputError) throw error;
+    console.error(`factory: ${error.message}\n${usage}`);
+    process.exitCode = 2;
+  }
+}
