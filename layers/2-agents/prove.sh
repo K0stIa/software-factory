@@ -42,8 +42,16 @@ tmp=$(mktemp -d "$prove_tmpdir/sf-prove-2.XXXXXX") || {
   echo "prove-2: FAIL cannot create scratch directory in $prove_tmpdir" >&2
   exit 1
 }
+restore_provider_auth() {
+  if [ -n "${prove_auth_hidden:-}" ] && [ -d "$prove_auth_hidden" ]; then
+    rm -rf secrets
+    mv "$prove_auth_hidden" secrets
+    prove_auth_hidden=
+  fi
+}
 prove_on_exit() {
   prove_exit_code=$?
+  restore_provider_auth
   if [ "$prove_exit_code" -ne 0 ]; then
     case "$tmp" in
       /dev/shm/*)
@@ -60,9 +68,9 @@ prove_on_exit() {
 }
 trap prove_on_exit EXIT
 # dash does not run the EXIT trap when a fatal signal terminates the shell.
-trap 'rm -rf "$tmp"; exit 130' INT
-trap 'rm -rf "$tmp"; exit 143' TERM
-trap 'rm -rf "$tmp"; exit 129' HUP
+trap 'restore_provider_auth; rm -rf "$tmp"; exit 130' INT
+trap 'restore_provider_auth; rm -rf "$tmp"; exit 143' TERM
+trap 'restore_provider_auth; rm -rf "$tmp"; exit 129' HUP
 # On a noexec filesystem, PATH lookup skips the fake podman stub and reaches the real podman.
 prove_can_exec() {
   (printf '#!/bin/sh\nexit 0\n' > "$tmp/exec-probe" &&
@@ -818,6 +826,12 @@ else
 fi
 
 echo "--- Mutant (codex): --provider codex ignored by the driver (single worker and --forks 2) ---"
+# These mutants observe "codex auth not staged", so they need no staged provider auth.
+# verify:clean refreshes secrets/ before prove-2; hide it for these mutants and restore it after.
+if [ -d secrets ]; then
+  prove_auth_hidden="$tmp/provider-auth-hidden"
+  mv secrets "$prove_auth_hidden"
+fi
 cx="$tmp/codex-provider"
 mkdir -p "$cx"
 for forks in 1 2; do
@@ -857,6 +871,7 @@ if [ "$code" -ne 0 ] && echo "$out" | grep -qF "provider auth missing: codex aut
 else
   echo "  SURVIVED mutant review-provider-codex-override exit=$code"; echo "$out" | sed 's/^/    /'; fail=1
 fi
+restore_provider_auth
 
 
 echo "--- Mutant (PR #7): gate timeout enforced when verify command exceeds --gate-timeout-ms ---"
