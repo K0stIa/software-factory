@@ -20,17 +20,17 @@ mkdirSync(bin);
 writeFileSync(join(bin, "gh"), '#!/bin/sh\ncat "$FAKE_GH_JSON"\n');
 chmodSync(join(bin, "gh"), 0o755);
 
-function fixture(name, { comments, checks = "SUCCESS", sensitivity = "PASS", sensHead = HEAD }) {
+function fixture(name, { comments, reviews = [], checks = "SUCCESS", sensitivity = "PASS", sensHead = HEAD, state = "OPEN" }) {
   const dir = join(root, name);
   mkdirSync(dir);
   writeFileSync(join(dir, "gh.json"), JSON.stringify({
     headRefOid: HEAD,
     baseRefName: "main",
-    state: "OPEN",
+    state,
     title: name,
     statusCheckRollup: checks === null ? [] : [{ name: "check", conclusion: checks }],
-    comments: comments.map((body) => ({ body })),
-    reviews: [],
+    comments: comments.map((c, i) => (typeof c === "string" ? { body: c, createdAt: "2027-01-01T10:0" + i + ":00Z" } : c)),
+    reviews: reviews,
   }));
   writeFileSync(join(dir, "sens.json"), JSON.stringify({ head: sensHead, verdict: sensitivity, mode: "stryker", score: sensitivity === "PASS" ? 100 : 50 }));
   return dir;
@@ -54,6 +54,10 @@ const cases = {
   checksFail: fixture("checks-fail", { comments: ["ARCH aaaaaaa PASS"], checks: "FAILURE" }),
   noChecks: fixture("no-checks", { comments: ["ARCH aaaaaaa PASS"], checks: null }),
   noArch: fixture("no-arch", { comments: ["looks good"] }),
+  verifierStale: fixture("verifier-stale", { comments: ["VERIFIER bbbbbbb PASS", "ARCH aaaaaaa PASS"] }),
+  verifierOnHead: fixture("verifier-on-head", { comments: ["VERIFIER aaaaaaa PASS", "ARCH aaaaaaa PASS"] }),
+  newerFailComment: fixture("newer-fail", { comments: [{ body: "ARCH aaaaaaa PASS", createdAt: "2027-01-01T10:00:00Z" }, { body: "Findings...\nARCH aaaaaaa FAIL", createdAt: "2027-01-01T11:00:00Z" }], reviews: [{ body: "ARCH aaaaaaa PASS", submittedAt: "2027-01-01T09:00:00Z" }] }),
+  merged: fixture("merged", { comments: ["ARCH aaaaaaa PASS"], state: "MERGED" }),
 };
 
 function expect(label, ok, detail) {
@@ -72,6 +76,10 @@ function suite(script) {
     checksFail: r.checksFail.code === 1 && !r.checksFail.ready,
     noChecks: r.noChecks.code === 1 && !r.noChecks.ready,
     noArch: r.noArch.code === 1 && !r.noArch.ready,
+    verifierStale: r.verifierStale.code === 1 && !r.verifierStale.ready,
+    verifierOnHead: r.verifierOnHead.code === 0 && r.verifierOnHead.ready,
+    newerFailComment: r.newerFailComment.code === 1 && !r.newerFailComment.ready,
+    merged: r.merged.code === 1 && !r.merged.ready,
   };
   return { results, r };
 }

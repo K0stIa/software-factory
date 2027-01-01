@@ -20,16 +20,15 @@ function gh(args) {
 }
 
 // Latest verdict whose sha is a prefix of the head counts; verdicts on other shas are reported but ignored.
-function verdictFromComments(bodies, label, head) {
-  const re = new RegExp("^\\s*" + label + "\\s+`?([0-9a-f]{7,40})`?\\s+(PASS|FAIL)\\b");
+function verdictFromComments(entries, label, head) {
+  const re = new RegExp("^\\s*" + label + "\\s+`?([0-9a-f]{7,40})`?\\s+(PASS|FAIL)\\b", "gm");
   const found = [];
-  for (const body of bodies) {
-    const m = re.exec(body ?? "");
-    if (m) found.push({ sha: m[1], verdict: m[2] });
+  for (const e of [...entries].sort((a, b) => Date.parse(a.at ?? 0) - Date.parse(b.at ?? 0))) {
+    for (const m of (e.body ?? "").matchAll(re)) found.push({ sha: m[1], verdict: m[2] });
   }
   const onHead = found.filter((v) => head.startsWith(v.sha));
   if (onHead.length > 0) return { status: onHead[onHead.length - 1].verdict, sha: onHead[onHead.length - 1].sha };
-  if (found.length > 0) return { status: "MISSING", sha: null, note: "only verdicts on other shas: " + found.map((v) => v.sha + " " + v.verdict).join(", ") };
+  if (found.length > 0) return { status: "STALE", sha: null, note: "only verdicts on other shas: " + found.map((v) => v.sha + " " + v.verdict).join(", ") };
   return { status: "MISSING", sha: null };
 }
 
@@ -45,7 +44,12 @@ function sensitivity(opts, pr) {
   let source;
   if (opts["sensitivity-json"]) {
     if (!existsSync(opts["sensitivity-json"])) return { status: "MISSING", note: "file not found: " + opts["sensitivity-json"] };
-    data = JSON.parse(readFileSync(opts["sensitivity-json"], "utf8"));
+    try {
+      data = JSON.parse(readFileSync(opts["sensitivity-json"], "utf8"));
+    } catch (e) {
+      return { status: "MISSING", note: "cannot read sensitivity JSON " + opts["sensitivity-json"] + ": " + e.message };
+    }
+    if (!data || typeof data !== "object") return { status: "MISSING", note: "sensitivity JSON is not an object" };
     source = opts["sensitivity-json"];
   } else {
     const script = resolve(here, "test-sensitivity.mjs");
@@ -93,13 +97,13 @@ export async function report(args) {
   const [repo, number] = positionals;
   let view;
   try {
-    view = gh(["pr", "view", number, "-R", repo, "--json", "headRefOid,baseRefName,state,statusCheckRollup,comments,reviews,title"]);
+    view = gh(["pr", "view", number, "-R", repo, "--json", "headRefOid,baseRefName,state,isDraft,statusCheckRollup,comments,reviews,title"]);
   } catch (e) {
     console.error("report: " + e.message);
     return 2;
   }
   const head = view.headRefOid;
-  const bodies = [...(view.comments ?? []).map((c) => c.body), ...(view.reviews ?? []).map((r) => r.body)];
+  const entries = [...(view.comments ?? []).map((c) => ({ body: c.body, at: c.createdAt })), ...(view.reviews ?? []).map((r) => ({ body: r.body, at: r.submittedAt }))];
   const pr = { repo, head, base: view.baseRefName };
   const result = {
     repo,
@@ -108,15 +112,17 @@ export async function report(args) {
     state: view.state,
     head,
     checks: checksStatus(view.statusCheckRollup),
-    arch: verdictFromComments(bodies, "ARCH", head),
-    verifier: verdictFromComments(bodies, "VERIFIER", head),
+    arch: verdictFromComments(entries, "ARCH", head),
+    verifier: verdictFromComments(entries, "VERIFIER", head),
     sensitivity: sensitivity(values, pr),
     spend: spend(values),
   };
   const missing = [];
+  if (view.state !== "OPEN") missing.push("PR state: " + view.state);
+  if (view.isDraft) missing.push("PR is a draft");
   if (result.checks.status !== "PASS") missing.push("checks: " + result.checks.status);
   if (result.arch.status !== "PASS") missing.push("ARCH " + head.slice(0, 7) + ": " + result.arch.status + (result.arch.note ? " (" + result.arch.note + ")" : ""));
-  if (result.verifier.status === "FAIL") missing.push("verifier " + head.slice(0, 7) + ": FAIL");
+  if (result.verifier.status === "FAIL" || result.verifier.status === "STALE") missing.push("verifier " + head.slice(0, 7) + ": " + result.verifier.status + (result.verifier.note ? " (" + result.verifier.note + ")" : ""));
   if (result.sensitivity.status !== "PASS") missing.push("sensitivity: " + result.sensitivity.status + (result.sensitivity.note ? " (" + result.sensitivity.note + ")" : ""));
   result.ready = missing.length === 0;
   result.missing = missing;
@@ -125,7 +131,7 @@ export async function report(args) {
     "report: " + repo + " PR #" + number + " head " + head + " (" + view.state + ")",
     "  checks: " + result.checks.status + (result.checks.checks.length ? " [" + result.checks.checks.map((c) => c.name + "=" + c.result).join(", ") + "]" : ""),
     "  ARCH: " + result.arch.status + (result.arch.sha ? " on " + result.arch.sha : "") + (result.arch.note ? " (" + result.arch.note + ")" : ""),
-    "  verifier: " + (result.verifier.status === "MISSING" ? "n/a (no verifier verdict)" : result.verifier.status),
+    "  verifier: " + (result.verifier.status === "MISSING" ? "n/a (no verifier verdict)" : result.verifier.status + (result.verifier.note ? " (" + result.verifier.note + ")" : "")),
     "  sensitivity: " + result.sensitivity.status + (result.sensitivity.score !== undefined ? " score=" + result.sensitivity.score + "% mode=" + result.sensitivity.mode : "") + (result.sensitivity.note ? " (" + result.sensitivity.note + ")" : ""),
     "  spend: " + (result.spend.value === "n/a" ? "n/a (" + result.spend.note + ")" : "$" + result.spend.value + " ticket " + result.spend.ticket),
   ];
