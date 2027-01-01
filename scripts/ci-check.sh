@@ -1,14 +1,32 @@
 #!/bin/sh
 # CI entry point on the minis runner: one make check at a time, and the stack always goes down.
-# Parallel runs wait on /tmp/sf-ci.lock. The EXIT trap runs make down on success and on failure.
+# Parallel CI runs wait on /tmp/sf-ci.lock, and verify:clean shares sf-factory, so this script
+# also waits on its lock /tmp/sf-verify.lock. The EXIT trap runs make down on success, on failure,
+# and on INT/TERM/HUP (a cancelled or timed-out Actions step). Long commands run in the background
+# so the shell handles the signal at once instead of after the command ends.
 set -u
 
 PATH="$HOME/.local/go/bin:$PATH"
 export PATH
 
+child=""
+
+run() {
+  "$@" &
+  child=$!
+  wait "$child"
+  rc=$?
+  child=""
+  return "$rc"
+}
+
 cleanup() {
   rc=$?
-  trap - EXIT
+  trap - EXIT INT TERM HUP
+  if [ -n "$child" ]; then
+    kill "$child" 2>/dev/null
+    wait "$child" 2>/dev/null
+  fi
   make down
   down_rc=$?
   if [ "$down_rc" -eq 0 ]; then
@@ -22,12 +40,14 @@ cleanup() {
 
 exec 9>/tmp/sf-ci.lock || exit 1
 flock 9 || exit 1
+exec 8>/tmp/sf-verify.lock || exit 1
+flock 8 || exit 1
 
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-make up || exit 1
-sh scripts/npm-ci-retry.sh podman compose -f compose.yaml exec -T factory npm ci || exit 1
-make check || exit 1
+run make up || exit 1
+run sh scripts/npm-ci-retry.sh podman compose -f compose.yaml exec -T factory npm ci || exit 1
+run make check || exit 1
