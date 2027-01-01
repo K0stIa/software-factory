@@ -4,6 +4,7 @@
 // (base=main allowed, brief not generated or empty, launch without a ledger entry) are caught.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, cpSync } from "node:fs";
+import { spawnSync as spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,8 +47,10 @@ const checks = {
     return { ok: r.code === 0 && briefOk(r) && existsSync(join(r.out, "CHECKLIST.md")) && existsSync(join(r.out, "launch.json")), r };
   },
   mainRefused(script) {
-    const r = run(script, ["--dry-run", "--base", "main"]);
-    const alias = run(script, ["--dry-run", "--base", "origin/main"]);
+    const prepared = join(root, "prepared-brief.md");
+    writeFileSync(prepared, "Prepared brief for stage A.\n");
+    const r = run(script, ["--dry-run", "--base", "main", "--brief", prepared]);
+    const alias = run(script, ["--dry-run", "--base", "origin/main", "--brief", prepared]);
     return { ok: r.code === 2 && alias.code === 2 && !existsSync(join(r.out, "brief.md")), r };
   },
   ledgerWritten(script) {
@@ -75,6 +78,18 @@ try {
     expect(label, c.ok, "exit " + c.r.code + "\n" + c.r.stdout + c.r.stderr);
   }
 
+  console.log("== control: unmutated copy in the mutant layout ==");
+  const controlDir = join(root, "control", "project");
+  mkdirSync(controlDir, { recursive: true });
+  cpSync(ledgerModule, join(controlDir, "..", "ledger.mjs"));
+  for (const f of ["brief.mjs", "policy.md"]) cpSync(resolve(here, f), join(controlDir, f));
+  const control = join(controlDir, "launch.mjs");
+  cpSync(launch, control);
+  for (const name of ["dryRun", "mainRefused", "ledgerWritten", "apiWithoutKey"]) {
+    const c = checks[name](control);
+    expect("control copy passes " + name, c.ok, "exit " + c.r.code + "\n" + c.r.stdout + c.r.stderr);
+  }
+
   console.log("== mutants of launch.mjs ==");
   const source = readFileSync(launch, "utf8");
   for (const m of MUTANTS) {
@@ -85,11 +100,14 @@ try {
     const dir = join(root, "mutant-" + m.name, "project");
     mkdirSync(dir, { recursive: true });
     cpSync(ledgerModule, join(dir, "..", "ledger.mjs"));
+    for (const f of ["brief.mjs", "policy.md"]) cpSync(resolve(here, f), join(dir, f));
     const path = join(dir, "launch.mjs");
     writeFileSync(path, source.replace(m.from, m.to));
     const c = checks[m.check](path);
-    console.log((c.ok ? "  SURVIVED " : "  CAUGHT   ") + m.name);
-    if (c.ok) failures++;
+    const crashed = /ERR_MODULE_NOT_FOUND|SyntaxError/.test(c.r.stderr);
+    const caught = !c.ok && !crashed;
+    console.log((caught ? "  CAUGHT   " : "  SURVIVED ") + m.name + (crashed ? " (crashed, not counted as caught)" : ""));
+    if (!caught) failures++;
   }
 } finally {
   rmSync(root, { recursive: true, force: true });

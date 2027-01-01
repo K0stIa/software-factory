@@ -58,7 +58,7 @@ function parse(args) {
 // The brief is brief.mjs output (policy + SPEC), unless shepherd passes a prepared brief with --brief.
 function makeBrief(specPath, { repo, base, scope, brief: briefFile }) {
   if (briefFile) {
-    if (!existsSync(briefFile)) fail("brief file not found: " + briefFile);
+    if (!existsSync(briefFile) || !statSync(briefFile).isFile()) fail("brief file not found or not a regular file: " + briefFile);
     const text = readFileSync(briefFile, "utf8");
     if (text.trim() === "") fail("brief file is empty: " + briefFile);
     return { text, source: "file " + briefFile };
