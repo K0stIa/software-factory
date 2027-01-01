@@ -20,6 +20,15 @@ function validRepo(repo) {
   }
 }
 
+function hasCredentials(repo) {
+  try {
+    const url = new URL(repo);
+    return url.password !== "" || (url.protocol !== "ssh:" && url.username !== "");
+  } catch {
+    return false;
+  }
+}
+
 export function brief(args) {
   let parsed;
   try {
@@ -52,12 +61,14 @@ export function brief(args) {
     if (value === undefined || value.trim() === "") fail(`missing required option --${name}`);
     if (/[\x00-\x1f\x7f]/.test(value)) fail(`--${name} contains control characters`);
   }
-  if (!validRepo(repo)) fail(`invalid --repo: ${repo} (expected owner/name or a repository URL)`);
+  if (hasCredentials(repo)) fail("--repo must not contain credentials");
+  if (!validRepo(repo)) fail(`invalid --repo${repo.includes("@") ? "" : ": " + repo} (expected owner/name or a repository URL)`);
 
-  if (["main", "refs/heads/main", "heads/main", "origin/main", "refs/remotes/origin/main"].includes(base)) {
+  const normalizedBase = base.normalize("NFKC").replace(/\s/gu, "").toLowerCase();
+  if (normalizedBase === "main" || normalizedBase.endsWith("/main")) {
     fail("--base main is forbidden; use a feature branch as the base");
   }
-  if (/[\s~^:?*[\\]/.test(base) || base.startsWith("-") || base.startsWith("/")
+  if (/[\s~^:?*[\\`]/.test(base) || base.startsWith("-") || base.startsWith("/")
       || base.endsWith("/") || base.endsWith(".") || base.includes("..")
       || base.includes("//") || base.includes("@{")
       || base.split("/").some((part) => part.startsWith(".") || part.endsWith(".lock"))) {

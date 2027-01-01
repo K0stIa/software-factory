@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test 'layers/2-agents/project/test/*.mjs'",
+    "test": "sh layers/2-agents/project/test.sh",
     "lint": "oxlint --config layers/4-codebase/oxlintrc.json --deny-warnings app/src",
     "deps": "depcruise --config layers/4-codebase/dependency-cruiser.cjs app/src",
     "sg": "ast-grep scan --config layers/5-cleanup/sgconfig.yml app/src",
