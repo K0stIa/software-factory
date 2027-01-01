@@ -489,6 +489,13 @@ try {
   const jd = runGate(gate, jsxDisable);
   expect("JSX apostrophe does not hide a new // Stryker disable all", broadReason(jd), jd.out + "exit " + jd.code);
 
+  const multilineDisable = derive(vitest, "multiline-disable", {}, {
+    "src/clamp.js": SUM_SRC + "/*\nStryker disable all\n*/\n",
+    "src/clamp.test.js": SUM_TEST("./clamp.js"),
+  });
+  const md = runGate(gate, multilineDisable);
+  expect("PR adding a block Stryker disable on the next line fails (exit 1)", broadReason(md), md.out + "exit " + md.code);
+
   const nextLineOne = derive(vitest, "next-line-one", {}, {
     "src/clamp.js": "// Stryker disable next-line ArithmeticOperator: reviewed equivalent\n" + SUM_SRC,
     "src/clamp.test.js": SUM_TEST("./clamp.js"),

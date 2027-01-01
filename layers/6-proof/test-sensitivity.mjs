@@ -504,7 +504,9 @@ function broadDisables(text) {
   for (const match of text.matchAll(pattern)) {
     const start = match.index + 2;
     const block = match[1] === "/*";
-    let end = text.indexOf("\n", start);
+    // In a block comment the directive may follow a single newline.
+    const lineStart = block && start < text.length && /\s/.test(text[start]) ? start + 1 : start;
+    let end = text.indexOf("\n", lineStart);
     if (end === -1) end = text.length;
     if (block) {
       const close = text.indexOf("*/", start);
