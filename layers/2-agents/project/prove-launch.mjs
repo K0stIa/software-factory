@@ -191,6 +191,7 @@ const MUTANTS = [
   { name: "unknown-cost-summary-as-zero", ledger: true, from: "const unknown = unknownCostTickets(rows);", to: "const unknown = [];", check: "unknownCost" },
   { name: "unknown-cost-budget-as-zero", ledger: true, from: 'if (s.status === "cost_unknown") return { ok: false, reason: unknownCostReason(s.unknownCostTickets), summary: s };', to: 'if (s.status === "cost_unknown") return { ok: true, summary: s };', check: "unknownCost" },
   { name: "unknown-cost-dispatch-as-zero", ledger: true, from: 'if (run.status === "cost_unknown") {', to: "if (false) {", check: "unknownCost" },
+  { name: "cost-recorded-counts-as-run", ledger: true, from: 'rows.filter((r) => !isSettlement(r) && r.status !== "cost_recorded").length', to: 'rows.filter((r) => !isSettlement(r)).length', check: "unknownCost" },
   { name: "unknown-cost-fork-claim-allowed", ledger: true, from: "if (unknown.length > 0) return { ok: false, reason: unknownCostReason(unknown) };", to: "", check: "unknownPreventsForkClaim" },
 ];
 
