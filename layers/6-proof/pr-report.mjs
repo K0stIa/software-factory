@@ -16,7 +16,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 // Minimal guard: agents may also post as this account. Separate identities per role are not part of this report.
 const VERDICT_AUTHORS = ["K0stIa"];
 
-function trusted(entry) {
+export function trusted(entry) {
   const author = entry.author;
   if (!author || author.is_bot || author.type === "Bot") return false;
   return VERDICT_AUTHORS.includes(author.login) && !String(author.login).endsWith("[bot]");
@@ -28,9 +28,18 @@ function gh(args) {
   return JSON.parse(r.stdout);
 }
 
+function verdictPattern(label, flags = "gm") {
+  return new RegExp("^\\s*" + label + "\\s+`?([0-9a-f]{7,40})`?\\s+(PASS|FAIL)\\b", flags);
+}
+
+export function verdictInLine(line, label) {
+  const m = verdictPattern(label, "").exec(line);
+  return m ? { sha: m[1], verdict: m[2] } : null;
+}
+
 // Latest verdict whose sha is a prefix of the head counts; verdicts on other shas are reported but ignored.
 function verdictFromComments(entries, label, head) {
-  const re = new RegExp("^\\s*" + label + "\\s+`?([0-9a-f]{7,40})`?\\s+(PASS|FAIL)\\b", "gm");
+  const re = verdictPattern(label);
   const found = [];
   for (const e of [...entries].sort((a, b) => Date.parse(a.at ?? 0) - Date.parse(b.at ?? 0))) {
     for (const m of (e.body ?? "").matchAll(re)) found.push({ sha: m[1], verdict: m[2] });

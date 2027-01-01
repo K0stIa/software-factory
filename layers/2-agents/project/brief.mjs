@@ -91,5 +91,19 @@ export function brief(args) {
 
   const policy = readFileSync(new URL("./policy.md", import.meta.url), "utf8")
     .replace(/\{(repo|base|scope)\}/g, (_, name) => params[name]);
-  return Buffer.concat([Buffer.from(policy.trimEnd() + "\n\n=== SPEC ===\n"), spec]);
+
+  // Lessons live in this factory checkout. A missing or empty file fails the brief (fail-closed):
+  // a Project brief without the lessons would silently drop them.
+  const lessonsPath = new URL("../../../docs/LESSONS.md", import.meta.url);
+  let lessons;
+  try {
+    if (!statSync(lessonsPath).isFile()) fail("docs/LESSONS.md is not a regular file");
+    lessons = readFileSync(lessonsPath, "utf8");
+  } catch (error) {
+    if (error.inputError) throw error;
+    fail(`cannot read docs/LESSONS.md: ${error.code || error.message}`);
+  }
+  if (lessons.trim() === "") fail("docs/LESSONS.md is empty");
+
+  return Buffer.concat([Buffer.from(policy.trimEnd() + "\n\n=== LESSONS ===\n" + lessons.trimEnd() + "\n\n=== SPEC ===\n"), spec]);
 }

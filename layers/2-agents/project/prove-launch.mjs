@@ -200,6 +200,8 @@ function copyLayout(name) {
   mkdirSync(dir, { recursive: true });
   cpSync(ledgerModule, join(dir, "..", "ledger.mjs"));
   for (const f of ["brief.mjs", "policy.md", "launch.mjs"]) cpSync(resolve(here, f), join(dir, f));
+  mkdirSync(join(dir, "..", "..", "..", "docs"), { recursive: true });
+  cpSync(resolve(here, "../../../docs/LESSONS.md"), join(dir, "..", "..", "..", "docs", "LESSONS.md"));
   return dir;
 }
 

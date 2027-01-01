@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { brief } from "../layers/2-agents/project/brief.mjs";
 
-const commands = new Map([["brief", brief], ["launch", async (args) => (await import("../layers/2-agents/project/launch.mjs")).launch(args)], ["report", async (args) => (await import("../layers/6-proof/pr-report.mjs")).report(args)]]);
+const commands = new Map([["brief", brief], ["launch", async (args) => (await import("../layers/2-agents/project/launch.mjs")).launch(args)], ["report", async (args) => (await import("../layers/6-proof/pr-report.mjs")).report(args)], ["lessons", async (args) => (await import("../layers/2-agents/project/lessons.mjs")).lessons(args)]]);
 const usage = [
   "Usage: factory brief <SPEC.md> --repo <owner/name|url> --base <branch> --scope <stages>",
   "       factory launch <SPEC.md> --repo <owner/name|url> --base <branch> --scope <stages> [--brief <brief.md>] [--out <dir>] [--ledger <file>] [--dry-run] [--api]",
   "       factory report <owner/name> <pr-number> [--sensitivity-json <file>] [--ledger <file>] [--ticket <id>]",
+  "       factory lessons <owner/name>#<pr> [--comments <json>] [--out <file>] [--open-pr]",
 ].join("\n");
 const [command, ...args] = process.argv.slice(2);
 const run = commands.get(command);

@@ -27,6 +27,9 @@ const mutants = [
   ["allow-empty-spec", brief, 'if (spec.toString("utf8").trim() === "")', "if (false)"],
   ["allow-missing-options", brief, 'if (value === undefined || value.trim() === "")', "if (false)"],
   ["skip-substitution", brief, "(_, name) => params[name]", "(match) => match"],
+  ["skip-lessons", brief, ' + lessons.trimEnd()', ''],
+  ["allow-empty-lessons", brief, 'if (lessons.trim() === "")', "if (false)"],
+  ["allow-missing-lessons", brief, "if (error.inputError) throw error;\n    fail(`cannot read docs/LESSONS.md", "if (error.inputError) throw error;\n    lessons = 'lesson';\n    if (false) fail(`cannot read docs/LESSONS.md"],
   ["nondeterministic-output", brief, 'policy.trimEnd() + ', 'policy.trimEnd() + process.hrtime.bigint() + '],
   ["unknown-command-success", cli, ["process.exitCode = 2;", "} else"].join("\n"), ["process.exitCode = 0;", "} else"].join("\n")],
 ];
@@ -45,7 +48,7 @@ function runTests() {
 }
 
 try {
-  for (const path of [cli, policy, brief]) {
+  for (const path of [cli, policy, brief, "docs/LESSONS.md"]) {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     cpSync(join(root, path), join(dir, path));
   }
