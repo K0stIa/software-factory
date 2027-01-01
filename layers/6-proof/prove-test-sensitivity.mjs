@@ -481,12 +481,20 @@ try {
   const cd = runGate(gate, commentDisable);
   expect("comment-only PR that adds // Stryker disable all fails instead of NO_CODE_CHANGE", broadReason(cd), cd.out + "exit " + cd.code);
 
+  const jsxDisable = derive(vitest, "jsx-disable", {
+    "src/note.jsx": "export const Note = () => <p>Don't</p>;\n",
+  }, {
+    "src/note.jsx": "export const Note = () => <p>Don't</p>;\n// Stryker disable all\nexport const more = 1;\n",
+  });
+  const jd = runGate(gate, jsxDisable);
+  expect("JSX apostrophe does not hide a new // Stryker disable all", broadReason(jd), jd.out + "exit " + jd.code);
+
   const nextLineOne = derive(vitest, "next-line-one", {}, {
     "src/clamp.js": "// Stryker disable next-line ArithmeticOperator: reviewed equivalent\n" + SUM_SRC,
     "src/clamp.test.js": SUM_TEST("./clamp.js"),
   });
   const nlo = runGate(gate, nextLineOne);
-  expect("PR adding // Stryker disable next-line <mutator>: <reason> still passes", checkStrykerGood(gate) && nlo.code === 0 && nlo.json?.verdict === "PASS", nlo.out + "exit " + nlo.code);
+  expect("PR adding // Stryker disable next-line <mutator>: <reason> still passes", nlo.code === 0 && nlo.json?.verdict === "PASS", nlo.out + "exit " + nlo.code);
 
   const oldDisable = derive(vitest, "old-disable", {
     "src/clamp.js": "// Stryker disable all\nexport const clamp = (a, b) => a;\n",

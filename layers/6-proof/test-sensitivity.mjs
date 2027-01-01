@@ -496,40 +496,28 @@ function importedProduction(dir, tests, parse) {
 // Policy: only "// Stryker disable next-line <one mutator>: <reason>" is allowed; every other disable is broad.
 const STRYKER_DIRECTIVE = /^\s?Stryker (disable|restore)(?: (next-line))? ([a-zA-Z, ]+)(?::(.+)?)?/;
 
-function comments(text) {
-  const found = [];
-  let i = 0;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === "'" || c === '"' || c === "`") {
-      i++;
-      while (i < text.length && text[i] !== c) i += text[i] === "\\" ? 2 : 1;
-      i++;
-    } else if (c === "/" && text[i + 1] === "/") {
-      const end = text.indexOf("\n", i);
-      found.push({ block: false, value: text.slice(i + 2, end === -1 ? text.length : end) });
-      i = end === -1 ? text.length : end;
-    } else if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      found.push({ block: true, value: text.slice(i + 2, end === -1 ? text.length : end) });
-      i = end === -1 ? text.length : end + 2;
-    } else {
-      i++;
-    }
-  }
-  return found;
-}
-
 function broadDisables(text) {
   const broad = [];
-  for (const comment of comments(text)) {
-    const m = STRYKER_DIRECTIVE.exec(comment.value);
+  // Scan the source text directly so quotes in JSX or regex literals cannot hide a directive.
+  // Identical directive text inside a string is also rejected.
+  const pattern = /(\/\/|\/\*)(?=\s?Stryker disable)/g;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index + 2;
+    const block = match[1] === "/*";
+    let end = text.indexOf("\n", start);
+    if (end === -1) end = text.length;
+    if (block) {
+      const close = text.indexOf("*/", start);
+      if (close !== -1 && close < end) end = close;
+    }
+    const value = text.slice(start, end);
+    const m = STRYKER_DIRECTIVE.exec(value);
     if (!m || m[1] !== "disable") continue;
     const mutators = m[3].split(",").map((x) => x.trim()).filter(Boolean);
     const reason = (m[4] ?? "").trim();
-    const allowed = !comment.block && m[2] === "next-line" && mutators.length === 1 &&
+    const allowed = !block && m[2] === "next-line" && mutators.length === 1 &&
       mutators[0].toLowerCase() !== "all" && reason !== "";
-    if (!allowed) broad.push(comment.value.trim().replace(/\s+/g, " "));
+    if (!allowed) broad.push(value.trim().replace(/\s+/g, " "));
   }
   return broad;
 }
