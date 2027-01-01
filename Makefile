@@ -3,7 +3,14 @@ COMPOSE := podman compose -f compose.yaml
 RUN := $(COMPOSE) exec -T factory
 RUN_AGENT := podman run --rm --network sf --userns keep-id --user 1000:1000 -v $(CURDIR):/work:Z -w /work localhost/sf-agent:local
 
+<<<<<<< HEAD
 .PHONY: check-project
+=======
+.PHONY: prove-launch
+prove-launch:
+	node layers/2-agents/project/prove-launch.mjs
+
+>>>>>>> d5b7850 (feat(agents): prepare Project launches with a brief, checklist and ledger entry)
 .PHONY: image image-agent image-math up down sync-auth check check-0 check-1 prove-1 check-2 prove-2 demo-2 check-3 prove-3 check-4 prove-4 check-5 prove-5 check-6 prove-6 break-6 check-7 prove-7 check-models
 
 image:

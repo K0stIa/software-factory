@@ -9,7 +9,8 @@
     "sg": "ast-grep scan --config layers/5-cleanup/sgconfig.yml app/src",
     "knip": "knip",
     "typecheck": "tsc -p app/tsconfig.json",
-    "verify:clean": "sh scripts/verify-clean.sh"
+    "verify:clean": "sh scripts/verify-clean.sh",
+    "test:launch": "node layers/2-agents/project/prove-launch.mjs"
   },
   "devDependencies": {
     "@ast-grep/cli": "0.51.4",
