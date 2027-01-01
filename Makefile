@@ -1,4 +1,9 @@
 # Every check runs inside the sf-factory, sf-agent, or sf-math container.
+# The default target only lists targets, so a bare `make` runs nothing.
+.PHONY: help
+help:
+	@echo "targets: check check-project prove-sensitivity image up down ... (see Makefile)"
+
 COMPOSE := podman compose -f compose.yaml
 RUN := $(COMPOSE) exec -T factory
 RUN_AGENT := podman run --rm --network sf --userns keep-id --user 1000:1000 -v $(CURDIR):/work:Z -w /work localhost/sf-agent:local
@@ -100,5 +105,7 @@ check-project:
 	$(RUN) node layers/2-agents/project/prove-brief.mjs
 	$(RUN) node layers/2-agents/project/prove-launch.mjs
 	$(RUN) node layers/6-proof/prove-pr-report.mjs
+	$(RUN) node layers/6-proof/prove-test-sensitivity.mjs
+	$(RUN) node layers/2-agents/prove-ledger-hardening.mjs
 
 check: check-0 check-1 check-2 check-3 check-4 check-5 check-6 check-7 check-project
