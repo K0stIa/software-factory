@@ -536,11 +536,21 @@ function broadDisables(text) {
 
 async function newBroadDisables(dir, mergeBase, headSha) {
   const listed = (await git(dir, ["ls-tree", "-r", "--name-only", "-z", headSha, "--", ...SOURCE_DIRS])).stdout;
+  // A renamed file keeps its base path, so its old disables are still "in the base".
+  const renamedFrom = new Map();
+  const status = (await git(dir, ["diff", "--name-status", "-M", "-z", mergeBase, headSha, "--", ...SOURCE_DIRS])).stdout.split("\0");
+  for (let i = 0; i < status.length && status[i]; ) {
+    if (status[i].startsWith("R")) {
+      renamedFrom.set(status[i + 2], status[i + 1]);
+      i += 3;
+    } else i += 2;
+  }
   const found = [];
   for (const file of listed.split("\0").filter((f) => f && isSource(f) && isMutable(f))) {
     const head = broadDisables((await git(dir, ["show", headSha + ":" + file])).stdout);
     if (head.length === 0) continue;
-    const base = (await existsAt(dir, mergeBase, file)) ? broadDisables((await git(dir, ["show", mergeBase + ":" + file])).stdout) : [];
+    const basePath = renamedFrom.get(file) ?? file;
+    const base = (await existsAt(dir, mergeBase, basePath)) ? broadDisables((await git(dir, ["show", mergeBase + ":" + basePath])).stdout) : [];
     for (const d of head) {
       const at = base.indexOf(d);
       if (at === -1) found.push(file + ": " + d);
