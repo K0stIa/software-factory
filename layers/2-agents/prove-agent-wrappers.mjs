@@ -503,7 +503,7 @@ const checks = {
       assert.equal(exists(legacy), true, "orphan sweep must keep unlabeled legacy container");
       assert.equal(exists(live), true, "orphan sweep must keep container of live wrapper");
     } finally {
-      spawnSync("podman", ["rm", "-f", "-t", "0", legacy, orphan, live], { stdio: "ignore" });
+      spawnSync("podman", ["rm", "-f", "-t", "0", "--ignore", legacy, orphan, live], { stdio: "ignore" });
     }
   },
 
