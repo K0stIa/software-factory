@@ -46,7 +46,7 @@ GO_BIN := $(shell if [ -x "$HOME/.local/go/bin/go" ]; then echo "$HOME/.local/go
 build-noodle:
 	mkdir -p bin noodle/ui/dist/client && ([ -f noodle/ui/dist/client/index.html ] || touch noodle/ui/dist/client/.keep) && (cd noodle && $(GO_BIN) build -o ../bin/noodle .)
 
-check-2: build-noodle
+check-2:
 	sh layers/2-agents/check.sh
 
 prove-2:

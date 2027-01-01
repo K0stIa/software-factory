@@ -490,6 +490,9 @@ node --input-type=module -e '
 ' "$lr" || { echo "  SURVIVED mutant lander-bisect"; fail=1; }
 
 
+# The retained proofs below still exercise noodle; check-2 no longer builds it.
+make -C "$prove_root" build-noodle || { echo "PROVE FAIL: cannot build noodle"; exit 1; }
+
 echo "--- Mutant (noodle-core): host process runtime refused (fail-closed) ---"
 GO_BIN="${HOME}/.local/go/bin/go"
 [ -x "$GO_BIN" ] || GO_BIN="go"

@@ -351,14 +351,17 @@ async function runOneTicket(ticket, opts) {
   }
   console.log("LEAD BUDGET OK: $" + budget.summary.totalUsd + "/$" + budget.summary.budgetUsd + " (ticket cap $" + ticket.budgetUsd + ")");
 
-  // 2. Verify bin/noodle is built and read-only lead isolation holds
-  const noodleBin = ensureNoodleBinary();
-  const ver = spawnSync(noodleBin, ["--version"], { encoding: "utf8" });
-  console.log("NOODLE CORE: " + (ver.stdout || "").trim());
+  // 2. Verify read-only lead isolation holds; offline checks do not need noodle
+  const isLive = opts.mode === "demo" || opts.mode === "run";
+  const needsNoodle = isLive || (opts.review && !opts.reviewFile);
+  const noodleBin = needsNoodle ? ensureNoodleBinary() : null;
+  if (needsNoodle) {
+    const ver = spawnSync(noodleBin, ["--version"], { encoding: "utf8" });
+    console.log("NOODLE CORE: " + (ver.stdout || "").trim());
+  }
   verifyReadOnlyLead(repoRoot);
 
   // 3. Create isolated worker copy or real git worktree via bin/noodle
-  const isLive = opts.mode === "demo" || opts.mode === "run";
   let workDir = null;
   let wtName = null;
   let wtBaseSha = null;
@@ -660,11 +663,14 @@ async function runForkedTicket(ticket, opts, count) {
   }
   console.log("FORKS RESERVED: " + count + " x $" + ticket.budgetUsd + " for ticket " + ticket.id);
   const group = reserved.forks;
-  const noodleBin = ensureNoodleBinary();
+  const needsNoodle = isLive || (opts.review && !opts.reviewFile);
+  const noodleBin = needsNoodle ? ensureNoodleBinary() : null;
   const forks = [];
   try {
-    const ver = spawnSync(noodleBin, ["--version"], { encoding: "utf8" });
-    console.log("NOODLE CORE: " + (ver.stdout || "").trim());
+    if (needsNoodle) {
+      const ver = spawnSync(noodleBin, ["--version"], { encoding: "utf8" });
+      console.log("NOODLE CORE: " + (ver.stdout || "").trim());
+    }
     verifyReadOnlyLead(repoRoot);
 
     let leadBrief = "Split: 1 worker ticket (" + ticket.id + ") -> " + ticket.outcome;
