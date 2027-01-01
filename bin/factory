@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 import { brief } from "../layers/2-agents/project/brief.mjs";
 
-const commands = new Map([["brief", brief]]);
-const usage = "Usage: factory brief <SPEC.md> --repo <owner/name|url> --base <branch> --scope <stages>";
+const commands = new Map([["brief", brief], ["report", async (args) => (await import("../layers/6-proof/pr-report.mjs")).report(args)]]);
+const usage = [
+  "Usage: factory brief <SPEC.md> --repo <owner/name|url> --base <branch> --scope <stages>",
+  "       factory report <owner/name> <pr-number> [--sensitivity-json <file>] [--ledger <file>] [--ticket <id>]",
+].join("\n");
 const [command, ...args] = process.argv.slice(2);
 const run = commands.get(command);
 
@@ -11,7 +14,9 @@ if (!run) {
   process.exitCode = 2;
 } else {
   try {
-    process.stdout.write(run(args));
+    const result = await run(args);
+    if (typeof result === "number") process.exitCode = result;
+    else process.stdout.write(result);
   } catch (error) {
     if (!error.inputError) throw error;
     console.error(`factory: ${error.message}\n${usage}`);
