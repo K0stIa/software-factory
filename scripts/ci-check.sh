@@ -12,7 +12,8 @@ export PATH
 child=""
 
 run() {
-  "$@" &
+  # Own process group, so cleanup can stop the command and everything it started.
+  setsid "$@" &
   child=$!
   wait "$child"
   rc=$?
@@ -22,8 +23,10 @@ run() {
 
 cleanup() {
   rc=$?
-  trap - EXIT INT TERM HUP
+  trap - EXIT
+  trap '' INT TERM HUP
   if [ -n "$child" ]; then
+    kill -TERM -"$child" 2>/dev/null
     kill "$child" 2>/dev/null
     wait "$child" 2>/dev/null
   fi

@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run serialized make check on minis
-        run: sh scripts/ci-check.sh
+        run: exec sh scripts/ci-check.sh
 
   check-fallback:
     if: github.event_name == 'workflow_dispatch' && inputs.runner == 'ubuntu-latest'
