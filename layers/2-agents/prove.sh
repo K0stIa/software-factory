@@ -974,6 +974,9 @@ sh layers/2-agents/prove-npm-ci-retry.sh || fail=1
 echo "--- Check: verify command that ran zero tests fails the gate ---"
 node layers/2-agents/prove-zero-tests.mjs || fail=1
 
+echo "--- Check: ledger reservations are charged once, limits cannot be raised, fork claim is exclusive ---"
+node layers/2-agents/prove-ledger-hardening.mjs || fail=1
+
 echo "--- Check: retries stop before ticket and run budget caps, budget refusal reason ---"
 node layers/2-agents/prove-budget-stop.mjs || fail=1
 
