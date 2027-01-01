@@ -328,7 +328,7 @@ const mutants = [
   { name: "max-runs-unclamped", from: "  return Math.min(HARD_MAX_RUNS, Math.max(0, Math.floor(env.value)));", to: "  return Math.max(0, Math.floor(env.value));", check: "caps" },
   { name: "zero-cap-opens", from: "    return Math.min(HARD_MAX_BUDGET_USD, Math.max(0, Number(override)));", to: "    return Number(override) > 0 ? Math.min(HARD_MAX_BUDGET_USD, Number(override)) : HARD_MAX_BUDGET_USD;", check: "caps" },
   { name: "whitespace-env-opens", from: '  if (raw == null || String(raw) === "") return { set: false };', to: '  if (raw == null || String(raw).trim() === "") return { set: false };', check: "caps" },
-  { name: "settlement-counts-as-run", from: "  const committedRuns = rows.filter((r) => !isSettlement(r)).length;", to: "  const committedRuns = rows.length;", check: "runCount" },
+  { name: "settlement-counts-as-run", from: "  const committedRuns = rows.filter((r) => !isSettlement(r) && r.status !== \"cost_recorded\").length;", to: "  const committedRuns = rows.length;", check: "runCount" },
   { name: "double-claim", from: '    if (rec.claimed === true) return { ok: false, reason: "fork reservation already claimed" };', to: "", check: "claim" },
   { name: "rename-not-json", from: "  fs.renameSync(tmp, reservationFile(filePath, id));\n}\n\nfunction reservedAt", to: "  fs.renameSync(tmp, reservationFile(filePath, id).replace(/\\.json$/, \".claimed\"));\n}\n\nfunction reservedAt", check: "claim" },
   { name: "claimed-release-drops-charge", from: "  if (rec && rec.claimed === true && rowsForReservation(readLedger(full), id).length === 0) {", to: "  if (false) {", check: "claimedRelease" },

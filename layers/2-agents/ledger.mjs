@@ -260,6 +260,22 @@ export function readReservations(filePath = DEFAULT_LEDGER, recordedIds = null) 
   return active;
 }
 
+// An unknown cost stays unknown until a later cost_recorded row for the same ticket.
+// run-start markers do not clear it: a new run does not reveal what was spent.
+export function unknownCostTickets(rows) {
+  const open = new Set();
+  for (const r of rows) {
+    if (!r) continue;
+    if (r.status === "cost_unknown") open.add(r.ticket ?? null);
+    else if (r.status === "cost_recorded" && typeof r.estUsd === "number" && Number.isFinite(r.estUsd) && r.estUsd >= 0) open.delete(r.ticket ?? null);
+  }
+  return [...open];
+}
+
+function unknownCostReason(tickets) {
+  return "cost unknown for ticket " + tickets.join(", ") + "; record the actual cost with ledger.mjs --settle-cost";
+}
+
 export function summarizeLedger(filePath = DEFAULT_LEDGER, budgetUsdOverride = null) {
   const reservationFiles = readReservations(filePath);
   const rows = readLedger(filePath).filter((r) => r.kind !== "run-start");
@@ -278,8 +294,8 @@ export function summarizeLedger(filePath = DEFAULT_LEDGER, budgetUsdOverride = n
   const budgetUsd = effectiveBudgetUsd(budgetUsdOverride);
   const maxRuns = effectiveMaxRuns();
   const totalMicro = committedMicro + reservedMicro;
-  const committedRuns = rows.filter((r) => !isSettlement(r)).length;
-  return {
+  const committedRuns = rows.filter((r) => !isSettlement(r) && r.status !== "cost_recorded").length;
+  const summary = {
     runs: committedRuns + reservations.length,
     committedRuns,
     activeReservations: reservations.length,
@@ -290,10 +306,16 @@ export function summarizeLedger(filePath = DEFAULT_LEDGER, budgetUsdOverride = n
     budgetUsd,
     maxRuns,
   };
+  const unknown = unknownCostTickets(rows);
+  if (unknown.length > 0) {
+    return { ...summary, status: "cost_unknown", unknownCostTickets: unknown, knownUsd: summary.committedUsd, committedUsd: null, totalUsd: null };
+  }
+  return summary;
 }
 
 export function checkBudget(filePath = DEFAULT_LEDGER, budgetUsdOverride = null, estUsd = 0) {
   const s = summarizeLedger(filePath, budgetUsdOverride);
+  if (s.status === "cost_unknown") return { ok: false, reason: unknownCostReason(s.unknownCostTickets), summary: s };
   const spentMicro = toMicro(s.committedUsd) + toMicro(s.reservedUsd);
   const capMicro = toMicro(s.budgetUsd);
   const estMicro = toMicro(estUsd);
@@ -409,6 +431,8 @@ export function claimForkReservation(filePath, id, budgetUsd = null) {
       return { ok: false, reason: "fork reservation is missing or expired" };
     }
     if (rec.claimed === true) return { ok: false, reason: "fork reservation already claimed" };
+    const unknown = unknownCostTickets(readLedger(full));
+    if (unknown.length > 0) return { ok: false, reason: unknownCostReason(unknown) };
     writeReservationFile(full, id, { ...rec, claimed: true });
     return { ok: true, id, estUsd: rec.estUsd, summary: summarizeLedger(filePath, budgetUsd) };
   });
@@ -458,6 +482,7 @@ export function recordRun(entry, filePath = DEFAULT_LEDGER, reservationId = null
     ...(entry.estimated ? { estimated: true } : {}),
     ...(entry.fork ? { fork: entry.fork } : {}),
     ...(entry.forkRun ? { forkRun: entry.forkRun } : {}),
+    ...(entry.status === "cost_unknown" ? { status: "cost_unknown", tokens: null, estUsd: null } : {}),
   };
   return withLedgerLock(full, () => {
     // The reservation being recorded is settled at its actual cost, even if it expired.
@@ -492,6 +517,25 @@ export function recordRun(entry, filePath = DEFAULT_LEDGER, reservationId = null
   });
 }
 
+// Close every open unknown cost of one ticket by appending its actual cost.
+export function settleCost(filePath, ticket, actualUsd) {
+  if (!ticket) return { ok: false, reason: "--settle-cost requires --ticket" };
+  if (typeof actualUsd !== "number" || !Number.isFinite(actualUsd) || actualUsd < 0) {
+    return { ok: false, reason: "--settle-cost requires --actual-usd with a finite number >= 0" };
+  }
+  return withLedgerLock(filePath, () => {
+    const full = path.resolve(filePath);
+    if (!unknownCostTickets(readLedger(full)).includes(ticket)) {
+      return { ok: false, reason: "no open unknown cost for ticket " + ticket };
+    }
+    const usd = Math.round(actualUsd * MICRO) / MICRO;
+    const row = { ts: new Date().toISOString(), cli: "project", model: "project", role: "project-cost", ticket, tokens: 0, estUsd: usd, actualUsd: usd, exitCode: 0, status: "cost_recorded" };
+    appendRow(full, row);
+    return { ok: true, row };
+  });
+}
+
+// CLI mode: node ledger.mjs --settle-cost --ticket id --actual-usd num [--ledger path]
 // CLI mode: node ledger.mjs [--ledger path] [--budget-usd num] [--est-usd num] [--check|check] [--reserve]
 if (import.meta.url === "file://" + process.argv[1]) {
   const args = process.argv.slice(2);
@@ -511,6 +555,8 @@ if (import.meta.url === "file://" + process.argv[1]) {
   let exitCode = 0;
   let tokens = 0;
   let estimated = false;
+  let doSettleCost = false;
+  let actualUsd = null;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--ledger") ledgerPath = args[++i];
     else if (args[i] === "--budget-usd") budgetOverride = Number(args[++i]);
@@ -528,6 +574,16 @@ if (import.meta.url === "file://" + process.argv[1]) {
     else if (args[i] === "--exit-code") exitCode = Number(args[++i]) || 0;
     else if (args[i] === "--tokens") tokens = Number(args[++i]) || 0;
     else if (args[i] === "--estimated") estimated = true;
+    else if (args[i] === "--settle-cost") doSettleCost = true;
+    else if (args[i] === "--actual-usd") {
+      const raw = args[++i];
+      actualUsd = raw != null && /^([0-9]+([.][0-9]+)?|[.][0-9]+)$/.test(raw) ? Number(raw) : null;
+    }
+  }
+  if (doSettleCost) {
+    const res = settleCost(ledgerPath, ticket, actualUsd);
+    console.log(JSON.stringify(res));
+    process.exit(res.ok ? 0 : 2);
   }
   if (doRecord) {
     const row = recordRun({ cli, model, role, ticket, tokens, estUsd, estimated, exitCode }, ledgerPath, reservationId);
@@ -590,6 +646,9 @@ export function spendForTicket(filePath, ticketId) {
 // in-flight call is the most either cap can be exceeded by.
 export function budgetBeforeDispatch(filePath, { runBudgetUsd = null, ticketId, ticketBudgetUsd, requestedUsd, ignoreReservations = false, shareCount = 1 }) {
   const run = summarizeLedger(filePath, runBudgetUsd);
+  if (run.status === "cost_unknown") {
+    return { ok: false, which: "run", reason: "BUDGET STOP: " + unknownCostReason(run.unknownCostTickets), ticketSpent: null, run };
+  }
   const runSpent = ignoreReservations ? run.committedUsd : run.totalUsd;
   const runRemaining = run.budgetUsd - runSpent;
   const ticketSpent = spendForTicket(filePath, ticketId);
