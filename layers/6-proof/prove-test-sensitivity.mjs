@@ -347,6 +347,44 @@ function recordingFixture(name, sleep) {
 const good = fixture("good", BASE_SRC, GOOD_SRC, GOOD_TEST);
 const weak = fixture("weak", BASE_SRC, WEAK_SRC, WEAK_TEST);
 const partial = fixture("partial", PARTIAL_BASE_SRC, PARTIAL_SRC, GOOD_TEST);
+// Production globs: .factory/prod-globs on the merge base decides which changed files are production code.
+function globFixture(name, baseGlobs, headGlobs, changed) {
+  const dir = join(root, name);
+  mkdirSync(dir);
+  sh("git", ["init", "-q", "-b", "base"], dir);
+  const files = { "package.json": PKG, "src/clamp.js": BASE_SRC, "src/clamp.test.js": BASE_TEST, "layers/calc.mjs": BASE_SRC };
+  if (baseGlobs !== null) files[".factory/prod-globs"] = baseGlobs;
+  write(dir, files);
+  commit(dir, "base");
+  sh("git", ["checkout", "-q", "-b", "pr"], dir);
+  const head = { [changed]: GOOD_SRC };
+  if (headGlobs !== null) head[".factory/prod-globs"] = headGlobs;
+  write(dir, head);
+  commit(dir, "pr");
+  return dir;
+}
+
+const globCases = {
+  defaults: globFixture("globs-default", null, null, "layers/calc.mjs"),
+  defaultsSrc: globFixture("globs-default-src", null, null, "src/clamp.js"),
+  headIgnored: globFixture("globs-head-ignored", "src/**\nserver/**\n", "layers/**\n", "layers/calc.mjs"),
+  headNarrowed: globFixture("globs-head-narrowed", "layers/**\nbin/**\n", "docs/**\n", "layers/calc.mjs"),
+  layersProd: globFixture("globs-layers", "layers/**\nbin/**\n", null, "layers/calc.mjs"),
+};
+
+function globResults(script) {
+  const r = Object.fromEntries(Object.entries(globCases).map(([k, dir]) => [k, runGate(script, dir)]));
+  const noProd = (x) => x.json?.changedSources?.length === 0;
+  const prod = (x, f) => x.json?.changedSources?.includes(f) === true;
+  return {
+    defaultsWithoutFileAreSrcServer: noProd(r.defaults) && r.defaults.json?.prodGlobs?.join() === "src/**,server/**" && r.defaults.json?.prodGlobsSource === "default" && /no production files matching src\/\*\*, server\/\*\*/.test(r.defaults.out),
+    defaultGlobsStillSeeSrc: prod(r.defaultsSrc, "src/clamp.js"),
+    headGlobsIgnoredBaseWins: noProd(r.headIgnored) && r.headIgnored.json?.prodGlobs?.join() === "src/**,server/**",
+    headCannotNarrowBaseGlobs: prod(r.headNarrowed, "layers/calc.mjs") && r.headNarrowed.json?.prodGlobsSource === "merge-base:.factory/prod-globs",
+    layersGlobsMakeLayersProd: prod(r.layersProd, "layers/calc.mjs") && !/no production files/.test(r.layersProd.out),
+  };
+}
+
 const recording = recordingFixture("recording", false);
 const sleeping = recordingFixture("sleeping", true);
 let vitest, comments, stringChange, jsxSpace, testOnly, weakTestOnly, versionTestOnly;
@@ -450,6 +488,10 @@ try {
   const threshold = Number((readFileSync(gate, "utf8").match(/export const SCORE_THRESHOLD = (\d+);/) ?? [])[1]);
   expect("SCORE_THRESHOLD is at least 80", threshold >= 80, "threshold " + threshold);
 
+  console.log("== production globs ==");
+  const globs = globResults(gate);
+  for (const [k, ok] of Object.entries(globs)) expect(k, ok, JSON.stringify(Object.fromEntries(Object.entries(globCases).map(([n, d]) => [n, runGate(gate, d).out]))));
+
   console.log("== mutants of the gate ==");
   const source = readFileSync(gate, "utf8");
   const control = join(root, "control.mjs");
@@ -469,9 +511,25 @@ try {
     console.log((caught ? "  CAUGHT   " : "  SURVIVED ") + m.name);
     if (!caught) failures++;
   }
+  const GLOB_MUTANTS = [
+    { name: "globs-read-from-pr-head", from: 'git(dir, ["show", mergeBase + ":" + PROD_GLOBS_FILE], false)', to: 'git(dir, ["show", "HEAD:" + PROD_GLOBS_FILE], false)' },
+    { name: "prod-globs-file-ignored", from: 'if (shown.code !== 0) {', to: 'if (true) {' },
+  ];
+  for (const m of GLOB_MUTANTS) {
+    if (source.split(m.from).length !== 2) {
+      expect("mutant " + m.name + " applied exactly once", false, "pattern count " + (source.split(m.from).length - 1));
+      continue;
+    }
+    const path = join(root, m.name + ".mjs");
+    writeFileSync(path, source.replace(m.from, () => m.to));
+    const caught = Object.values(globResults(path)).some((ok) => !ok);
+    console.log((caught ? "  CAUGHT   " : "  SURVIVED ") + m.name);
+    if (!caught) failures++;
+  }
+
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
 
-console.log(failures === 0 ? "prove-test-sensitivity: ALL PASS" : "prove-test-sensitivity: FAIL (" + failures + ")");
+  console.log(failures === 0 ? "prove-test-sensitivity: ALL PASS" : "prove-test-sensitivity: FAIL (" + failures + ")");
 process.exit(failures === 0 ? 0 : 1);

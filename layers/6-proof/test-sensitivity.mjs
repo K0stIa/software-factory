@@ -18,13 +18,33 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, matchesGlob, resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 
 export const SCORE_THRESHOLD = 80;
-const SOURCE_DIRS = ["src", "server"];
+// Production paths come from .factory/prod-globs on the merge base, so a PR cannot change its own globs.
+// Without that file the defaults are src/** and server/**. SOURCE_DIRS stays empty so every changed file is
+// listed and isSource decides; PR #34 scans the same way and then filters with isSource.
+const SOURCE_DIRS = [];
+const DEFAULT_PROD_GLOBS = ["src/**", "server/**"];
+const PROD_GLOBS_FILE = ".factory/prod-globs";
+let prodGlobs = DEFAULT_PROD_GLOBS;
+let prodGlobsSource = "default";
+
+async function loadProdGlobs(dir, mergeBase) {
+  const shown = await git(dir, ["show", mergeBase + ":" + PROD_GLOBS_FILE], false);
+  if (shown.code !== 0) {
+    prodGlobs = DEFAULT_PROD_GLOBS;
+    prodGlobsSource = "default";
+    return;
+  }
+  const globs = shown.stdout.split(/\r?\n/).map((l) => l.replace(/#.*$/, "").trim()).filter(Boolean);
+  if (globs.length === 0) throw new SetupError(PROD_GLOBS_FILE + " on the merge base is empty");
+  prodGlobs = globs;
+  prodGlobsSource = "merge-base:" + PROD_GLOBS_FILE;
+}
 const TEST_FILE = /(^|\/)(testing|__tests__|__snapshots__)\/|\.(test|spec|stories)\.[cm]?[jt]sx?$|\.snap$/;
 const MUTABLE_FILE = /\.[cm]?[jt]sx?$/;
 const DECLARATION_FILE = /\.d\.[cm]?ts$/;
@@ -174,7 +194,7 @@ async function resolveCommit(dir, ref) {
 }
 
 function isSource(path) {
-  return SOURCE_DIRS.some((d) => path.startsWith(d + "/")) && !TEST_FILE.test(path);
+  return prodGlobs.some((g) => matchesGlob(path, g)) && !TEST_FILE.test(path);
 }
 
 async function changedSources(dir, baseSha, headSha) {
@@ -196,7 +216,7 @@ async function revertSources(dir, mergeBase, files) {
 
 async function restoreHead(dir) {
   await git(dir, ["reset", "--hard", "--quiet", "HEAD"]);
-  await git(dir, ["clean", "-fdq", "--", ...SOURCE_DIRS]);
+  await git(dir, ["clean", "-fdq"]);
 }
 
 function testCommands(dir) {
@@ -521,6 +541,7 @@ async function checkSensitivity(repo, head, base) {
   childTmp = tmp;
   const { dir, headSha, baseSha } = await prepareCheckout(repo, head, base, tmp);
   const mergeBase = (await git(dir, ["merge-base", baseSha, headSha])).out.trim();
+  await loadProdGlobs(dir, mergeBase);
   const files = await changedSources(dir, baseSha, headSha);
   const all = (await git(dir, ["diff", "--no-renames", "--name-only", "-z", baseSha + "..." + headSha])).stdout.split("\0").filter(Boolean);
   const tests = all.filter(isTest);
@@ -529,6 +550,8 @@ async function checkSensitivity(repo, head, base) {
     head: headSha,
     base: baseSha,
     mergeBase,
+    prodGlobs,
+    prodGlobsSource,
     changedSources: files,
     changeKind: "code",
     baseline: null,
@@ -547,7 +570,7 @@ async function checkSensitivity(repo, head, base) {
     result.changedTests = tests;
     result.revertSkipped = true;
   } else if (files.length === 0) {
-    result.reasons.push("PR changes no src/ or server/ production files");
+    result.reasons.push("PR changes no production files matching " + prodGlobs.join(", ") + " (" + prodGlobsSource + ")");
     return result;
   }
   await installDeps(dir);
@@ -639,7 +662,8 @@ function summary(r) {
   const lines = [
     "sensitivity: " + r.verdict,
     "  head " + r.head + " base " + r.base,
-    "  changed src/server files: " + r.changedSources.length,
+    "  prod globs: " + (r.prodGlobs ?? []).join(", ") + " (" + r.prodGlobsSource + ")",
+    "  changed production files: " + r.changedSources.length,
     "  changeKind: " + r.changeKind,
     "  revertFailed: " + (r.revertSkipped ? "skipped" : r.revertFailed),
     "  mutations: mode=" + (r.mode ?? "none") + " caught=" + r.caught + "/" + r.total + " score=" + r.score + "% threshold=" + r.threshold + "%",
