@@ -610,7 +610,7 @@ async function checkSensitivity(repo, head, base) {
     await revertSources(dir, mergeBase, files);
     result.revertFailed = (await runTests(dir, cmds)) === "fail";
     await restoreHead(dir);
-    if (!result.revertFailed) result.reasons.push("tests are insensitive to the change: they pass with src/ and server/ reverted to base");
+    if (!result.revertFailed) result.reasons.push("tests are insensitive to the change: they pass with the changed production files reverted to base");
   }
 
   let counts;
