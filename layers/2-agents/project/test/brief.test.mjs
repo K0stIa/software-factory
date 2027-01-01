@@ -1,9 +1,9 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const cli = fileURLToPath(new URL("../../../../bin/factory", import.meta.url));
@@ -34,9 +34,17 @@ function success(args, env) {
 }
 function policyOf(output) {
   const text = output.toString("utf8");
-  const i = text.indexOf("\n\n=== SPEC ===\n");
-  assert.notEqual(i, -1, "SPEC separator is missing");
+  const i = text.indexOf("\n\n=== LESSONS ===\n");
+  assert.notEqual(i, -1, "LESSONS separator is missing");
+  assert.notEqual(text.indexOf("\n\n=== SPEC ===\n"), -1, "SPEC separator is missing");
   return text.slice(0, i);
+}
+function lessonsOf(output) {
+  const text = output.toString("utf8");
+  const start = text.indexOf("\n\n=== LESSONS ===\n");
+  const end = text.indexOf("\n\n=== SPEC ===\n");
+  assert.ok(start !== -1 && end > start, "LESSONS section is missing or out of order");
+  return text.slice(start + "\n\n=== LESSONS ===\n".length, end);
 }
 function failure(args, pattern) {
   const r = run(args);
@@ -181,4 +189,41 @@ test("brief output is deterministic", () => {
   assert.equal(third.status, 0);
   assert.deepEqual(first, second);
   assert.deepEqual(first, third.stdout);
+});
+
+
+const factoryRoot = fileURLToPath(new URL("../../../..", import.meta.url));
+
+test("brief contains the factory lessons before the SPEC", () => {
+  const lessons = lessonsOf(success(argsFor()));
+  const file = readFileSync(join(factoryRoot, "docs/LESSONS.md"), "utf8");
+  assert.equal(lessons, file.trimEnd());
+  assert.match(lessons, /^1\. ARCH before the PR$/m);
+});
+
+function factoryCopy(mutate) {
+  const copy = mkdtempSync(join(tmpdir(), "factory-brief-lessons-"));
+  for (const path of ["bin/factory", "layers/2-agents/project/brief.mjs", "layers/2-agents/project/policy.md", "docs/LESSONS.md"]) {
+    mkdirSync(dirname(join(copy, path)), { recursive: true });
+    cpSync(join(factoryRoot, path), join(copy, path));
+  }
+  mutate(join(copy, "docs/LESSONS.md"));
+  const specPath = join(copy, "SPEC.md");
+  writeFileSync(specPath, "# spec\n");
+  const r = spawnSync(join(copy, "bin/factory"), ["brief", specPath, "--repo", "owner/project", "--base", "sf/stage-x", "--scope", "B"], { encoding: "utf8" });
+  rmSync(copy, { recursive: true, force: true });
+  return r;
+}
+
+test("brief fails closed when docs/LESSONS.md is missing or empty", () => {
+  const missing = factoryCopy((path) => rmSync(path));
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.equal(missing.stdout, "");
+  assert.match(missing.stderr, /cannot read docs\/LESSONS\.md/);
+  for (const content of ["", " \n\t"]) {
+    const empty = factoryCopy((path) => writeFileSync(path, content));
+    assert.equal(empty.status, 2, empty.stderr);
+    assert.equal(empty.stdout, "");
+    assert.match(empty.stderr, /docs\/LESSONS\.md is empty/);
+  }
 });
