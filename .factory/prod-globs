@@ -1,0 +1,3 @@
+# Production paths for the test-sensitivity gate, read from the merge base.
+layers/**
+bin/**

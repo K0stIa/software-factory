@@ -2,7 +2,7 @@
 // factory report: gate status of one PR on its current head.
 // Usage: factory report <owner/name> <pr-number> [--sensitivity-json <file>] [--ledger <file>] [--ticket <id>]
 // Prints JSON and a text summary. The line "готово до мержу: PR #N head <sha>" appears only when
-// checks, ARCH and sensitivity are PASS on the same head (and verifier, if a verifier verdict exists).
+// checks, ARCH, verifier (VERDICT <sha> PASS) and sensitivity are PASS on the same head.
 // Exit 0 ready, 1 not ready, 2 bad arguments or gh failure.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -41,10 +41,21 @@ function verdictFromComments(entries, label, head) {
   return { status: "MISSING", sha: null };
 }
 
+// A SKIPPED check counts as passed only when it is listed here and its pair succeeded on the same head.
+const SKIPPED_OK_IF_PAIR_PASSED = new Map([["check-fallback", "check-minis"]]);
+
 function checksStatus(rollup) {
   if (!rollup || rollup.length === 0) return { status: "NONE", checks: [] };
   const checks = rollup.map((c) => ({ name: c.name ?? c.context, result: c.conclusion ?? c.state ?? "PENDING" }));
-  const bad = checks.filter((c) => c.result !== "SUCCESS");
+  const bad = checks.filter((c) => {
+    if (c.result === "SUCCESS") return false;
+    const pair = c.result === "SKIPPED" ? SKIPPED_OK_IF_PAIR_PASSED.get(c.name) : undefined;
+    if (pair !== undefined && checks.some((o) => o.name === pair && o.result === "SUCCESS")) {
+      c.allowedSkip = pair + " SUCCESS";
+      return false;
+    }
+    return true;
+  });
   return { status: bad.length === 0 ? "PASS" : "FAIL", checks };
 }
 
@@ -87,6 +98,7 @@ function sensitivity(opts, pr) {
     notes.push("test-sensitivity.mjs exit " + exitCode + " does not match verdict " + String(data.verdict));
     status = "INCONCLUSIVE";
   }
+  if (Array.isArray(data.reasons) && data.reasons.length > 0 && status !== "PASS") notes.push("reason: " + data.reasons.map(String).join("; "));
   if (status === "INCONCLUSIVE" || status === "NO_CODE_CHANGE") notes.push("needs a human");
   return { status, ...origin, mode: data.mode, score: data.score, revertFailed: data.revertFailed, ...(notes.length ? { note: notes.join("; ") } : {}) };
 }
@@ -154,7 +166,7 @@ export async function report(args) {
     head,
     checks: checksStatus(view.statusCheckRollup),
     arch: verdictFromComments(entries, "ARCH", head),
-    verifier: verdictFromComments(entries, "VERIFIER", head),
+    verifier: verdictFromComments(entries, "VERDICT", head),
     sensitivity: sensitivity(values, pr),
     spend: spend(values),
   };
@@ -163,7 +175,7 @@ export async function report(args) {
   if (view.isDraft) missing.push("PR is a draft");
   if (result.checks.status !== "PASS") missing.push("checks: " + result.checks.status);
   if (result.arch.status !== "PASS") missing.push("ARCH " + head.slice(0, 7) + ": " + result.arch.status + (result.arch.note ? " (" + result.arch.note + ")" : ""));
-  if (result.verifier.status === "FAIL" || result.verifier.status === "STALE") missing.push("verifier " + head.slice(0, 7) + ": " + result.verifier.status + (result.verifier.note ? " (" + result.verifier.note + ")" : ""));
+  if (result.verifier.status !== "PASS") missing.push("verifier " + head.slice(0, 7) + ": " + result.verifier.status + (result.verifier.note ? " (" + result.verifier.note + ")" : ""));
   if (result.sensitivity.status !== "PASS") missing.push("sensitivity: " + result.sensitivity.status + (result.sensitivity.note ? " (" + result.sensitivity.note + ")" : ""));
   if (result.spend.value === "unknown") missing.push("spend: unknown (" + result.spend.note + ")");
   if (result.sensitivity.measured === false) missing.push("sensitivity: from file, not measured");
@@ -172,9 +184,9 @@ export async function report(args) {
   console.log(JSON.stringify(result, null, 2));
   const lines = [
     "report: " + repo + " PR #" + number + " head " + head + " (" + view.state + ")",
-    "  checks: " + result.checks.status + (result.checks.checks.length ? " [" + result.checks.checks.map((c) => c.name + "=" + c.result).join(", ") + "]" : ""),
+    "  checks: " + result.checks.status + (result.checks.checks.length ? " [" + result.checks.checks.map((c) => c.name + "=" + c.result + (c.allowedSkip ? " (allowed: " + c.allowedSkip + ")" : "")).join(", ") + "]" : ""),
     "  ARCH: " + result.arch.status + (result.arch.sha ? " on " + result.arch.sha : "") + (result.arch.note ? " (" + result.arch.note + ")" : ""),
-    "  verifier: " + (result.verifier.status === "MISSING" ? "n/a (no verifier verdict)" : result.verifier.status + (result.verifier.note ? " (" + result.verifier.note + ")" : "")),
+    "  verifier: " + result.verifier.status + (result.verifier.sha ? " on " + result.verifier.sha : "") + (result.verifier.note ? " (" + result.verifier.note + ")" : ""),
     "  sensitivity: " + result.sensitivity.status + (result.sensitivity.score !== undefined ? " score=" + result.sensitivity.score + "% mode=" + result.sensitivity.mode : "") + (result.sensitivity.note ? " (" + result.sensitivity.note + ")" : ""),
     "  spend: " + (result.spend.value === "n/a" || result.spend.value === "unknown" ? result.spend.value + " (" + result.spend.note + ")" : "$" + result.spend.value + " ticket " + result.spend.ticket),
   ];
