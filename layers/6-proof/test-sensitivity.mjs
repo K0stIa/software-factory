@@ -6,6 +6,9 @@
 // Test-only PR (no production file, at least one test, any other files): Stryker on the production files imported by the changed tests; never PASS, a human decides.
 // PR with no production file and no test: PASS, nothing to measure.
 // PR whose production files have no JS/TS: the test:sensitivity-visual script of the repo must fail with the change reverted; no script is FAIL.
+//   Any failure of that script after the revert counts as caught, a build error too: the gate cannot tell them apart.
+//   Tests changed in the same PR are then measured as in a test-only PR. Styles that differ only in comments or spaces are NO_CODE_CHANGE.
+// Changed tests that cannot be measured (only stories, or no import of a production file): INCONCLUSIVE, a human decides.
 // Comment-only PR: NO_CODE_CHANGE, no mutation testing.
 // Usage: node layers/6-proof/test-sensitivity.mjs <repo-path-or-url> <pr-head> <base>
 // Exit codes:
@@ -30,6 +33,7 @@ const SOURCE_DIRS = ["src", "server"];
 const VISUAL_SCRIPT = "test:sensitivity-visual";
 const TEST_FILE = /(^|\/)(testing|__tests__|__snapshots__)\/|\.(test|spec|stories)\.[cm]?[jt]sx?$|\.snap$/;
 const MUTABLE_FILE = /\.[cm]?[jt]sx?$/;
+const STORY_FILE = /\.stories\.[cm]?[jt]sx?$/;
 const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 const STRYKER = ["@stryker-mutator/core@10", "@stryker-mutator/vitest-runner@10"];
 const TIMEOUT_MS = 20 * 60 * 1000;
@@ -230,6 +234,17 @@ async function visualRevert(dir, mergeBase, styles, result) {
   result.score = 100;
   result.verdict = "PASS";
   return result;
+}
+
+// True when every changed file is a stylesheet that differs from the merge base only in comments or spaces.
+async function sameStyles(dir, mergeBase, files) {
+  const bare = (css) => (/["'][^"'\n]*\/\*/.test(css) ? null : css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, ""));
+  for (const f of files) {
+    if (!/\.css$/.test(f) || !(await existsAt(dir, mergeBase, f)) || !existsSync(join(dir, f))) return false;
+    const before = bare((await git(dir, ["show", mergeBase + ":" + f])).stdout);
+    if (before === null || before !== bare(readFileSync(join(dir, f), "utf8"))) return false;
+  }
+  return files.length > 0;
 }
 
 function testCommands(dir) {
@@ -654,7 +669,8 @@ async function checkSensitivity(repo, head, base) {
   await installDeps(dir);
 
   let parse = null;
-  if (testOnly || files.some((f) => MUTABLE_FILE.test(f))) parse = await loadParser(dir);
+  const styleOnly = !testOnly && !files.some(isMutable);
+  if (testOnly || (styleOnly && tests.length > 0) || files.some((f) => MUTABLE_FILE.test(f))) parse = await loadParser(dir);
   if (!testOnly && parse) {
     let commentOnly = true;
     for (const f of all) {
@@ -676,7 +692,25 @@ async function checkSensitivity(repo, head, base) {
     result.parserUnavailable = true;
   }
 
-  if (!testOnly && !files.some(isMutable)) return await visualRevert(dir, mergeBase, files, result);
+  if (styleOnly) {
+    if (await sameStyles(dir, mergeBase, files)) {
+      result.changeKind = "comment-only";
+      result.revertSkipped = true;
+      result.verdict = "NO_CODE_CHANGE";
+      if (tests.length) result.changedTests = tests;
+      result.reasons.push("styles are unchanged apart from comments or spaces; the visual check was not run");
+      return result;
+    }
+    await visualRevert(dir, mergeBase, files, result);
+    if (result.verdict !== "PASS" || tests.length === 0) return result;
+    result.verdict = "FAIL";
+    result.changedTests = tests;
+    result.caught = 0;
+    result.total = 0;
+    result.score = 0;
+  }
+  // From here a style change with changed tests is measured as a test-only change.
+  const testsOnly = testOnly || styleOnly;
 
   const cmds = testCommands(dir);
   result.tests = cmds;
@@ -686,7 +720,7 @@ async function checkSensitivity(repo, head, base) {
     return result;
   }
 
-  if (!testOnly) {
+  if (!testsOnly) {
     await revertSources(dir, mergeBase, files);
     result.revertFailed = (await runTests(dir, cmds)) === "fail";
     await restoreHead(dir);
@@ -694,10 +728,14 @@ async function checkSensitivity(repo, head, base) {
   }
 
   let counts;
-  const mutable = testOnly ? importedProduction(dir, tests, parse) : files.filter(isMutable);
+  const unitTests = tests.filter((f) => !STORY_FILE.test(f));
+  const mutable = testsOnly ? importedProduction(dir, unitTests, parse) : files.filter(isMutable);
   result.mutatedFiles = mutable;
   if (mutable.length === 0) {
-    result.reasons.push("changed tests import no JS/TS production files from src/ or server/, so no mutants can be produced");
+    result.verdict = "INCONCLUSIVE";
+    result.reasons.push(unitTests.length === 0
+      ? "only stories changed, and the unit tests do not run stories, so nothing can be measured; a human decides"
+      : "changed tests import no JS/TS production files from src/ or server/, so no mutants can be produced; a human decides");
     return result;
   }
   if (usesVitest(dir)) {
@@ -711,15 +749,15 @@ async function checkSensitivity(repo, head, base) {
   }
   if (!counts) {
     result.mode = "fallback";
-    counts = await runFallback(dir, mergeBase, headSha, mutable, cmds, testOnly);
+    counts = await runFallback(dir, mergeBase, headSha, mutable, cmds, testsOnly);
   }
   result.caught = counts.caught;
   result.total = counts.total;
   result.score = counts.total === 0 ? 0 : Math.round((counts.caught / counts.total) * 1000) / 10;
-  if (counts.total === 0) result.reasons.push(testOnly ? "no mutants were produced for the imported production files" : "no mutants were produced for the changed lines");
+  if (counts.total === 0) result.reasons.push(testsOnly ? "no mutants were produced for the imported production files" : "no mutants were produced for the changed lines");
   else if (result.score < SCORE_THRESHOLD) result.reasons.push("mutation score " + result.score + "% is below " + SCORE_THRESHOLD + "%");
 
-  const revertOk = testOnly || result.revertFailed;
+  const revertOk = testsOnly || result.revertFailed;
   if (revertOk && counts.total > 0 && result.score >= SCORE_THRESHOLD) {
     if (result.mode === "stryker") result.verdict = "PASS";
     else {
@@ -727,7 +765,7 @@ async function checkSensitivity(repo, head, base) {
       result.reasons.push("fallback mutations cannot give PASS; a human must review this result");
     }
   }
-  if (testOnly) {
+  if (testsOnly) {
     if (result.verdict === "PASS") result.verdict = "INCONCLUSIVE";
     if (result.verdict === "INCONCLUSIVE") {
       result.reasons.push("test-only: the target's connection to the ticket isn't checked, a human decides");
