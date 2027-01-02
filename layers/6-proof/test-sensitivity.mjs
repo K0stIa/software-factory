@@ -10,6 +10,7 @@
 // Comment-only PR (JS/TS with the same syntax tree, styles that differ only in comments or blank lines) with no changed test: NO_CODE_CHANGE.
 // A comment-only or style PR that also changes tests: the tests are measured as in a test-only PR, on the files they import at the head or at the merge base.
 // Changed tests that cannot be measured (only stories, or no import of a production file at either commit): INCONCLUSIVE, a human decides.
+//   When some changed tests are measured and others are not, unmeasuredTests in the JSON names the others.
 // Usage: node layers/6-proof/test-sensitivity.mjs <repo-path-or-url> <pr-head> <base>
 // Exit codes:
 //   0   PASS
@@ -238,11 +239,21 @@ async function visualRevert(dir, mergeBase, styles, result) {
 
 // True when a stylesheet differs from the merge base only in comments, blank lines or spaces at a line end.
 // Other spaces can carry meaning (".a .b" against ".a.b", the text of a string), so they count as a change.
+// A comment inside a line stays as a mark, because "0/* x */5px" and "05px" are different values.
+function bareStyle(css) {
+  if (/["'][^"'\n]*\/\*/.test(css) || /url\([^)"']*\/\*/.test(css) || /\\\r?\n/.test(css)) return null;
+  return css
+    .replace(/\/\*[\s\S]*?\*\//g, "/**/")
+    .split("\n")
+    .map((line) => line.replace(/(\s|\/\*\*\/)+$/, ""))
+    .filter((line) => line.replace(/\/\*\*\//g, "").trim() !== "")
+    .join("\n");
+}
+
 async function sameStyle(dir, mergeBase, file) {
-  const bare = (css) => (/["'][^"'\n]*\/\*/.test(css) ? null : css.replace(/\/\*[\s\S]*?\*\//g, "").split("\n").map((line) => line.trimEnd()).filter(Boolean).join("\n"));
   if (!(await existsAt(dir, mergeBase, file)) || !existsSync(join(dir, file))) return false;
-  const before = bare((await git(dir, ["show", mergeBase + ":" + file])).stdout);
-  return before !== null && before === bare(readFileSync(join(dir, file), "utf8"));
+  const before = bareStyle((await git(dir, ["show", mergeBase + ":" + file])).stdout);
+  return before !== null && before === bareStyle(readFileSync(join(dir, file), "utf8"));
 }
 
 function testCommands(dir) {
@@ -695,6 +706,8 @@ async function checkSensitivity(repo, head, base) {
   if (unchanged) {
     result.changeKind = "test-only";
     result.revertSkipped = true;
+    // The comments of the merge base come back, so that a comment of the PR cannot switch a mutant off.
+    await revertSources(dir, mergeBase, result.changedSources);
     result.reasons.push("production code is unchanged apart from comments or formatting, so only the changed tests are measured");
   } else if (styleOnly) {
     await visualRevert(dir, mergeBase, files, result);
@@ -706,7 +719,11 @@ async function checkSensitivity(repo, head, base) {
   if (testsOnly) result.changedTests = tests;
 
   const unitTests = tests.filter((f) => !STORY_FILE.test(f));
-  const mutable = testsOnly ? await importedProduction(dir, mergeBase, unitTests, parse) : files.filter(isMutable);
+  const imported = new Map();
+  for (const t of testsOnly ? unitTests : []) imported.set(t, await importedProduction(dir, mergeBase, [t], parse));
+  const mutable = testsOnly ? [...new Set([...imported.values()].flat())].sort() : files.filter(isMutable);
+  const unmeasured = testsOnly ? tests.filter((t) => !imported.get(t)?.length) : [];
+  if (unmeasured.length > 0) result.unmeasuredTests = unmeasured;
   if (mutable.length === 0) {
     result.verdict = "INCONCLUSIVE";
     result.reasons.push(unitTests.length === 0
@@ -714,7 +731,9 @@ async function checkSensitivity(repo, head, base) {
       : "the changed tests import no JS/TS production files from src/ or server/, at the head or at the merge base, so no mutants can be produced; a human decides");
     return result;
   }
+  if (unmeasured.length > 0) result.reasons.push("not measured, because they are stories or import no production file: " + unmeasured.join(", "));
   result.mutatedFiles = mutable;
+  result.mode = null;
   result.caught = 0;
   result.total = 0;
   result.score = 0;
