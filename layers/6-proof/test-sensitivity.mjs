@@ -676,6 +676,8 @@ async function checkSensitivity(repo, head, base) {
     result.parserUnavailable = true;
   }
 
+  if (!testOnly && !files.some(isMutable)) return await visualRevert(dir, mergeBase, files, result);
+
   const cmds = testCommands(dir);
   result.tests = cmds;
   result.baseline = await runTests(dir, cmds);
@@ -683,8 +685,6 @@ async function checkSensitivity(repo, head, base) {
     result.reasons.push("tests fail on the PR head itself; sensitivity cannot be judged");
     return result;
   }
-
-  if (!testOnly && !files.some(isMutable)) return await visualRevert(dir, mergeBase, files, result);
 
   if (!testOnly) {
     await revertSources(dir, mergeBase, files);

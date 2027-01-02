@@ -492,13 +492,13 @@ try {
   expect("PR with no production file and no test passes with nothing to measure", nm.ok, nm.r.out + "exit " + nm.r.code);
 
   const withVisual = (check) => ({
-    "package.json": JSON.stringify({ name: "fixture", private: true, type: "module", scripts: { test: "vitest run", "test:sensitivity-visual": check }, devDependencies: { vitest: "latest" } }, null, 2) + "\n",
+    "package.json": JSON.stringify({ name: "fixture", private: true, type: "module", scripts: { "test:sensitivity-visual": check }, devDependencies: { vitest: "latest" } }, null, 2) + "\n",
     "src/look.css": "a { color: blue; }\n",
   });
   const red = { "src/look.css": "a { color: red; }\n" };
   visualGood = derive(vitest, "visual-good", withVisual("grep -q red src/look.css"), red);
   const vg = checkVisual(gate);
-  expect("PR with only a .css change passes when the visual script fails on the revert", vg.ok, vg.r.out + "exit " + vg.r.code);
+  expect("PR with only a .css change passes when the visual script fails on the revert, in a repo with no other test script", vg.ok, vg.r.out + "exit " + vg.r.code);
   visualBlind = derive(vitest, "visual-blind", withVisual("true"), red);
   const vb = checkVisualBlind(gate);
   expect("PR with only a .css change fails when the visual script ignores the revert", vb.ok, vb.r.out + "exit " + vb.r.code);
