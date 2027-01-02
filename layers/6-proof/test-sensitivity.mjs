@@ -241,7 +241,7 @@ async function visualRevert(dir, mergeBase, styles, result) {
 // Other spaces can carry meaning (".a .b" against ".a.b", the text of a string), so they count as a change.
 // A comment inside a line stays as a mark, because "0/* x */5px" and "05px" are different values.
 function bareStyle(css) {
-  if (/["'][^"'\n]*\/\*/.test(css) || /url\([^)"']*\/\*/.test(css) || /\\\r?\n/.test(css)) return null;
+  if (/["'][^"'\n]*\/\*/.test(css) || /url\([^)"']*\/\*/i.test(css) || css.includes("\\")) return null;
   return css
     .replace(/\/\*[\s\S]*?\*\//g, "/**/")
     .split("\n")
@@ -707,7 +707,7 @@ async function checkSensitivity(repo, head, base) {
     result.changeKind = "test-only";
     result.revertSkipped = true;
     // The comments of the merge base come back, so that a comment of the PR cannot switch a mutant off.
-    await revertSources(dir, mergeBase, result.changedSources);
+    await revertSources(dir, mergeBase, result.changedSources.filter(isMutable));
     result.reasons.push("production code is unchanged apart from comments or formatting, so only the changed tests are measured");
   } else if (styleOnly) {
     await visualRevert(dir, mergeBase, files, result);

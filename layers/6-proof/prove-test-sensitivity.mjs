@@ -381,7 +381,7 @@ const MUTANTS = [
   },
   {
     name: "comments-of-the-pr-stay-while-tests-are-measured",
-    apply: (s) => s.replace("    await revertSources(dir, mergeBase, result.changedSources);\n    result.reasons.push(\"production code is unchanged", "    result.reasons.push(\"production code is unchanged"),
+    apply: (s) => s.replace("    await revertSources(dir, mergeBase, result.changedSources.filter(isMutable));\n    result.reasons.push(\"production code is unchanged", "    result.reasons.push(\"production code is unchanged"),
     caughtBy: (script) => !checkCommentDisables(script).ok,
   },
   {
