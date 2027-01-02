@@ -152,6 +152,24 @@ const checkVisualMissing = (script) => {
   return { ok: r.code === 1 && r.json?.verdict === "FAIL" && r.json?.changeKind === "no-js" && r.out.includes("no test:sensitivity-visual script"), r };
 };
 
+const verdictCheck = (fixture, ok) => (script) => {
+  const r = runGate(script, fixture());
+  return { ok: ok(r), r };
+};
+const checkStyleWeakTests = verdictCheck(() => styleWeakTests, (r) => r.code === 1 && r.json?.verdict === "FAIL" && r.json?.changeKind === "no-js" && r.json?.mode === "stryker" && r.json?.score < 80);
+const checkStyleGoodTests = verdictCheck(() => styleGoodTests, (r) => r.code === 3 && r.json?.verdict === "INCONCLUSIVE" && r.json?.changeKind === "no-js" && r.json?.mode === "stryker" && r.json?.score >= 80);
+const checkStoriesOnly = verdictCheck(() => storiesOnly, (r) => r.code === 3 && r.json?.verdict === "INCONCLUSIVE" && r.out.includes("do not run the changed stories"));
+const checkNoImport = verdictCheck(() => noImport, (r) => r.code === 3 && r.json?.verdict === "INCONCLUSIVE" && r.out.includes("import no JS/TS production files"));
+const checkStyleSpace = verdictCheck(() => styleSpace, (r) => r.code === 1 && r.json?.changeKind === "no-js" && r.out.includes("fails on the PR head itself"));
+const checkCommentWithTests = verdictCheck(() => commentWithTests, (r) => r.code === 1 && r.json?.changeKind === "test-only" && r.json?.mode === "stryker" && r.json?.score < 80);
+const checkGuttedTest = verdictCheck(() => guttedTest, (r) => r.code === 1 && r.json?.changeKind === "test-only" && r.json?.mode === "stryker" && r.json?.score < 80);
+const checkNotesWithTests = verdictCheck(() => notesWithTests, (r) => r.code === 1 && r.out.includes("has no test:sensitivity-visual script"));
+const checkStyleWithStory = verdictCheck(() => styleWithStory, (r) => r.code === 3 && r.json?.mode === "visual-revert" && r.json?.caught === 1 && r.json?.total === 1 && r.out.includes("do not run the changed stories"));
+const checkCommentDisables = verdictCheck(() => commentDisables, (r) => r.code === 1 && r.json?.changeKind === "test-only" && r.json?.mode === "stryker" && r.json?.total === 4 && r.json?.score < 80);
+const checkStoryBesideTest = verdictCheck(() => storyBesideTest, (r) => r.code === 3 && r.json?.mode === "stryker" && r.json?.unmeasuredTests?.join() === "src/unused.stories.js" && r.out.includes("not measured"));
+const checkStyleMidComment = verdictCheck(() => styleMidComment, (r) => r.code === 1 && r.json?.changeKind === "no-js" && r.out.includes("fails on the PR head itself"));
+const checkStyleComment = verdictCheck(() => styleComment, (r) => r.code === 4 && r.json?.verdict === "NO_CODE_CHANGE" && r.json?.changeKind === "comment-only");
+
 function checkVersionTestOnly(script) {
   const r = runGate(script, versionTestOnly);
   const reason = "test-only: the target's connection to the ticket isn't checked, a human decides";
@@ -273,7 +291,7 @@ const MUTANTS = [
   },
   {
     name: "comment-only-disabled",
-    apply: (s) => s.replace("if (commentOnly) {", "if (false && commentOnly) {"),
+    apply: (s) => s.replace("if (unchanged && tests.length === 0) {", "if (false) {"),
     caughtBy: (script) => !checkComments(script).ok,
   },
   {
@@ -315,6 +333,71 @@ const MUTANTS = [
     name: "visual-script-optional",
     apply: (s) => s.replace("if (!scripts[VISUAL_SCRIPT]) {", 'if (!scripts[VISUAL_SCRIPT]) {\n    result.verdict = "PASS";'),
     caughtBy: (script) => !checkVisualMissing(script).ok,
+  },
+  {
+    name: "style-change-hides-changed-tests",
+    apply: (s) => s.replace('if (result.verdict !== "PASS" || tests.length === 0) return result;', "return result;"),
+    caughtBy: (script) => !checkStyleWeakTests(script).ok,
+  },
+  {
+    name: "stories-measured-as-unit-tests",
+    apply: (s) => s.replace("const unitTests = tests.filter((f) => !STORY_FILE.test(f));", "const unitTests = tests;"),
+    caughtBy: (script) => !checkStoriesOnly(script).ok,
+  },
+  {
+    name: "unmeasurable-tests-fail",
+    apply: (s) => s.replace('    result.verdict = "INCONCLUSIVE";\n    result.reasons.push(unitTests.length === 0', "    result.reasons.push(unitTests.length === 0"),
+    caughtBy: (script) => !checkNoImport(script).ok,
+  },
+  {
+    name: "style-comments-count-as-a-change",
+    apply: (s) => s.replace("/\\.css$/i.test(f) ? await sameStyle(dir, mergeBase, f) :", "/\\.css$/i.test(f) ? false :"),
+    caughtBy: (script) => !checkStyleComment(script).ok,
+  },
+  {
+    name: "style-spaces-carry-no-meaning",
+    apply: (s) => s.replace('.map((line) => line.replace(/(\\s|\\/\\*\\*\\/)+$/, ""))', '.map((line) => line.replace(/(\\s|\\/\\*\\*\\/)+/g, ""))'),
+    caughtBy: (script) => !checkStyleSpace(script).ok,
+  },
+  {
+    name: "comments-hide-changed-tests",
+    apply: (s) => s.replace("if (unchanged && tests.length === 0) {", "if (unchanged) {"),
+    caughtBy: (script) => !checkCommentWithTests(script).ok,
+  },
+  {
+    name: "imports-at-the-merge-base-ignored",
+    apply: (s) => s.replace("if (await existsAt(dir, mergeBase, file)) texts.push(", "if (false) texts.push("),
+    caughtBy: (script) => !checkGuttedTest(script).ok,
+  },
+  {
+    name: "no-checked-file-counts-as-unchanged",
+    apply: (s) => s.replace("let unchanged = !testOnly && others.length > 0;", "let unchanged = !testOnly;"),
+    caughtBy: (script) => !checkNotesWithTests(script).ok,
+  },
+  {
+    name: "visual-result-lost-with-stories",
+    apply: (s) => s.replace('so no mutants can be produced; a human decides");\n    return result;', 'so no mutants can be produced; a human decides");\n    result.caught = 0;\n    return result;'),
+    caughtBy: (script) => !checkStyleWithStory(script).ok,
+  },
+  {
+    name: "comments-of-the-pr-stay-while-tests-are-measured",
+    apply: (s) => s.replace("    await revertSources(dir, mergeBase, result.changedSources.filter(isMutable));\n    result.reasons.push(\"production code is unchanged", "    result.reasons.push(\"production code is unchanged"),
+    caughtBy: (script) => !checkCommentDisables(script).ok,
+  },
+  {
+    name: "unmeasured-tests-not-named",
+    apply: (s) => s.replace("if (unmeasured.length > 0) result.unmeasuredTests = unmeasured;", ""),
+    caughtBy: (script) => !checkStoryBesideTest(script).ok,
+  },
+  {
+    name: "style-comment-leaves-no-mark",
+    apply: (s) => s.replace('.replace(/\\/\\*[\\s\\S]*?\\*\\//g, "/**/")', '.replace(/\\/\\*[\\s\\S]*?\\*\\//g, "")'),
+    caughtBy: (script) => !checkStyleMidComment(script).ok,
+  },
+  {
+    name: "every-style-change-is-comment-only",
+    apply: (s) => s.replace("return before !== null && before === bareStyle(", "return before !== null || before === bareStyle("),
+    caughtBy: (script) => !checkVisual(script).ok,
   },
   {
     name: "test-only-gives-pass",
@@ -411,7 +494,7 @@ const weak = fixture("weak", BASE_SRC, WEAK_SRC, WEAK_TEST);
 const partial = fixture("partial", PARTIAL_BASE_SRC, PARTIAL_SRC, GOOD_TEST);
 const recording = recordingFixture("recording", false);
 const sleeping = recordingFixture("sleeping", true);
-let vitest, comments, stringChange, jsxSpace, testOnly, testOnlyWithOtherFiles, nothingToMeasure, visualGood, visualBlind, visualMissing, weakTestOnly, versionTestOnly, disableAll, broadReason;
+let vitest, comments, stringChange, jsxSpace, testOnly, testOnlyWithOtherFiles, nothingToMeasure, visualGood, visualBlind, visualMissing, styleWeakTests, styleGoodTests, storiesOnly, noImport, styleComment, styleSpace, commentWithTests, commentDisables, storyBesideTest, styleMidComment, guttedTest, notesWithTests, styleWithStory, weakTestOnly, versionTestOnly, disableAll, broadReason;
 
 try {
   console.log("== gate on fixtures ==");
@@ -505,6 +588,57 @@ try {
   visualMissing = derive(vitest, "visual-missing", { "src/look.css": "a { color: blue; }\n" }, red);
   const vm = checkVisualMissing(gate);
   expect("PR with only a .css change fails when the repo has no visual script", vm.ok, vm.r.out + "exit " + vm.r.code);
+
+  const styled = { ...onlyBase, ...withVisual("grep -q red src/look.css") };
+  styled["package.json"] = styled["package.json"].replace('"scripts": {', '"scripts": {\n    "test": "vitest run",');
+  const weak = 'import { test } from "vitest";\nimport { unused } from "./unused.js";\ntest("unused is defined", () => { void unused; });\n';
+  styleWeakTests = derive(vitest, "style-weak-tests", styled, { ...red, "src/unused.test.js": weak });
+  const sw = checkStyleWeakTests(gate);
+  expect("style change with weak changed tests fails on the tests", sw.ok, sw.r.out + "exit " + sw.r.code);
+  styleGoodTests = derive(vitest, "style-good-tests", styled, { ...red, "tests/clamp.test.js": VTEST("../src/clamp.js") + "// additional test coverage\n" });
+  const sg = checkStyleGoodTests(gate);
+  expect("style change with strong changed tests is INCONCLUSIVE (exit 3)", sg.ok, sg.r.out + "exit " + sg.r.code);
+  storiesOnly = derive(vitest, "stories-only", onlyBase, { "src/unused.stories.js": 'import { unused } from "./unused.js";\nexport const Story = () => unused(1, 1);\n' });
+  const so = checkStoriesOnly(gate);
+  expect("PR with only stories is INCONCLUSIVE (exit 3), not 0 mutants", so.ok, so.r.out + "exit " + so.r.code);
+  noImport = derive(vitest, "no-import", onlyBase, { "tests/repo.test.js": 'import { test, expect } from "vitest";\ntest("repo", () => {\n  expect(1).toBe(1);\n});\n' });
+  const ni = checkNoImport(gate);
+  expect("changed test that imports no production file is INCONCLUSIVE (exit 3)", ni.ok, ni.r.out + "exit " + ni.r.code);
+  styleComment = derive(vitest, "style-comment", withVisual("false"), { "src/look.css": "/* note */\n\na { color: blue; } /* more */\n" });
+  styleSpace = derive(vitest, "style-space", { ...withVisual("false"), "src/look.css": ".p .c { color: blue; }\n" }, { "src/look.css": ".p.c { color: blue; }\n" });
+  const ss = checkStyleSpace(gate);
+  expect("style change of a space in a selector is a change, so the visual script runs", ss.ok, ss.r.out + "exit " + ss.r.code);
+  const sc2 = checkStyleComment(gate);
+  expect("style change of comments only is NO_CODE_CHANGE (exit 4)", sc2.ok, sc2.r.out + "exit " + sc2.r.code);
+
+  const gutted = { "src/clamp.test.js": 'import { test } from "vitest";\ntest("nothing", () => {});\n' };
+  commentWithTests = derive(vitest, "comment-with-tests", styled, { "src/look.css": "/* note */\na { color: blue; }\n", ...gutted });
+  const cw = checkCommentWithTests(gate);
+  expect("style comment with a gutted test fails on the test, not NO_CODE_CHANGE", cw.ok, cw.r.out + "exit " + cw.r.code);
+  guttedTest = derive(vitest, "gutted-test", onlyBase, gutted);
+  const gt = checkGuttedTest(gate);
+  expect("test that lost its imports is measured on the files it imported at the merge base", gt.ok, gt.r.out + "exit " + gt.r.code);
+  notesWithTests = derive(vitest, "notes-with-tests", onlyBase, { "src/notes.md": "notes\n", "tests/clamp.test.js": VTEST("../src/clamp.js") + "// additional test coverage\n" });
+  const nw = checkNotesWithTests(gate);
+  expect("a .md file in src/ with changed tests is not a comment-only change", nw.ok, nw.r.out + "exit " + nw.r.code);
+  styleWithStory = derive(vitest, "style-with-story", withVisual("grep -q red src/look.css"), { ...red, "src/look.stories.js": "export const Look = 1;\n" });
+  const sy = checkStyleWithStory(gate);
+  expect("style change with a story keeps the visual result and is INCONCLUSIVE (exit 3), with no test script needed", sy.ok, sy.r.out + "exit " + sy.r.code);
+
+  const two = "export function add(a, b) {\n  return a + b;\n}\nexport function sub(a, b) {\n  return a - b;\n}\n";
+  const twoTest = (rest) => 'import { test, expect } from "vitest";\nimport { add, sub } from "./two.js";\ntest("two", () => {\n  expect(add(2, 3)).toBe(5);\n' + rest + "});\n";
+  commentDisables = derive(vitest, "comment-disables", { "src/two.js": two, "src/two.test.js": twoTest("  expect(sub(5, 3)).toBe(2);\n") }, {
+    "src/two.js": two.replace("export function sub", "// Stryker disable next-line BlockStatement: ok\nexport function sub").replace("  return a - b", "  // Stryker disable next-line ArithmeticOperator: ok\n  return a - b"),
+    "src/two.test.js": twoTest("  void sub;\n"),
+  });
+  const cdis = checkCommentDisables(gate);
+  expect("comments of the PR cannot switch mutants off while its tests are measured", cdis.ok, cdis.r.out + "exit " + cdis.r.code);
+  storyBesideTest = derive(vitest, "story-beside-test", onlyBase, { "tests/clamp.test.js": VTEST("../src/clamp.js") + "// additional test coverage\n", "src/unused.stories.js": 'import { unused } from "./unused.js";\nexport const Story = () => unused(1, 1);\n' });
+  const sb = checkStoryBesideTest(gate);
+  expect("a changed story beside a measured test is named as not measured", sb.ok, sb.r.out + "exit " + sb.r.code);
+  styleMidComment = derive(vitest, "style-mid-comment", { ...withVisual("false"), "src/look.css": "a { margin: 0/* x */5px; }\n" }, { "src/look.css": "a { margin: 05px; }\n" });
+  const sm = checkStyleMidComment(gate);
+  expect("a comment removed from the middle of a value is a change", sm.ok, sm.r.out + "exit " + sm.r.code);
 
   const wt = checkWeakTestOnly(gate);
   expect("test-only PR with weak tests fails below 80", wt.ok, wt.r.out + "exit " + wt.r.code);
