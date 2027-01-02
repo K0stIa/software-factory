@@ -120,6 +120,38 @@ function checkTestOnly(script) {
   };
 }
 
+function checkTestOnlyWithOtherFiles(script) {
+  const r = runGate(script, testOnlyWithOtherFiles);
+  return {
+    ok: r.code === 3 && r.json?.verdict === "INCONCLUSIVE" && r.json?.changeKind === "test-only" &&
+      r.json?.mode === "stryker" && r.json?.total > 0 && r.json?.mutatedFiles?.join() === "src/clamp.js",
+    r,
+  };
+}
+
+function checkNothingToMeasure(script) {
+  const r = runGate(script, nothingToMeasure);
+  return {
+    ok: r.code === 0 && r.json?.verdict === "PASS" && r.json?.changeKind === "no-production-or-test-change" &&
+      r.json?.total === 0 && r.json?.revertSkipped === true,
+    r,
+  };
+}
+
+const visual = (r) => r.json?.changeKind === "no-js" && r.json?.mode === "visual-revert";
+const checkVisual = (script) => {
+  const r = runGate(script, visualGood);
+  return { ok: r.code === 0 && r.json?.verdict === "PASS" && visual(r) && r.json?.revertFailed === true, r };
+};
+const checkVisualBlind = (script) => {
+  const r = runGate(script, visualBlind);
+  return { ok: r.code === 1 && r.json?.verdict === "FAIL" && visual(r) && r.json?.revertFailed === false, r };
+};
+const checkVisualMissing = (script) => {
+  const r = runGate(script, visualMissing);
+  return { ok: r.code === 1 && r.json?.verdict === "FAIL" && r.json?.changeKind === "no-js" && r.out.includes("no test:sensitivity-visual script"), r };
+};
+
 function checkVersionTestOnly(script) {
   const r = runGate(script, versionTestOnly);
   const reason = "test-only: the target's connection to the ticket isn't checked, a human decides";
@@ -260,6 +292,31 @@ const MUTANTS = [
     caughtBy: (script) => !checkTestOnly(script).ok,
   },
   {
+    name: "other-files-leave-test-only",
+    apply: (s) => s.replace("const testOnly = files.length === 0 && tests.length > 0;", "const testOnly = files.length === 0 && tests.length > 0 && all.every(isTest);"),
+    caughtBy: (script) => !checkTestOnlyWithOtherFiles(script).ok,
+  },
+  {
+    name: "nothing-to-measure-fails",
+    apply: (s) => s.replace('    result.score = 100;\n    result.verdict = "PASS";\n', ""),
+    caughtBy: (script) => !checkNothingToMeasure(script).ok,
+  },
+  {
+    name: "visual-revert-not-required",
+    apply: (s) => s.replace('result.revertFailed = (await runTests(dir, [VISUAL_SCRIPT])) === "fail";', "result.revertFailed = true;"),
+    caughtBy: (script) => !checkVisualBlind(script).ok,
+  },
+  {
+    name: "visual-revert-disabled",
+    apply: (s) => s.replace("revertSources(dir, mergeBase, styles);", "void styles;"),
+    caughtBy: (script) => !checkVisual(script).ok,
+  },
+  {
+    name: "visual-script-optional",
+    apply: (s) => s.replace("if (!scripts[VISUAL_SCRIPT]) {", 'if (!scripts[VISUAL_SCRIPT]) {\n    result.verdict = "PASS";'),
+    caughtBy: (script) => !checkVisualMissing(script).ok,
+  },
+  {
     name: "test-only-gives-pass",
     apply: (s) => s.replace('if (result.verdict === "PASS") result.verdict = "INCONCLUSIVE";', 'if (result.verdict === "PASS") result.verdict = "PASS";'),
     caughtBy: (script) => !checkVersionTestOnly(script).ok,
@@ -354,7 +411,7 @@ const weak = fixture("weak", BASE_SRC, WEAK_SRC, WEAK_TEST);
 const partial = fixture("partial", PARTIAL_BASE_SRC, PARTIAL_SRC, GOOD_TEST);
 const recording = recordingFixture("recording", false);
 const sleeping = recordingFixture("sleeping", true);
-let vitest, comments, stringChange, jsxSpace, testOnly, weakTestOnly, versionTestOnly, disableAll, broadReason;
+let vitest, comments, stringChange, jsxSpace, testOnly, testOnlyWithOtherFiles, nothingToMeasure, visualGood, visualBlind, visualMissing, weakTestOnly, versionTestOnly, disableAll, broadReason;
 
 try {
   console.log("== gate on fixtures ==");
@@ -420,6 +477,35 @@ try {
   weakTestOnly = derive(vitest, "weak-test-only", onlyBase, {
     "src/unused.test.js": 'import { test } from "vitest";\nimport { unused } from "./unused.js";\ntest("unused is defined", () => { void unused; });\n',
   });
+  testOnlyWithOtherFiles = derive(vitest, "test-only-with-other-files", onlyBase, {
+    "tests/clamp.test.js": VTEST("../src/clamp.js") + "// additional test coverage\n",
+    "tools/check.mjs": "console.log(1);\n",
+  });
+  const to = checkTestOnlyWithOtherFiles(gate);
+  expect("PR with tests and other files but no production file runs as test-only", to.ok, to.r.out + "exit " + to.r.code);
+
+  nothingToMeasure = derive(vitest, "nothing-to-measure", onlyBase, {
+    "tools/check.mjs": "console.log(1);\n",
+    "README.md": "text\n",
+  });
+  const nm = checkNothingToMeasure(gate);
+  expect("PR with no production file and no test passes with nothing to measure", nm.ok, nm.r.out + "exit " + nm.r.code);
+
+  const withVisual = (check) => ({
+    "package.json": JSON.stringify({ name: "fixture", private: true, type: "module", scripts: { test: "vitest run", "test:sensitivity-visual": check }, devDependencies: { vitest: "latest" } }, null, 2) + "\n",
+    "src/look.css": "a { color: blue; }\n",
+  });
+  const red = { "src/look.css": "a { color: red; }\n" };
+  visualGood = derive(vitest, "visual-good", withVisual("grep -q red src/look.css"), red);
+  const vg = checkVisual(gate);
+  expect("PR with only a .css change passes when the visual script fails on the revert", vg.ok, vg.r.out + "exit " + vg.r.code);
+  visualBlind = derive(vitest, "visual-blind", withVisual("true"), red);
+  const vb = checkVisualBlind(gate);
+  expect("PR with only a .css change fails when the visual script ignores the revert", vb.ok, vb.r.out + "exit " + vb.r.code);
+  visualMissing = derive(vitest, "visual-missing", { "src/look.css": "a { color: blue; }\n" }, red);
+  const vm = checkVisualMissing(gate);
+  expect("PR with only a .css change fails when the repo has no visual script", vm.ok, vm.r.out + "exit " + vm.r.code);
+
   const wt = checkWeakTestOnly(gate);
   expect("test-only PR with weak tests fails below 80", wt.ok, wt.r.out + "exit " + wt.r.code);
 
