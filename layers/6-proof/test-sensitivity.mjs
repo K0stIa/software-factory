@@ -7,15 +7,15 @@
 // PR with no production file and no test: PASS, nothing to measure.
 // PR whose production files have no JS/TS: the test:sensitivity-visual script of the repo must fail with the change reverted; no script is FAIL.
 //   Any failure of that script after the revert counts as caught, a build error too: the gate cannot tell them apart.
-//   Tests changed in the same PR are then measured as in a test-only PR. Styles that differ only in comments or spaces are NO_CODE_CHANGE.
-// Changed tests that cannot be measured (only stories, or no import of a production file): INCONCLUSIVE, a human decides.
-// Comment-only PR: NO_CODE_CHANGE, no mutation testing.
+// Comment-only PR (JS/TS with the same syntax tree, styles that differ only in comments or blank lines) with no changed test: NO_CODE_CHANGE.
+// A comment-only or style PR that also changes tests: the tests are measured as in a test-only PR, on the files they import at the head or at the merge base.
+// Changed tests that cannot be measured (only stories, or no import of a production file at either commit): INCONCLUSIVE, a human decides.
 // Usage: node layers/6-proof/test-sensitivity.mjs <repo-path-or-url> <pr-head> <base>
 // Exit codes:
 //   0   PASS
 //   1   FAIL or unexpected error
 //   2   bad arguments or setup error
-//   3   INCONCLUSIVE: fallback mutations or a test-only PR; a human must review
+//   3   INCONCLUSIVE: fallback mutations, a test-only PR, or changed tests that cannot be measured; a human must review
 //   4   NO_CODE_CHANGE: only comments or formatting changed in production code
 //   130 interrupted by SIGINT
 //   143 interrupted by SIGTERM
@@ -236,15 +236,13 @@ async function visualRevert(dir, mergeBase, styles, result) {
   return result;
 }
 
-// True when every changed file is a stylesheet that differs from the merge base only in comments or spaces.
-async function sameStyles(dir, mergeBase, files) {
-  const bare = (css) => (/["'][^"'\n]*\/\*/.test(css) ? null : css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, ""));
-  for (const f of files) {
-    if (!/\.css$/.test(f) || !(await existsAt(dir, mergeBase, f)) || !existsSync(join(dir, f))) return false;
-    const before = bare((await git(dir, ["show", mergeBase + ":" + f])).stdout);
-    if (before === null || before !== bare(readFileSync(join(dir, f), "utf8"))) return false;
-  }
-  return files.length > 0;
+// True when a stylesheet differs from the merge base only in comments, blank lines or spaces at a line end.
+// Other spaces can carry meaning (".a .b" against ".a.b", the text of a string), so they count as a change.
+async function sameStyle(dir, mergeBase, file) {
+  const bare = (css) => (/["'][^"'\n]*\/\*/.test(css) ? null : css.replace(/\/\*[\s\S]*?\*\//g, "").split("\n").map((line) => line.trimEnd()).filter(Boolean).join("\n"));
+  if (!(await existsAt(dir, mergeBase, file)) || !existsSync(join(dir, file))) return false;
+  const before = bare((await git(dir, ["show", mergeBase + ":" + file])).stdout);
+  return before !== null && before === bare(readFileSync(join(dir, file), "utf8"));
 }
 
 function testCommands(dir) {
@@ -521,24 +519,28 @@ function moduleRequests(program) {
   return specs;
 }
 
-function importedProduction(dir, tests, parse) {
+// The production files that the tests import, at the head and at the merge base.
+// The merge base counts so that a test which lost its imports, or was deleted, still names the code it covered.
+async function importedProduction(dir, mergeBase, tests, parse) {
   const found = new Set();
   for (const file of tests) {
-    const path = join(dir, file);
-    if (!MUTABLE_FILE.test(file) || !existsSync(path)) continue;
-    const text = readFileSync(path, "utf8");
-    let specs = moduleRequests(parse ? parse(file, text) : null);
-    if (!specs) {
-      specs = [...text.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g)].map((m) => m[1]);
-    }
-    for (const spec of specs) {
-      const target = resolveImport(dir, file, spec);
-      if (target && isSource(target) && isMutable(target)) found.add(target);
+    if (!MUTABLE_FILE.test(file)) continue;
+    const texts = [];
+    if (existsSync(join(dir, file))) texts.push(readFileSync(join(dir, file), "utf8"));
+    if (await existsAt(dir, mergeBase, file)) texts.push((await git(dir, ["show", mergeBase + ":" + file])).stdout);
+    for (const text of texts) {
+      let specs = moduleRequests(parse ? parse(file, text) : null);
+      if (!specs) {
+        specs = [...text.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g)].map((m) => m[1]);
+      }
+      for (const spec of specs) {
+        const target = resolveImport(dir, file, spec);
+        if (target && isSource(target) && isMutable(target)) found.add(target);
+      }
     }
   }
   return [...found].sort();
 }
-
 
 // Stryker reads directives from comments: "Stryker disable [next-line] <mutators>: reason".
 // Policy: only "// Stryker disable next-line <one mutator>: <reason>" is allowed; every other disable is broad.
@@ -670,47 +672,52 @@ async function checkSensitivity(repo, head, base) {
 
   let parse = null;
   const styleOnly = !testOnly && !files.some(isMutable);
-  if (testOnly || (styleOnly && tests.length > 0) || files.some((f) => MUTABLE_FILE.test(f))) parse = await loadParser(dir);
-  if (!testOnly && parse) {
-    let commentOnly = true;
-    for (const f of all) {
-      if (isTest(f) || /\.md$/i.test(f)) continue;
-      if ((await sameCode(dir, mergeBase, f, parse)) !== true) {
-        commentOnly = false;
-        break;
-      }
-    }
-    if (commentOnly) {
-      result.changeKind = "comment-only";
-      result.revertSkipped = true;
-      result.verdict = "NO_CODE_CHANGE";
-      if (tests.length) result.changedTests = tests;
-      result.reasons.push("code is unchanged apart from comments or formatting; revert and mutation testing were not run");
-      return result;
-    }
-  } else if (!testOnly && files.some((f) => MUTABLE_FILE.test(f))) {
-    result.parserUnavailable = true;
-  }
+  if (tests.length > 0 || files.some((f) => MUTABLE_FILE.test(f))) parse = await loadParser(dir);
+  if (!parse && files.some((f) => MUTABLE_FILE.test(f))) result.parserUnavailable = true;
 
-  if (styleOnly) {
-    if (await sameStyles(dir, mergeBase, files)) {
-      result.changeKind = "comment-only";
-      result.revertSkipped = true;
-      result.verdict = "NO_CODE_CHANGE";
-      if (tests.length) result.changedTests = tests;
-      result.reasons.push("styles are unchanged apart from comments or spaces; the visual check was not run");
-      return result;
+  // Unchanged: every changed file outside the tests and the .md files holds the same code or styles as at the merge base.
+  const others = all.filter((f) => !isTest(f) && !/\.md$/i.test(f));
+  let unchanged = !testOnly && others.length > 0;
+  for (const f of unchanged ? others : []) {
+    const same = /\.css$/i.test(f) ? await sameStyle(dir, mergeBase, f) : await sameCode(dir, mergeBase, f, parse);
+    if (same !== true) {
+      unchanged = false;
+      break;
     }
+  }
+  if (unchanged && tests.length === 0) {
+    result.changeKind = "comment-only";
+    result.revertSkipped = true;
+    result.verdict = "NO_CODE_CHANGE";
+    result.reasons.push("code is unchanged apart from comments or formatting; revert and mutation testing were not run");
+    return result;
+  }
+  if (unchanged) {
+    result.changeKind = "test-only";
+    result.revertSkipped = true;
+    result.reasons.push("production code is unchanged apart from comments or formatting, so only the changed tests are measured");
+  } else if (styleOnly) {
     await visualRevert(dir, mergeBase, files, result);
     if (result.verdict !== "PASS" || tests.length === 0) return result;
     result.verdict = "FAIL";
-    result.changedTests = tests;
-    result.caught = 0;
-    result.total = 0;
-    result.score = 0;
   }
-  // From here a style change with changed tests is measured as a test-only change.
-  const testsOnly = testOnly || styleOnly;
+  // A change of styles or comments that comes with changed tests is measured from here as a test-only change.
+  const testsOnly = testOnly || unchanged || styleOnly;
+  if (testsOnly) result.changedTests = tests;
+
+  const unitTests = tests.filter((f) => !STORY_FILE.test(f));
+  const mutable = testsOnly ? await importedProduction(dir, mergeBase, unitTests, parse) : files.filter(isMutable);
+  if (mutable.length === 0) {
+    result.verdict = "INCONCLUSIVE";
+    result.reasons.push(unitTests.length === 0
+      ? "the unit tests do not run the changed stories, so the stories are not measured; a human decides"
+      : "the changed tests import no JS/TS production files from src/ or server/, at the head or at the merge base, so no mutants can be produced; a human decides");
+    return result;
+  }
+  result.mutatedFiles = mutable;
+  result.caught = 0;
+  result.total = 0;
+  result.score = 0;
 
   const cmds = testCommands(dir);
   result.tests = cmds;
@@ -728,16 +735,6 @@ async function checkSensitivity(repo, head, base) {
   }
 
   let counts;
-  const unitTests = tests.filter((f) => !STORY_FILE.test(f));
-  const mutable = testsOnly ? importedProduction(dir, unitTests, parse) : files.filter(isMutable);
-  result.mutatedFiles = mutable;
-  if (mutable.length === 0) {
-    result.verdict = "INCONCLUSIVE";
-    result.reasons.push(unitTests.length === 0
-      ? "only stories changed, and the unit tests do not run stories, so nothing can be measured; a human decides"
-      : "changed tests import no JS/TS production files from src/ or server/, so no mutants can be produced; a human decides");
-    return result;
-  }
   if (usesVitest(dir)) {
     const s = await runStryker(dir, tmp, mutable);
     if (!s.error) {
