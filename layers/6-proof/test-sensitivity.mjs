@@ -3,7 +3,9 @@
 // 1. revert: src/ and server/ production files go back to the merge base, the PR's tests stay; the tests must fail.
 // 2. mutations: Stryker on the changed production files (vitest only), else 1-2 built-in mutations of changed lines.
 // PASS = Stryker ran AND mutation score >= SCORE_THRESHOLD AND revert made the tests fail.
-// Test-only PR: Stryker on the production files imported by the changed tests; never PASS, a human decides.
+// Test-only PR (no production file, at least one test, any other files): Stryker on the production files imported by the changed tests; never PASS, a human decides.
+// PR with no production file and no test: PASS, nothing to measure.
+// PR whose production files have no JS/TS: the test:sensitivity-visual script of the repo must fail with the change reverted; no script is FAIL.
 // Comment-only PR: NO_CODE_CHANGE, no mutation testing.
 // Usage: node layers/6-proof/test-sensitivity.mjs <repo-path-or-url> <pr-head> <base>
 // Exit codes:
@@ -25,6 +27,7 @@ import { createRequire } from "node:module";
 
 export const SCORE_THRESHOLD = 80;
 const SOURCE_DIRS = ["src", "server"];
+const VISUAL_SCRIPT = "test:sensitivity-visual";
 const TEST_FILE = /(^|\/)(testing|__tests__|__snapshots__)\/|\.(test|spec|stories)\.[cm]?[jt]sx?$|\.snap$/;
 const MUTABLE_FILE = /\.[cm]?[jt]sx?$/;
 const DECLARATION_FILE = /\.d\.[cm]?ts$/;
@@ -197,6 +200,36 @@ async function revertSources(dir, mergeBase, files) {
 async function restoreHead(dir) {
   await git(dir, ["reset", "--hard", "--quiet", "HEAD"]);
   await git(dir, ["clean", "-fdq", "--", ...SOURCE_DIRS]);
+}
+
+// Production files with no JS/TS (styles, fonts) give Stryker nothing to mutate. The revert is their one mutant:
+// the repo's VISUAL_SCRIPT must pass on the PR head and fail with the files back at the merge base.
+async function visualRevert(dir, mergeBase, styles, result) {
+  result.changeKind = "no-js";
+  result.mutatedFiles = [];
+  const scripts = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).scripts ?? {};
+  if (!scripts[VISUAL_SCRIPT]) {
+    result.reasons.push("PR changes no JS/TS production files, and package.json has no " + VISUAL_SCRIPT + " script to check the change with");
+    return result;
+  }
+  result.tests = [VISUAL_SCRIPT];
+  result.mode = "visual-revert";
+  if ((await runTests(dir, [VISUAL_SCRIPT])) !== "pass") {
+    result.reasons.push(VISUAL_SCRIPT + " fails on the PR head itself; sensitivity cannot be judged");
+    return result;
+  }
+  await revertSources(dir, mergeBase, styles);
+  result.revertFailed = (await runTests(dir, [VISUAL_SCRIPT])) === "fail";
+  await restoreHead(dir);
+  result.total = 1;
+  if (!result.revertFailed) {
+    result.reasons.push(VISUAL_SCRIPT + " is insensitive to the change: it passes with src/ and server/ reverted to base");
+    return result;
+  }
+  result.caught = 1;
+  result.score = 100;
+  result.verdict = "PASS";
+  return result;
 }
 
 function testCommands(dir) {
@@ -605,13 +638,17 @@ async function checkSensitivity(repo, head, base) {
     result.reasons.push("broad Stryker disable added by the PR; only // Stryker disable next-line <mutator>: <reason> is allowed: " + broad.join("; "));
     return result;
   }
-  const testOnly = files.length === 0 && tests.length > 0 && all.every((f) => isTest(f) || /\.md$/i.test(f));
+  const testOnly = files.length === 0 && tests.length > 0;
   if (testOnly) {
     result.changeKind = "test-only";
     result.changedTests = tests;
     result.revertSkipped = true;
   } else if (files.length === 0) {
-    result.reasons.push("PR changes no src/ or server/ production files");
+    result.changeKind = "no-production-or-test-change";
+    result.revertSkipped = true;
+    result.score = 100;
+    result.verdict = "PASS";
+    result.reasons.push("PR changes no src/ or server/ production files and no tests; there is nothing to measure");
     return result;
   }
   await installDeps(dir);
@@ -639,6 +676,8 @@ async function checkSensitivity(repo, head, base) {
     result.parserUnavailable = true;
   }
 
+  if (!testOnly && !files.some(isMutable)) return await visualRevert(dir, mergeBase, files, result);
+
   const cmds = testCommands(dir);
   result.tests = cmds;
   result.baseline = await runTests(dir, cmds);
@@ -658,9 +697,7 @@ async function checkSensitivity(repo, head, base) {
   const mutable = testOnly ? importedProduction(dir, tests, parse) : files.filter(isMutable);
   result.mutatedFiles = mutable;
   if (mutable.length === 0) {
-    result.reasons.push(testOnly
-      ? "changed tests import no JS/TS production files from src/ or server/, so no mutants can be produced"
-      : "PR changes no JS/TS production files, so no mutants can be produced");
+    result.reasons.push("changed tests import no JS/TS production files from src/ or server/, so no mutants can be produced");
     return result;
   }
   if (usesVitest(dir)) {
